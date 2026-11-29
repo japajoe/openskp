@@ -43,6 +43,10 @@ constexpr int kFirstDibObject = 6;
 // one).
 constexpr int kFirstNamedInstance = 5;
 
+// CCustomLineStyle was added with tag line styles in SketchUp 2019, which
+// writes its entity preamble twice; SketchUp 2020 and later write it once.
+constexpr int kFirstSinglePreambleLineStyle = 20;
+
 namespace {
 
 // One entity-reference tag at `q`, advancing it: null, a plain 2-byte
@@ -373,8 +377,10 @@ struct Archive {
   uint64_t base{};
   uint64_t current_loop{};
   bool in_entity_list{};
+  bool seen_line_style{};
   std::unordered_map<uint64_t, Entry> slots;
   std::unordered_map<std::string, uint64_t> class_slot;
+  std::unordered_map<std::string, uint64_t> first_class_slot;
 
   // Burned store-map indices (see the CEdgeUse branch of read()): the
   // writer maps an annotation's connection points into the store map
@@ -389,10 +395,16 @@ struct Archive {
   uint64_t cum_delta{};
   std::optional<uint64_t> annot_watermark;
   std::vector<int> burn_stack;  // per-entity-list burned-item credits
+  // Set when the root list stopped at a record it couldn't read, and how many
+  // of its declared entities that left out (see SkpModel::unread_root_entities).
+  bool root_stopped_early{};
+  std::size_t unread_root_entities{};
   // per-entity-list instances an annotation's path wrote in full (see
   // connection_paths) that the list has not listed yet, in order
   std::vector<std::vector<uint64_t>> inline_stack;
   std::optional<size_t> cline_tail;
+  static constexpr std::size_t kMaxLegacyDepth = 64;
+  std::size_t depth{};
 
   Archive(const ByteBuffer& d, int v) : r{d}, ver(v), pid(v >= 17) {}
 
@@ -419,6 +431,7 @@ struct Archive {
       std::string name(b.begin(), b.end());
       auto cs = alloc({true, name, int(schema), {}});
       class_slot[name] = cs;
+      first_class_slot.emplace(name, cs);
       return new_obj(name);
     }
     if (tag & 0x8000) return new_class_ref(tag & 0x7fff, expect);
@@ -509,7 +522,7 @@ struct Archive {
   // in, so its first one is an entity of the list the annotation is in; one
   // written here in full is noted for that list (see entity_list). Returns
   // false when the connection carries any instance path.
-  bool connection_paths() {
+  LegacyPathResult connection_paths_full() {
     auto res = legacy_connection_paths(r.d, r.p, [this](std::size_t at) {
       r.p = at;
       auto q = object();
@@ -520,6 +533,11 @@ struct Archive {
       if (!res.first.empty() && res.first_new[0]) inline_stack.back().push_back(*res.first[0]);
       if (!res.second.empty() && res.second_new[0]) inline_stack.back().push_back(*res.second[0]);
     }
+    return res;
+  }
+
+  bool connection_paths() {
+    auto res = connection_paths_full();
     return !res.extra && res.first.empty() && res.second.empty();
   }
 
@@ -628,11 +646,25 @@ struct Archive {
   }
 
   // `preamble` for the entity types that carry NO attribute-container
-  // pointer in a SketchUp 3 file: vertex, loop, edge-use, material, layer.
-  // (Edge, face, definition, instance and thumbnail still open with one.)
+  // pointer in a SketchUp 3 file: vertex, loop, edge-use, curve, arc-curve,
+  // font, material, layer. (Edge, face, definition, instance and thumbnail
+  // still open with one.)
   std::optional<std::uint64_t> early_preamble(V* value = nullptr) {
     if (ver < kFirstV4) return std::nullopt;
     return preamble(value);
+  }
+
+  // SketchUp 3's CCurve and CArcCurve open with two CEdge pointers (first and
+  // last edge of the curve). When the curve is reached from its first edge,
+  // the last edge is serialized inline here before its loop or entity list
+  // back-references it.
+  void read_curve_v3_edges() {
+    for (int i = 0; i < 2; ++i) {
+      auto q = object("CEdge");
+      const auto& en = std::get<1>(q);
+      if (!en.empty() && en != "CEdge")
+        throw std::runtime_error("curve edge pointer resolved to " + en);
+    }
   }
 
   void draw(V& v) {
@@ -689,6 +721,50 @@ struct Archive {
     return unmatched_class_ref && (tag & 0x8000) && tag != 0xffff;
   }
 
+  // A tag may point at a line style right after its 21-byte tail: nothing
+  // (u16 0) for a plain tag, the style written in full on first use (a new
+  // CCustomLineStyle class record, or a class-ref once the class is known),
+  // or a back-ref to the style object a previous tag already wrote. Only
+  // these forms are consumed; everything else is left for the callers below.
+  //
+  // The slot-base probe (single- and no-material files) numbers from 1<<20,
+  // so the file's own class-refs and back-refs cannot be looked up there:
+  // a class-ref is matched through its distance from the CLayer class-ref
+  // (the same in both numberings), and once a style has been read, any
+  // other plain object ref at this position is the style's back-ref.
+  std::string read_clayer_line_style() {
+    if (r.p + 2 > r.d.size()) return {};
+    auto tag = read_u16(r.d, r.p);
+    constexpr std::string_view kCls = "CCustomLineStyle";
+    bool probing = base >= (uint64_t(1) << 20);
+    if (tag == 0xffff) {
+      size_t at = r.p + 4;
+      if (at + 2 + kCls.size() > r.d.size() || read_u16(r.d, at) != kCls.size() ||
+          !std::equal(kCls.begin(), kCls.end(), r.d.begin() + at + 2)) {
+        return {};
+      }
+    } else if (tag & 0x8000) {
+      auto cs_it = class_slot.find(std::string(kCls));
+      if (cs_it == class_slot.end()) return {};
+      int64_t cs = int64_t(cs_it->second);
+      auto lay_it = class_slot.find("CLayer");
+      auto lay0_it = first_class_slot.find("CLayer");
+      if (lay_it != class_slot.end() && lay0_it != first_class_slot.end()) {
+        cs += int64_t(lay_it->second) - int64_t(lay0_it->second);
+      }
+      if (cs != int64_t(tag & 0x7fff)) return {};
+    } else if (tag == 0 || tag == 0x7fff) {
+      return {};
+    } else if (probing) {
+      if (!seen_line_style) return {};
+    } else {
+      auto it = slots.find(tag);
+      if (it == slots.end() || it->second.cls || it->second.name != kCls) return {};
+    }
+    auto q = object(std::string(kCls));
+    return std::get<2>(q) ? std::get<2>(q)->name : std::string{};
+  }
+
   // Colour CLayer ends in a 21-byte tail. Some v18 zero-material files
   // (custom tag listed first, then Layer0) write 12 zero bytes + u32 after
   // that, then another CLayer. Skip those 16 bytes only when they precede
@@ -701,6 +777,17 @@ struct Archive {
       if (r.d[r.p + i] != 0) return;
     }
     if (clayer_record_at(r.p + kExt, true)) r.p += kExt;
+  }
+
+  // True when the bytes at `at` begin a CComponentDefinition record: its
+  // first-use class declaration, or a class-ref to its known slot.
+  bool definition_starts_at(size_t at) const {
+    if (at + 26 <= r.d.size() && r.d[at] == 0xff && r.d[at + 1] == 0xff &&
+        std::equal(r.d.begin() + at + 6, r.d.begin() + at + 26, "CComponentDefinition")) {
+      return true;
+    }
+    auto cs = class_slot.find("CComponentDefinition");
+    return cs != class_slot.end() && is_class_ref(r.d, at, cs->second);
   }
 
   // v18 template Layer0 after a custom tag: <parent u16><active u16><dc u32>.
@@ -717,6 +804,9 @@ struct Archive {
     if (ia == slots.end() || ib == slots.end()) return;
     if (ia->second.cls || ib->second.cls) return;
     if (ia->second.name != "CLayer" || ib->second.name != "CLayer") return;
+    // <anchor u16><def_count u32><definition> is already the usual layout: a
+    // def_count whose low u16 matches a CLayer slot is not a parent back-ref.
+    if (r.p + 6 < r.d.size() && definition_starts_at(r.p + 6)) return;
     r.p += 2;
   }
 
@@ -742,7 +832,19 @@ struct Archive {
   }
 
   std::tuple<uint64_t, std::string, std::shared_ptr<V>> new_obj(const std::string& n) {
+    if (depth >= kMaxLegacyDepth) {
+      throw SkpParseError("legacy archive object nesting exceeds maximum depth (" +
+                              std::to_string(kMaxLegacyDepth) + ")",
+                          ParseStage::legacy_walk, {}, {}, {}, r.p);
+    }
     auto slot = alloc({false, n, 0, {}});
+
+    struct DepthGuard {
+      std::size_t& d;
+
+      ~DepthGuard() { --d; }
+    } depth_guard{++depth};
+
     auto v = read(n, slot);
     slots[slot].v = v;
     if (n == "CDimensionLinear" || n == "CText") {
@@ -762,21 +864,31 @@ struct Archive {
       v->attrs = preamble(v.get());
       v->k = "edge";
       draw(*v);
-      v->v1 = std::get<0>(object("CVertex"));
-      v->v2 = std::get<0>(object("CVertex"));
+      auto q1 = object("CVertex");
+      if (std::get<1>(q1) != "CVertex")
+        throw std::runtime_error("edge vertex pointer resolved to " + std::get<1>(q1));
+      auto q2 = object("CVertex");
+      if (std::get<1>(q2) != "CVertex")
+        throw std::runtime_error("edge vertex pointer resolved to " + std::get<1>(q2));
+      v->v1 = std::get<0>(q1);
+      v->v2 = std::get<0>(q2);
       auto curve = object();
       if (!std::get<1>(curve).empty()) {
+        if (std::get<1>(curve) != "CCurve" && std::get<1>(curve) != "CArcCurve")
+          throw std::runtime_error("edge curve pointer resolved to " + std::get<1>(curve));
         v->curve = std::get<0>(curve);
         v->curve_value = std::get<2>(curve);
       }
     } else if (n == "CCurve") {
-      preamble(v.get());
+      early_preamble(v.get());
       v->k = "curve";
+      if (ver < kFirstV4) read_curve_v3_edges();
       r.u8();
       r.u32();
     } else if (n == "CArcCurve") {
-      preamble(v.get());
+      early_preamble(v.get());
       v->k = "arccurve";
+      if (ver < kFirstV4) read_curve_v3_edges();
       r.raw(5);
       // center[3], normal[3], x_axis[3], start_angle, end_angle, y_axis[3]
       auto a = r.f64s(14);
@@ -892,6 +1004,8 @@ struct Archive {
         // as a whole is non-zero either way).
         texture_block(*v);
         r.raw(4);  // trailing u32
+        v->line_style = read_clayer_line_style();
+        skip_clayer_parent_ref(self);
       } else {
         auto c = r.raw(4);
         v->r = c[0];
@@ -899,6 +1013,7 @@ struct Archive {
         v->b = c[2];
         r.utf16();
         r.raw(ver < kFirstV4 ? 17 : 21);  // SketchUp 3's tail is 4 bytes shorter
+        v->line_style = read_clayer_line_style();
         skip_clayer_colour_ext();
         skip_clayer_parent_ref(self);
       }
@@ -1003,64 +1118,70 @@ struct Archive {
       preamble(v.get());
       v->k = "constructionline";
       draw(*v);
-      // point(3) + direction(3) + two signed distance params along
-      // direction marking where the visible segment starts/ends - the
-      // same shape Sketchup::ConstructionLine's own start/end/direction
-      // properties expose. A parameter magnitude past kHugeParam means
-      // unbounded in that direction (matches the real API returning nil).
-      auto line_params = r.f64s(8);
-      v->xyz = {line_params[0], line_params[1], line_params[2]};
-      v->direction = {line_params[3], line_params[4], line_params[5]};
-      constexpr double kHugeParam = 1e20;
-      double start_param = line_params[6], end_param = line_params[7];
-      if (std::abs(start_param) < kHugeParam) {
-        v->start = Vec3{v->xyz[0] + v->direction[0] * start_param,
-                        v->xyz[1] + v->direction[1] * start_param,
-                        v->xyz[2] + v->direction[2] * start_param};
-      }
-      if (std::abs(end_param) < kHugeParam) {
-        v->end =
-            Vec3{v->xyz[0] + v->direction[0] * end_param, v->xyz[1] + v->direction[1] * end_param,
-                 v->xyz[2] + v->direction[2] * end_param};
-      }
-      // The trailing block varies by the WRITING BUILD, not cleanly by
-      // version: 7 bytes on the v17 calibration corpus, 4 on v16 and on a
-      // real v18, 0 on another real v17. Self-calibrate on the first
-      // guide line of the file - the length that lands on a legitimate
-      // next tag (strict forms only) - and cache it for the rest of the
-      // file.
-      if (!cline_tail) {
-        size_t dflt = ver == 17 ? 7 : 4;
-        std::vector<size_t> order{dflt};
-        for (size_t c : {size_t(0), size_t(4), size_t(7)})
-          if (c != dflt) order.push_back(c);
-        // Strong tags first (escape / known class / class definition). A
-        // following entity at +4 or +7 is unambiguous. The weak (null)
-        // pass is the last-in-list case: a construction line that is the
-        // last entity in a CComponentDefinition is followed by nrel=0,
-        // which looks like a null tag at every candidate including v17's
-        // preferred 7. Preferring 7 there swallows three bytes of the
-        // definition tail and then caches that 7 for every later guide
-        // in the file - this project's own writer (and real SketchUp
-        // 2025) uses a 4-byte trailer, so the weak pass prefers 4.
-        std::optional<size_t> k;
-        for (size_t cand : order) {
-          if (strict_next_tag(r.p + cand, false)) {
-            k = cand;
-            break;
-          }
+      if (ver < kFirstV4) {
+        auto lp = r.f64s(6);
+        v->xyz = {lp[0], lp[1], lp[2]};
+        v->direction = {lp[3], lp[4], lp[5]};
+      } else {
+        // point(3) + direction(3) + two signed distance params along
+        // direction marking where the visible segment starts/ends - the
+        // same shape Sketchup::ConstructionLine's own start/end/direction
+        // properties expose. A parameter magnitude past kHugeParam means
+        // unbounded in that direction (matches the real API returning nil).
+        auto line_params = r.f64s(8);
+        v->xyz = {line_params[0], line_params[1], line_params[2]};
+        v->direction = {line_params[3], line_params[4], line_params[5]};
+        constexpr double kHugeParam = 1e20;
+        double start_param = line_params[6], end_param = line_params[7];
+        if (std::abs(start_param) < kHugeParam) {
+          v->start = Vec3{v->xyz[0] + v->direction[0] * start_param,
+                          v->xyz[1] + v->direction[1] * start_param,
+                          v->xyz[2] + v->direction[2] * start_param};
         }
-        if (!k) {
-          for (size_t cand : {size_t(4), size_t(0), size_t(7)}) {
-            if (strict_next_tag(r.p + cand, true)) {
+        if (std::abs(end_param) < kHugeParam) {
+          v->end =
+              Vec3{v->xyz[0] + v->direction[0] * end_param, v->xyz[1] + v->direction[1] * end_param,
+                   v->xyz[2] + v->direction[2] * end_param};
+        }
+        // The trailing block varies by the WRITING BUILD, not cleanly by
+        // version: 7 bytes on the v17 calibration corpus, 4 on v16 and on a
+        // real v18, 0 on another real v17. Self-calibrate on the first
+        // guide line of the file - the length that lands on a legitimate
+        // next tag (strict forms only) - and cache it for the rest of the
+        // file.
+        if (!cline_tail) {
+          size_t dflt = ver == 17 ? 7 : 4;
+          std::vector<size_t> order{dflt};
+          for (size_t c : {size_t(0), size_t(4), size_t(7)})
+            if (c != dflt) order.push_back(c);
+          // Strong tags first (escape / known class / class definition). A
+          // following entity at +4 or +7 is unambiguous. The weak (null)
+          // pass is the last-in-list case: a construction line that is the
+          // last entity in a CComponentDefinition is followed by nrel=0,
+          // which looks like a null tag at every candidate including v17's
+          // preferred 7. Preferring 7 there swallows three bytes of the
+          // definition tail and then caches that 7 for every later guide
+          // in the file - this project's own writer (and real SketchUp
+          // 2025) uses a 4-byte trailer, so the weak pass prefers 4.
+          std::optional<size_t> k;
+          for (size_t cand : order) {
+            if (strict_next_tag(r.p + cand, false)) {
               k = cand;
               break;
             }
           }
+          if (!k) {
+            for (size_t cand : {size_t(4), size_t(0), size_t(7)}) {
+              if (strict_next_tag(r.p + cand, true)) {
+                k = cand;
+                break;
+              }
+            }
+          }
+          cline_tail = k ? *k : size_t(4);
         }
-        cline_tail = k ? *k : size_t(4);
+        r.raw(*cline_tail);
       }
-      r.raw(*cline_tail);
     } else if (n == "CConstructionPoint") {
       preamble(v.get());
       v->k = "constructionpoint";
@@ -1082,17 +1203,19 @@ struct Archive {
         v->label = r.utf16();
       }
     } else if (n == "CSkFont") {
-      object("CAttributeContainer");
-      if (pid) {
-        // the mask byte says how many pid bytes follow (SketchUp 2017+ writes two or more here)
-        const int mask = r.u8();
-        int n = 0;
-        for (int bit = 0; bit < 8; ++bit)
-          if (mask & (1 << bit)) ++n;
-        r.raw(n);
+      if (ver >= kFirstV4) {
+        object("CAttributeContainer");
+        if (pid) {
+          // the mask byte says how many pid bytes follow (SketchUp 2017+ writes two or more here)
+          const int mask = r.u8();
+          int n = 0;
+          for (int bit = 0; bit < 8; ++bit)
+            if (mask & (1 << bit)) ++n;
+          r.raw(n);
+        }
       }
       r.utf16();
-      r.raw(15);
+      r.raw(ver < kFirstV4 ? 6 : 15);
     } else if (n == "CDimensionLinear") {
       preamble(v.get());
       v->k = "dimension";
@@ -1150,7 +1273,12 @@ struct Archive {
       v->k = "text";
       draw(*v);
       object("CSkFont");
-      if (anchored_text_connection(r.d, r.p)) {
+      const std::size_t font_end = r.p;
+      const bool anchored = anchored_text_connection(r.d, font_end);
+      std::optional<std::array<double, 2>> anchored_screen;
+      std::optional<std::uint64_t> anchored_vertex;
+      std::optional<LegacyFaceAnchor> anchored_face;
+      if (anchored) {
         // An anchored connection block is followed, as a dimension's is, by
         // the anchored entity's ref and its instance paths - and MFC writes a
         // path instance IN FULL there when nothing has pointed at it before
@@ -1159,8 +1287,31 @@ struct Archive {
         // Skipped as bytes, that instance never gets its store-map slots and
         // every later reference is off by them; read it instead.
         r.raw(16 + 32);
-        entity_ref();
-        connection_paths();
+        anchored_screen =
+            std::array<double, 2>{read_f64(r.d, font_end), read_f64(r.d, font_end + 8)};
+        const auto conn_kind = read_u32(r.d, font_end + 16);
+        const Vec3 conn_params{read_f64(r.d, font_end + 24), read_f64(r.d, font_end + 32),
+                               read_f64(r.d, font_end + 40)};
+        const auto connect = entity_ref();
+        const auto paths = connection_paths_full();
+        const bool empty_paths = !paths.extra && paths.first.empty() && paths.second.empty();
+        if (conn_kind == 2 && empty_paths) {
+          anchored_vertex = connect;
+        } else if (conn_kind == 7 && connect && !paths.extra && paths.second.empty()) {
+          LegacyFaceAnchor fa;
+          fa.face = *connect;
+          fa.params = conn_params;
+          fa.path.reserve(paths.first.size());
+          bool all_valid = true;
+          for (const auto& p : paths.first) {
+            if (!p) {
+              all_valid = false;
+              break;
+            }
+            fa.path.push_back(*p);
+          }
+          if (all_valid) anchored_face = std::move(fa);
+        }
       }
       size_t found = std::string::npos;
       for (size_t q = r.p; q + 14 <= std::min(r.d.size(), r.p + 512); ++q)
@@ -1172,8 +1323,11 @@ struct Archive {
         }
       if (found == std::string::npos) throw std::runtime_error("text delimiter not found");
       v->annotation_text = std::make_shared<LegacyText>();
+      v->annotation_text->vertex = anchored_vertex;
+      v->annotation_text->face_anchor = std::move(anchored_face);
       TextEntity annotation;
       annotation.display_leader = r.d[found - 1] != 0;
+      annotation.screen_position = anchored_screen;
       if (found >= r.p + 63) {
         annotation.leader_type = static_cast<int>(read_u32(r.d, found - 15));
         annotation.arrow_type = static_cast<int>(read_u32(r.d, found - 5));
@@ -1181,25 +1335,27 @@ struct Archive {
             Vec3{read_f64(r.d, found - 63), read_f64(r.d, found - 55), read_f64(r.d, found - 47)};
         // Same free/vertex connection header used by linear dimensions. Font
         // schema tails vary, so locate the validated connection before the label.
-        for (std::size_t q = r.p; q + 32 <= found - 63; ++q) {
-          const auto type = read_u32(r.d, q);
-          if ((type > 2) || read_u32(r.d, q + 4) != 4) continue;
-          if (q >= r.p + 16)
-            annotation.screen_position =
-                std::array<double, 2>{read_f64(r.d, q - 16), read_f64(r.d, q - 8)};
-          if (type == 0 || type == 1) {
-            annotation.point =
-                Vec3{read_f64(r.d, q + 8), read_f64(r.d, q + 16), read_f64(r.d, q + 24)};
-          } else {
-            const auto ref = read_u16(r.d, q + 32);
-            if (ref > 0 && ref < 0x7fff)
-              v->annotation_text->vertex = ref;
-            else if (ref == 0x7fff && q + 38 <= found - 63) {
-              const auto large = read_u32(r.d, q + 34);
-              if (!(large & 0x80000000)) v->annotation_text->vertex = large;
+        if (!anchored) {
+          for (std::size_t q = r.p; q + 32 <= found - 63; ++q) {
+            const auto type = read_u32(r.d, q);
+            if ((type > 2) || read_u32(r.d, q + 4) != 4) continue;
+            if (q >= r.p + 16)
+              annotation.screen_position =
+                  std::array<double, 2>{read_f64(r.d, q - 16), read_f64(r.d, q - 8)};
+            if (type == 0 || type == 1) {
+              annotation.point =
+                  Vec3{read_f64(r.d, q + 8), read_f64(r.d, q + 16), read_f64(r.d, q + 24)};
+            } else if (q + 34 <= found - 63) {
+              const auto ref = read_u16(r.d, q + 32);
+              if (ref > 0 && ref < 0x7fff)
+                v->annotation_text->vertex = ref;
+              else if (ref == 0x7fff && q + 38 <= found - 63) {
+                const auto large = read_u32(r.d, q + 34);
+                if (!(large & 0x80000000)) v->annotation_text->vertex = large;
+              }
             }
+            break;
           }
-          break;
         }
       }
       v->annotation_text->geometry = std::move(annotation);
@@ -1324,6 +1480,9 @@ struct Archive {
       auto gap = r.raw(tpos - r.p);
       v->faces_camera = gap.size() >= 9 && (gap[gap.size() - 9] & 1);
       v->shadows_face_sun = gap.size() >= 9 && (gap[gap.size() - 9] & 2);
+      // SDK-generated legacy definitions store a little-endian u32 immediately
+      // before the final definition-kind u32 (eight bytes before CThumbnail).
+      v->no_scale_mask = ver >= 7 && gap.size() >= 8 ? read_u32(gap, gap.size() - 8) : 0;
       // the last u32 before the thumbnail is 1 for the definition of a group and 0
       // for a component's (what SketchUp's SUComponentDefinitionGetType reports),
       // measured against SketchUp 2025's own counts
@@ -1333,9 +1492,14 @@ struct Archive {
       auto thumbnail = object("CThumbnail");
       if (std::get<2>(thumbnail)) v->camera = std::get<2>(thumbnail)->camera;
     } else if (n == "CComponentInstance" || n == "CGroup") {
-      v->attrs = preamble(v.get());
+      std::string lead_cls;
+      v->attrs = preamble(v.get(), &lead_cls);
       v->k = "instance";
       draw(*v);
+      if (ver < kFirstV4 && v->attrs && lead_cls == "CMaterial") {
+        v->mat = int(*v->attrs);
+        v->attrs.reset();
+      }
       auto q = object("CComponentDefinition");
       v->def = std::get<0>(q);
       v->xf = r.f64s(13);
@@ -1343,6 +1507,18 @@ struct Archive {
       // write one); where it is optional, take it only if a string is there.
       if (ver >= kFirstNamedInstance || r.marker()) v->name = r.utf16();
       if (legacy_instance_has_guid(ver)) r.raw(16);
+    } else if (n == "CCustomLineStyle") {
+      // A tag's line style (SketchUp 2019 and 2020, "Dash", "Solid Basic", ...).
+      // Written inline where a tag first uses it, taking a store-map slot.
+      // SketchUp 2020 opens it with one entity preamble; SketchUp 2019 writes
+      // the preamble twice, followed by name, dash pattern and three doubles.
+      early_preamble(v.get());
+      if (ver < kFirstSinglePreambleLineStyle) early_preamble(v.get());
+      v->k = "linestyle";
+      v->name = r.utf16();
+      v->label = r.utf16();
+      r.f64s(3);
+      seen_line_style = true;
     } else
       throw std::runtime_error("no legacy reader for " + n);
     return v;
@@ -1351,7 +1527,7 @@ struct Archive {
   // Reads one typed CAttributeNamed value off the stream. Matches Python's
   // `_read_attr_named.read_typed` - int/float/str/None/3-tuple/list, not a
   // stringified view. `properties` still stringifies via stringify_attr_dict.
-  ParsedAttribute typed(uint8_t t) {
+  ParsedAttribute typed(uint8_t t, std::size_t attr_depth = 0) {
     switch (t) {
       case 0:
         return ParsedAttribute::null();
@@ -1368,11 +1544,16 @@ struct Archive {
       case 12:
         return ParsedAttribute::from_length(r.f64());  // Length (a double, inches)
       case 11: {
+        if (attr_depth >= kMaxLegacyDepth) {
+          throw SkpParseError("legacy attribute array nesting exceeds maximum depth (" +
+                                  std::to_string(kMaxLegacyDepth) + ")",
+                              ParseStage::legacy_walk, {}, {}, {}, r.p);
+        }
         auto n = r.u32();
         if (n > 100000) throw std::runtime_error("attr array too large");
         std::vector<ParsedAttribute> items;
         items.reserve(n);
-        while (n--) items.push_back(typed(r.u8()));
+        while (n--) items.push_back(typed(r.u8(), attr_depth + 1));
         return ParsedAttribute::from_array(std::move(items));
       }
       case 17: {  // 3D point (Geom::Point3d)
@@ -1429,10 +1610,13 @@ struct Archive {
         auto& listed = inline_stack[depth];
         listed.erase(std::remove(listed.begin(), listed.end(), std::get<0>(item)), listed.end());
         v.push_back(std::move(item));
+      } catch (const SkpParseError&) {
+        throw;
       } catch (...) {
         if (root) {
           // over-declared root counts run into the document tail - stop
           r.p = save;
+          root_stopped_early = true;
           break;
         }
         if (has_burn_credit) {
@@ -1457,6 +1641,14 @@ struct Archive {
       if (v.size() >= n) break;
       const auto& e = slots.at(slot);
       v.emplace_back(slot, e.name, e.v);
+    }
+    if (root && root_stopped_early) {
+      // Burned indices count phantom entries the stream never carries (see
+      // register_burn()); the rest of the shortfall is entities the reader
+      // couldn't read and dropped.
+      const uint64_t phantoms = uint64_t(std::max(0, burn_stack.back()));
+      const uint64_t missing = n > v.size() ? n - v.size() : 0;
+      unread_root_entities = missing > phantoms ? missing - phantoms : 0;
     }
     return v;
   }
@@ -1559,7 +1751,7 @@ std::vector<uint64_t> probe_layer_anchor_bases(const ByteBuffer& data, int ver, 
   std::vector<uint64_t> layer_slots;
   for (uint32_t i = 0; i < layer_count; ++i) {
     auto q = boot.object("CLayer");
-    layer_slots.push_back(std::get<0>(q));
+    if (!std::get<1>(q).empty()) layer_slots.push_back(std::get<0>(q));
   }
   boot.collect_trailing_layers(&layer_slots, nullptr, true);
   auto anchor = boot.object();
@@ -1600,6 +1792,8 @@ WalkResult walk_with_bases(const ByteBuffer& data, int ver, size_t start, uint32
     size_t at = 0;
     try {
       return walk_model(data, ver, start, mat_count, base, &at);
+    } catch (const SkpParseError&) {
+      throw;
     } catch (const std::exception&) {
       if (!best_exc || at > best_at) {
         best_exc = std::current_exception();
@@ -1613,14 +1807,7 @@ WalkResult walk_with_bases(const ByteBuffer& data, int ver, size_t start, uint32
 
 // True when the bytes at `at` begin a CComponentDefinition record: its
 // first-use class declaration, or a class-ref to its known slot.
-bool definition_starts_at(Archive& ar, size_t at) {
-  const auto& d = ar.r.d;
-  if (at + 26 <= d.size() && d[at] == 0xff && d[at + 1] == 0xff &&
-      std::equal(d.begin() + at + 6, d.begin() + at + 26, "CComponentDefinition"))
-    return true;
-  auto cs = ar.class_slot.find("CComponentDefinition");
-  return cs != ar.class_slot.end() && is_class_ref(d, at, cs->second);
-}
+bool definition_starts_at(Archive& ar, size_t at) { return ar.definition_starts_at(at); }
 
 // The walk proper, on a caller-owned archive so walk_model can report how far
 // it got when it throws.
@@ -1727,7 +1914,7 @@ ParsedAttrDictionaries extract_legacy_attribute_dictionaries(
   if (ai == slots.end() || !ai->second.v) return out;
   for (auto& ent : ai->second.v->ents) {
     auto& ev = std::get<2>(ent);
-    if (!ev || ev->k != "dict" || ev->name.empty()) continue;
+    if (!ev || ev->k != "dict") continue;
     out[ev->name] = ev->entries;
   }
   return out;
@@ -1738,16 +1925,17 @@ void add_edge(GeometryBuilder& b, uint64_t s, const V& e,
   if (b.edges.count(s)) return;
   for (auto id : {e.v1, e.v2}) {
     auto i = slots.find(id);
-    if (i != slots.end() && i->second.v && i->second.v->k == "vertex") {
-      b.vertices[id] = i->second.v->xyz;
-      b.persistent_ids[id] = i->second.v->native_pid;
-    }
+    if (i == slots.end() || !i->second.v || i->second.v->k != "vertex")
+      throw std::runtime_error("edge vertex pointer is not a CVertex");
+    b.vertices[id] = i->second.v->xyz;
+    b.persistent_ids[id] = i->second.v->native_pid;
   }
   b.edges[s] = {EntityId(e.v1), EntityId(e.v2)};
   b.persistent_ids[s] = e.native_pid;
   b.edge_flags[s] =
       pack_draw(e.hidden, e.soft, e.smooth, e.locked, e.casts_shadows, e.receives_shadows);
   b.edge_dictionaries[s] = extract_legacy_attribute_dictionaries(e.attrs, slots);
+  if (e.layer) b.edge_layers[s] = std::to_string(e.layer);
   // The edge's parent Curve (the CCurve/CArcCurve slot) and, if that curve is an analytic arc, its
   // frame: it arrives on the edge that first references the CArcCurve; every later edge on the arc
   // back-refs it.
@@ -1770,6 +1958,103 @@ void add_edge(GeometryBuilder& b, uint64_t s, const V& e,
 // faces) - this just looks up that one dictionary by name, mirroring what
 // the VFF path's dynamic-properties extraction does for D007/DC05 TLV
 // data.
+
+std::optional<Vec3> resolve_legacy_face_anchor(const LegacyFaceAnchor& anchor,
+                                               const std::unordered_map<uint64_t, Entry>& slots) {
+  const double c0 = anchor.params[0];
+  const double c1 = anchor.params[1];
+  const double c2 = anchor.params[2];
+  if (!std::isfinite(c0) || !std::isfinite(c1) || !std::isfinite(c2)) return std::nullopt;
+  const auto fit = slots.find(anchor.face);
+  if (fit == slots.end() || !fit->second.v || fit->second.v->k != "face") return std::nullopt;
+  const auto& fval = *fit->second.v;
+  if (fval.plane.size() < 3 || fval.loops.empty() || !fval.loops[0] ||
+      fval.loops[0]->uses.size() < 3) {
+    return std::nullopt;
+  }
+  const double nx = fval.plane[0];
+  const double ny = fval.plane[1];
+  const double nz = fval.plane[2];
+  if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) return std::nullopt;
+  const double n_len = std::sqrt(nx * nx + ny * ny + nz * nz);
+  if (!std::isfinite(n_len) || n_len < 1e-12) return std::nullopt;
+  const double nhx = nx / n_len;
+  const double nhy = ny / n_len;
+  const double nhz = nz / n_len;
+
+  std::vector<Vec3> pts;
+  pts.reserve(fval.loops[0]->uses.size());
+  for (const auto& u : fval.loops[0]->uses) {
+    if (!u) return std::nullopt;
+    const auto eit = slots.find(u->edge);
+    if (eit == slots.end() || !eit->second.v || eit->second.v->k != "edge") return std::nullopt;
+    const uint64_t vs = u->sense ? eit->second.v->v2 : eit->second.v->v1;
+    const auto vit = slots.find(vs);
+    if (vit == slots.end() || !vit->second.v || vit->second.v->k != "vertex") return std::nullopt;
+    const Vec3& xyz = vit->second.v->xyz;
+    if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) {
+      return std::nullopt;
+    }
+    pts.push_back(xyz);
+  }
+  if (pts.size() < 3) return std::nullopt;
+  const double p0x = pts[0][0];
+  const double p0y = pts[0][1];
+  const double p0z = pts[0][2];
+  double uhx = 0.0;
+  double uhy = 0.0;
+  double uhz = 0.0;
+  bool found_u = false;
+  for (std::size_t i = 1; i < pts.size(); ++i) {
+    const double dx = pts[i][0] - p0x;
+    const double dy = pts[i][1] - p0y;
+    const double dz = pts[i][2] - p0z;
+    const double u_len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (std::isfinite(u_len) && u_len >= 1e-12) {
+      uhx = dx / u_len;
+      uhy = dy / u_len;
+      uhz = dz / u_len;
+      found_u = true;
+      break;
+    }
+  }
+  if (!found_u) return std::nullopt;
+  const double vhx = nhy * uhz - nhz * uhy;
+  const double vhy = nhz * uhx - nhx * uhz;
+  const double vhz = nhx * uhy - nhy * uhx;
+  double u_min = 0.0;
+  double u_max = 0.0;
+  double v_min = 0.0;
+  double v_max = 0.0;
+  for (std::size_t i = 1; i < pts.size(); ++i) {
+    const double dx = pts[i][0] - p0x;
+    const double dy = pts[i][1] - p0y;
+    const double dz = pts[i][2] - p0z;
+    const double du = dx * uhx + dy * uhy + dz * uhz;
+    const double dv = dx * vhx + dy * vhy + dz * vhz;
+    if (du < u_min) u_min = du;
+    if (du > u_max) u_max = du;
+    if (dv < v_min) v_min = dv;
+    if (dv > v_max) v_max = dv;
+  }
+  const double su = c0 * (u_max - u_min);
+  const double sv = c1 * (v_max - v_min);
+  Vec3 pt{p0x + su * uhx + sv * vhx + c2 * nhx, p0y + su * uhy + sv * vhy + c2 * nhy,
+          p0z + su * uhz + sv * vhz + c2 * nhz};
+  if (!std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2])) return std::nullopt;
+  for (auto it = anchor.path.rbegin(); it != anchor.path.rend(); ++it) {
+    const auto iit = slots.find(*it);
+    if (iit == slots.end() || !iit->second.v || iit->second.v->k != "instance" ||
+        iit->second.v->xf.size() < 13) {
+      return std::nullopt;
+    }
+    pt = transform_point(iit->second.v->xf, pt);
+    if (!std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2])) {
+      return std::nullopt;
+    }
+  }
+  return pt;
+}
 
 void fill(GeometryBuilder& b,
           const std::vector<std::tuple<uint64_t, std::string, std::shared_ptr<V>>>& ents,
@@ -1890,6 +2175,9 @@ void fill(GeometryBuilder& b,
         if (it != slots.end() && it->second.v && it->second.v->k == "vertex")
           te.point = it->second.v->xyz;
       }
+      if (!te.point && v->annotation_text && v->annotation_text->face_anchor) {
+        te.point = resolve_legacy_face_anchor(*v->annotation_text->face_anchor, slots);
+      }
       if (v->layer) te.layer = std::to_string(v->layer);
       te.text = v->text;
       te.persistent_id = v->native_pid;
@@ -1944,6 +2232,7 @@ void fill(GeometryBuilder& b,
 // legacy._scan_pages exactly.
 constexpr uint32_t kPageAllowedFlags[] = {0xc00, 0xc20};
 constexpr uint32_t kPageHiddenLayersBit = 0x20;
+constexpr uint32_t kPageKnownFlags = 0x1FF;
 
 bool is_allowed_page_flags(uint32_t flags) {
   for (auto f : kPageAllowedFlags)
@@ -1982,7 +2271,11 @@ void skip_typed_ref(LegacySlotTable& slots, R& r, const std::string& cls_name,
   if (tag & 0x8000) {
     uint64_t cslot = tag & 0x7fff;
     auto it = slots.slots.find(cslot);
-    if (it == slots.slots.end() || !it->second.cls || it->second.name != cls_name)
+    if (it == slots.slots.end()) {
+      slots.slots[cslot] = {true, cls_name, 0, {}};
+      it = slots.slots.find(cslot);
+    }
+    if (!it->second.cls || it->second.name != cls_name)
       throw std::runtime_error("unexpected " + cls_name + " class-ref");
     r.u16();
     read_body(r);
@@ -2109,6 +2402,7 @@ std::vector<RawPage> scan_pages_for_layers(const ByteBuffer& data, std::size_t s
       RawPage page;
       page.name = std::move(name);
       page.hidden_layer_ids = std::move(hidden_ids);
+      if (!(flags & ~kPageKnownFlags)) page.capture_flags = flags;
       pages.push_back(std::move(page));
     } catch (const std::exception&) {
       continue;
@@ -2129,34 +2423,38 @@ std::vector<RawPage> scan_pages_for_layers(const ByteBuffer& data, std::size_t s
 //
 // The scene list sits in the document tail as a u32 count right before the first record (which
 // declares the CViewPage class), then one record per scene, then a ref to the selected scene. A
-// record is: the class tag | a null attribute ref | (schema 13+, SketchUp 2016+, only) a pid | name
-// | description | u32 capture flags | the camera (CCamera, or null) | the thumbnail (CDib, or
-// null) | (schema 13) a byte | then one section per capture flag that is set:
+// record is: the class tag | a null attribute ref | (schema 13+, SketchUp 2017+) a pid | name |
+// description | u32 capture flags | the camera (CCamera, or null) | the thumbnail (CDib, or null) |
+// (schema 13) a byte | then one section per capture flag that is set:
 //
 //   0x02 style       the rendering options (length by file version, see rendering_options_len)
 //                    + a CSkpStyle ref or object
-//   0x04 shadows     2 bytes (schema 13+: 3) + the shadow info
-//   0x08 axes        (schema 13+: a flag byte +) 110 bytes
-//   0x10 hidden      a byte, u32 n, n entity refs
+//   0x04 shadows     2 bytes (2017+: 3) + the shadow info
+//   0x08 axes        (2017+: a pid byte +) 108 bytes + a closing byte. That byte was read as the
+//                    start of the hidden section; a scene that saves hidden objects but not the
+//                    axes (openskp#472) shows it belongs here
+//   0x10 hidden      u32 n, n refs to the entities the scene hides (groups, component
+//                    instances, and edges or faces hidden as geometry); 2017 to 2019 files list
+//                    only those at model level
 //   0x20 layers      u32 n, n refs to the layers (tags) the scene hides
 //   0x40 sections    u32 n, n section-plane refs
 //
 // | 22 bytes (transition and delay time, flags) | u32 n + an n-byte PNG.
 //
-// Schema 15 (a file saved through the C API as 2017 to 2020) differs: flag 0x01 is the camera,
-// which is only there when the flag is set, with no CDib tag, no byte after it and no thumbnail;
-// the rendering options are 3 bytes longer; the style options have two more value types
-// (3: 2 bytes, 5: 4 bytes); and the trailer is 21 bytes with no PNG after it.
+// Schema 15 (a file saved through the C API as 2015 to 2020; persistent ids start at 2017) differs:
+// flag 0x01 is the camera, which is only there when the flag is set, with no CDib tag, no byte
+// after it and no thumbnail; the rendering options are 2 bytes longer (3 in 2017+); the style
+// options have two more value types (3: 2 bytes, 5: 4 bytes); and the trailer is 21 bytes with no
+// PNG after it.
 //
 // A record this reader can't fully read, or flags outside 0x1FF, make read_page_list give up (it
 // returns nullopt) and parse_legacy falls back to scan_pages_for_layers, which finds scene names
 // and hidden layers only - the same order as Python.
 namespace {
 
-constexpr uint32_t kPageKnownFlags = 0x1FF;
-constexpr size_t kPageAxesLen = 110;
+constexpr size_t kPageAxesLen = 108;
 constexpr size_t kPageTrailerLen = 22;
-constexpr size_t kShadowInfoFixedLen = 60;  // after the city and country strings
+constexpr size_t kShadowInfoFixedLen = 62;  // after the city and country strings
 
 // The rendering options' length by SketchUp major version, measured on the model-level copy of the
 // same block in every fixture from 2014 to 2020 (and in the 2020 scene); other versions aren't
@@ -2278,11 +2576,11 @@ void read_page_camera(R& r, RawPage& page) {
   page.ortho_height = ortho_height;
 }
 
-// A CSkpStyle object's body: no attributes, a pid (schema 2+), GUID, a string, u32, name,
+// A CSkpStyle object's body: no attributes, a pid (schema 2+ in 2017+), GUID, a string, u32, name,
 // description, then its options - each a u32 key and a u32 count of (u32 type, value) pairs.
-void skip_page_style(R& r, int schema) {
+void skip_page_style(R& r, int schema, bool has_pid) {
   if (r.u16() != 0) throw PageError("style with attributes");
-  if (schema >= 2) skip_page_pid(r);
+  if (schema >= 2 && has_pid) skip_page_pid(r);
   r.raw(16);
   r.utf16();
   r.u32();
@@ -2317,11 +2615,13 @@ RawPage read_page_record(Archive& ar, R& r, PageClasses& classes) {
     throw PageError("expected a CViewPage record");
   int schema = classes.object(r, kind, slot, "CViewPage");
   if (r.u16() != 0) throw PageError("scene with attributes");
-  if (schema >= 13) skip_page_pid(r);
+  const bool has_pid = schema >= 13 && ar.ver >= 17;
+  if (has_pid) skip_page_pid(r);
   RawPage page;
   page.name = r.utf16();
   r.utf16();  // description
   uint32_t flags = r.u32();
+  page.capture_flags = flags;
   if (flags & ~kPageKnownFlags) throw PageError("scene capture flags");
   if (schema >= 15) {
     // saved through SketchUp's C API: the camera is there when its flag is, and there is no
@@ -2348,24 +2648,21 @@ RawPage read_page_record(Archive& ar, R& r, PageClasses& classes) {
   if (flags & 0x02) {
     int base = rendering_options_len(ar.ver);
     if (base < 0) throw PageError("rendering options of an unknown version");
-    r.raw(size_t(base + (schema >= 15 ? 3 : 0)));
+    r.raw(size_t(base + (schema >= 15 ? (has_pid ? 3 : 2) : 0)));
     std::tie(kind, slot) = read_page_tag(r);
     if (kind == PageTag::decl || kind == PageTag::class_ref)
-      skip_page_style(r, classes.object(r, kind, slot, "CSkpStyle"));
+      skip_page_style(r, classes.object(r, kind, slot, "CSkpStyle"), has_pid);
   }
   if (flags & 0x04) {
-    r.raw(schema >= 13 ? 3 : 2);
+    r.raw(has_pid ? 3 : 2);
     r.u32();  // time
     r.u8();
     r.utf16();  // city
     r.utf16();  // country
     r.raw(kShadowInfoFixedLen);
   }
-  if (flags & 0x08) r.raw(kPageAxesLen + (schema >= 13 ? 1 : 0));
-  if (flags & 0x10) {
-    r.u8();
-    read_page_refs(r, r.u32());
-  }
+  if (flags & 0x08) r.raw(kPageAxesLen + 1 + (has_pid ? 1 : 0));
+  if (flags & 0x10) page.hidden_entity_ids = read_page_refs(r, r.u32());
   if (flags & 0x20) page.hidden_layer_ids = read_page_refs(r, r.u32());
   if (flags & 0x40) read_page_refs(r, r.u32());
   if (schema >= 15) {
@@ -2422,11 +2719,227 @@ std::optional<std::vector<RawPage>> read_page_list(const ByteBuffer& data, Archi
           kept.push_back(id);
       }
       page.hidden_layer_ids = std::move(kept);
+      // hidden entities: archive slots to the persistent ids the entities carry (2017+ files);
+      // a ref to a slot with no entity or no persistent id is dropped
+      std::vector<EntityId> pids;
+      for (auto id : page.hidden_entity_ids) {
+        std::optional<uint64_t> walker = id;
+        if (!ar.burns.empty() && id >= ar.burns[0].first) walker = ar.translate_ref(id);
+        if (!walker) continue;
+        auto it = ar.slots.find(*walker);
+        if (it == ar.slots.end() || it->second.cls || !it->second.v) continue;
+        if (it->second.v->native_pid) pids.push_back(EntityId(it->second.v->native_pid));
+      }
+      page.hidden_entity_ids = std::move(pids);
     }
     return pages;
   } catch (const std::exception&) {
     return std::nullopt;
   }
+}
+
+int face_colors_distance_after_camera(int ver) {
+  if (ver == 4) return 50;
+  if (ver == 5) return 61;
+  if (ver >= 6 && ver <= 16) return 63;
+  if (ver == 17 || ver == 18) return 64;
+  if (ver == 19) return 65;
+  if (ver == 20) return 66;
+  return -1;
+}
+
+int color_by_tag_distance_after_camera(int ver) {
+  if (ver == 4 || ver == 5) return 29;
+  if (ver >= 6 && ver <= 16) return 31;
+  if (ver == 17 || ver == 18) return 32;
+  if (ver == 19 || ver == 20) return 33;
+  return -1;
+}
+
+std::optional<std::size_t> camera_end_offset(const ByteBuffer& data, int ver) {
+  std::size_t cam_end = std::string::npos;
+  for (std::size_t i = 0; i + 13 <= data.size(); ++i) {
+    if (data[i] == 0xFF && data[i + 1] == 0xFF && data[i + 4] == 0x07 && data[i + 5] == 0x00 &&
+        data[i + 6] == 'C' && data[i + 7] == 'C' && data[i + 8] == 'a' && data[i + 9] == 'm' &&
+        data[i + 10] == 'e' && data[i + 11] == 'r' && data[i + 12] == 'a') {
+      cam_end = i + 13;
+      break;
+    }
+  }
+  if (cam_end == std::string::npos) return std::nullopt;
+  std::size_t p = cam_end;
+  if (p + 139 > data.size()) return std::nullopt;
+  p += 139;
+  if (p + 4 > data.size() || data[p] != 0xFF || data[p + 1] != 0xFE || data[p + 2] != 0xFF) {
+    return std::nullopt;
+  }
+  std::uint64_t n = data[p + 3];
+  p += 4;
+  if (n == 0xFF) {
+    if (p + 2 > data.size()) return std::nullopt;
+    n = read_u16(data, p);
+    p += 2;
+    if (n == 0xFFFF) {
+      if (p + 4 > data.size()) return std::nullopt;
+      n = read_u32(data, p);
+      p += 4;
+    }
+  }
+  if (n > (data.size() - p) / 2) return std::nullopt;
+  p += static_cast<std::size_t>(2 * n);
+  const auto tail = static_cast<std::size_t>(ver >= 6 ? 33 : 10);
+  if (tail > data.size() - p) return std::nullopt;
+  return p + tail;
+}
+
+std::optional<std::pair<Color3, Color3>> model_face_colors(const ByteBuffer& data, int ver) {
+  int distance = face_colors_distance_after_camera(ver);
+  if (distance < 0) return std::nullopt;
+  auto cam_end = camera_end_offset(data, ver);
+  if (!cam_end || static_cast<std::size_t>(distance) > data.size() - *cam_end) return std::nullopt;
+  const std::size_t at = *cam_end + static_cast<std::size_t>(distance);
+  if (8 > data.size() - at || data[at + 3] != 0xFF || data[at + 7] != 0xFF) {
+    return std::nullopt;
+  }
+  return std::make_pair(Color3{data[at], data[at + 1], data[at + 2]},
+                        Color3{data[at + 4], data[at + 5], data[at + 6]});
+}
+
+bool model_color_by_tag(const ByteBuffer& data, int ver) {
+  int distance = color_by_tag_distance_after_camera(ver);
+  if (distance < 0) return false;
+  auto cam_end = camera_end_offset(data, ver);
+  if (!cam_end || static_cast<std::size_t>(distance) >= data.size() - *cam_end) return false;
+  const auto val = data[*cam_end + static_cast<std::size_t>(distance)];
+  return val <= 1 && val == 1;
+}
+
+std::optional<std::size_t> find_bytes_range(const ByteBuffer& hay, const std::uint8_t* needle,
+                                            std::size_t needle_len, std::size_t from,
+                                            std::size_t to) {
+  to = std::min(to, hay.size());
+  if (from >= to || needle_len == 0 || needle_len > to - from) return std::nullopt;
+  for (std::size_t i = from; i + needle_len <= to; ++i) {
+    if (std::memcmp(&hay[i], needle, needle_len) == 0) return i;
+  }
+  return std::nullopt;
+}
+
+// The MODEL's own attribute dictionaries of a classic file (Python's
+// `_premodel_attribute_dictionaries`, #532). They sit in the model header
+// region before the material manager, layer list, and definitions.
+ParsedAttrDictionaries premodel_attribute_dictionaries(const ByteBuffer& data, int ver) {
+  ParsedAttrDictionaries out;
+
+  std::size_t end = data.size();
+  for (const char* name : {"CMaterial", "CLayer", "CComponentDefinition"}) {
+    const std::size_t nlen = std::strlen(name);
+    std::vector<std::uint8_t> tail(2 + nlen);
+    tail[0] = static_cast<std::uint8_t>(nlen & 0xFFu);
+    tail[1] = static_cast<std::uint8_t>((nlen >> 8) & 0xFFu);
+    std::memcpy(&tail[2], name, nlen);
+    std::size_t from = 0;
+    while (auto at = find_bytes_range(data, tail.data(), tail.size(), from + 4, end)) {
+      if (data[*at - 4] == 0xFF && data[*at - 3] == 0xFF) {
+        end = std::min(end, *at - 4);
+        break;
+      }
+      from = *at - 3;
+    }
+  }
+
+  static constexpr std::uint8_t kContainer[] = {
+      0x13, 0x00, 'C', 'A', 't', 't', 'r', 'i', 'b', 'u', 't',
+      'e',  'C',  'o', 'n', 't', 'a', 'i', 'n', 'e', 'r',
+  };
+  static constexpr std::uint8_t kNewClassTag[] = {0xFF, 0xFF};
+  auto cls = find_bytes_range(data, kNewClassTag, 2, 0, end);
+  while (cls) {
+    if (*cls + 4 + sizeof(kContainer) <= end &&
+        std::memcmp(&data[*cls + 4], kContainer, sizeof(kContainer)) == 0) {
+      break;
+    }
+    cls = find_bytes_range(data, kNewClassTag, 2, *cls + 1, end);
+  }
+  if (!cls) return out;
+
+  const std::size_t gap = ver >= 17 ? 5 : 4;
+  std::vector<std::pair<std::uint16_t, std::size_t>> counts;
+  for (std::size_t i = *cls; i + 2 + 2 + gap + 3 <= end; ++i) {
+    const bool ok = data[i] != 0 && (data[i + 1] & 0x80) != 0 && data[i + 2] == 0 &&
+                    data[i + 3] == 0 && (ver < 17 || data[i + 4] == 0) &&
+                    data[i + 4 + gap] == 0xFF && data[i + 4 + gap + 1] == 0xFE &&
+                    data[i + 4 + gap + 2] == 0xFF;
+    if (ok) {
+      const std::uint16_t tag = static_cast<std::uint16_t>(read_u16(data, i) & 0x7FFFu);
+      auto found = std::find_if(counts.begin(), counts.end(),
+                                [tag](const auto& p) { return p.first == tag; });
+      if (found != counts.end()) {
+        ++found->second;
+      } else {
+        counts.emplace_back(tag, 1);
+      }
+    }
+  }
+
+  std::uint64_t named = 3;
+  std::size_t best_count = 0;
+  for (const auto& [tag, count] : counts) {
+    if (count > best_count) {
+      best_count = count;
+      named = tag;
+    }
+  }
+  const std::uint64_t base = std::max<std::uint64_t>(named >= 2 ? named - 2 : 0, 1);
+
+  Archive ar(data, ver);
+  ar.next = base;
+  ar.base = base;
+  std::vector<std::uint64_t> containers;
+  ar.r.p = *cls;
+  try {
+    auto [slot, cname, val] = ar.object();
+    if (cname == "CAttributeContainer" && val) containers.push_back(slot);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (...) {
+    return out;
+  }
+
+  auto cit = ar.class_slot.find("CAttributeContainer");
+  if (cit != ar.class_slot.end() && (0x8000u | cit->second) <= 0xFFFFu) {
+    const std::uint16_t tag_val = static_cast<std::uint16_t>(0x8000u | cit->second);
+    const std::uint8_t tag_bytes[2] = {
+        static_cast<std::uint8_t>(tag_val & 0xFFu),
+        static_cast<std::uint8_t>((tag_val >> 8) & 0xFFu),
+    };
+    std::size_t pos = ar.r.p;
+    while (auto at = find_bytes_range(data, tag_bytes, 2, pos, end)) {
+      const auto saved = ar.next;
+      ar.r.p = *at;
+      try {
+        auto [slot, cname, val] = ar.object();
+        if (cname == "CAttributeContainer" && val) containers.push_back(slot);
+        pos = std::max(ar.r.p, *at + 1);
+      } catch (const std::bad_alloc&) {
+        throw;
+      } catch (...) {
+        ar.next = saved;
+        pos = *at + 1;
+      }
+    }
+  }
+
+  for (auto slot : containers) {
+    for (auto& [dict_name, entries] : extract_legacy_attribute_dictionaries(slot, ar.slots)) {
+      auto& dst = out[dict_name];
+      for (auto& [k, v] : entries) dst[k] = std::move(v);
+    }
+  }
+  // `ModelProperties` (Name, Description, IsDynamic, ...) is SketchUp's own
+  // model-info record, not listed by `Sketchup::Model#attribute_dictionaries`.
+  out.erase("ModelProperties");
+  return out;
 }
 
 }  // namespace
@@ -2446,6 +2959,41 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
     std::smatch vm;
     std::regex_search(ascii, vm, std::regex("\\{(\\d+)\\."));
     int ver = std::stoi(vm[1]);
+
+    // Root behavior (the scale-grip mask) is the u32 right before the first
+    // UTF-16 CString header (ff fe ff) after the version-map terminator. A file
+    // saved by SketchUp itself puts a CDib thumbnail (PNG) in between, so the
+    // distance from the terminator is not fixed: skip the thumbnail first, then
+    // anchor on the string header. SU3..6 predate scale-handle masks.
+    if (ver >= 7) {
+      ByteBuffer marker;
+      for (const char ch : std::string("End-Of-Version-Map")) {
+        marker.push_back(static_cast<std::uint8_t>(ch));
+        marker.push_back(0);
+      }
+      auto found = std::search(data.begin(), data.end(), marker.begin(), marker.end());
+      if (found != data.end()) {
+        const auto start = static_cast<std::size_t>(found - data.begin()) + marker.size();
+        auto scan = data.begin() + static_cast<std::ptrdiff_t>(start);
+        const auto window = [&](std::size_t from, std::size_t n) {
+          return data.begin() + static_cast<std::ptrdiff_t>(std::min(data.size(), from + n));
+        };
+        const std::string cdib = "CDib", iend = "IEND";
+        if (std::search(scan, window(start, 64), cdib.begin(), cdib.end()) != window(start, 64)) {
+          // Skip the PNG: IEND plus its four-byte CRC.
+          auto end_chunk = std::search(scan, data.end(), iend.begin(), iend.end());
+          if (end_chunk != data.end())
+            scan = end_chunk + std::min<std::ptrdiff_t>(8, data.end() - end_chunk);
+        }
+        const std::uint8_t header[] = {0xff, 0xfe, 0xff};
+        const auto from = static_cast<std::size_t>(scan - data.begin());
+        auto str = std::search(scan, window(from, 96), header, header + 3);
+        if (str != window(from, 96)) {
+          const auto at = static_cast<std::size_t>(str - data.begin());
+          if (at >= start + 4) out.root.no_scale_mask = read_u32(data, at - 4);
+        }
+      }
+    }
 
     // anchor: the material manager (u32 count right before the first
     // CMaterial new-class record); zero-material files have no CMaterial
@@ -2474,8 +3022,10 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
         }
       if (lh == std::string::npos)
         throw std::runtime_error("no CMaterial or CLayer class record found");
+      size_t hdr_len = ver >= 17 ? 9 : (ver < kFirstV4 ? 4 : 8);
+      if (lh < hdr_len) throw std::out_of_range("legacy archive truncated");
       mc = 0;
-      start = lh - (ver >= 17 ? 9 : 8);
+      start = lh - hdr_len;
     }
 
     std::vector<uint64_t> bases;
@@ -2488,6 +3038,13 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
     WalkResult walked = walk_with_bases(data, ver, start, mc, bases);
     Archive& ar = walked.ar;
     auto& root = walked.root;
+    out.unread_root_entities = ar.unread_root_entities;
+    if (out.unread_root_entities != 0) {
+      emit_log(o, LogLevel::warning,
+               "Classic .skp root entity list stopped early after " + std::to_string(root.size()) +
+                   " entities (" + std::to_string(out.unread_root_entities) +
+                   " unread): this file was read only in part");
+    }
     auto& layers = walked.layers;
     auto& mats = walked.materials;
     for (auto& m : mats) {
@@ -2530,6 +3087,8 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
       out.layer_colors[l.second->name] = {uint8_t(l.second->r), uint8_t(l.second->g),
                                           uint8_t(l.second->b)};
       out.layer_hidden[l.second->name] = l.second->hidden != 0;
+      if (!l.second->line_style.empty())
+        out.layer_line_styles[l.second->name] = l.second->line_style;
       auto dicts = extract_legacy_attribute_dictionaries(l.second->attrs, ar.slots);
       out.layer_parsed_dictionaries[l.second->name] = dicts;
       // Layer::attribute_dictionaries stays string-typed by design (matches
@@ -2567,6 +3126,7 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
         d.guid = s.second.v->guid;
         d.always_faces_camera = s.second.v->faces_camera;
         d.shadows_face_sun = s.second.v->shadows_face_sun;
+        d.no_scale_mask = s.second.v->no_scale_mask;
         d.is_image = image_def_ids.count(s.first) != 0;
         d.is_group = s.second.v->is_group;
         d.type_known = s.second.v->type_known;
@@ -2575,12 +3135,37 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
       }
     fill(out.root.builder, root, ar.slots);
     try {
+      out.face_colors = model_face_colors(data, ar.ver);
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (...) {
+      out.face_colors = std::nullopt;
+    }
+    try {
+      out.color_by_tag = model_color_by_tag(data, ar.ver);
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (...) {
+      out.color_by_tag = false;
+    }
+    try {
+      out.model_attribute_dicts = premodel_attribute_dictionaries(data, ar.ver);
+      out.root.parsed_dictionaries = out.model_attribute_dicts;
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (...) {
+      out.model_attribute_dicts.clear();
+      out.root.parsed_dictionaries.clear();
+    }
+    try {
       // whole scene records first; the narrow scan only when the full reader gives up on one
       auto pages = read_page_list(data, ar);
       out.pages = pages ? std::move(*pages)
                         : scan_pages_for_layers(data, ar.r.p,
                                                 LegacySlotTable{ar.slots, ar.class_slot, ar.next});
-    } catch (const std::exception&) {
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (...) {
       out.pages.clear();
     }
     emit_progress(o, ParseStage::legacy_defs, out.definitions.size(), out.definitions.size());
@@ -2589,6 +3174,11 @@ RawParsed parse_legacy(const ByteBuffer& data, const ParseOptions& o) {
     return out;
   } catch (const SkpParseError&) {
     throw;
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw SkpParseError(std::string("legacy .skp parse failed: ") + e.what(),
+                        ParseStage::legacy_walk, {}, {}, {}, {}, {}, std::current_exception());
   } catch (...) {
     throw SkpParseError("legacy .skp parse failed", ParseStage::legacy_walk, {}, {}, {}, {}, {},
                         std::current_exception());

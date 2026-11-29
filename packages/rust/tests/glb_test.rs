@@ -5,9 +5,18 @@ mod gltf_helper;
 
 use gltf_helper::{int, load_glb, numbers, string};
 use openskp::{
-    export_glb, to_glb, GlbError, GlbOptions, GlbPrimitive, GltfMaterial, PbrMetallicRoughness,
-    Scene, SceneTexture, SkpFile,
+    export_glb, to_glb, to_instanced_glb, GlbError, GlbOptions, GlbPrimitive, GltfMaterial,
+    InstancedGlbOptions, InstancedMeshResource, InstancedNode, InstancedScene, LocalPrimitive,
+    PbrMetallicRoughness, Scene, SceneTexture, SkpFile,
 };
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 fn material(
     name: &str,
@@ -26,6 +35,7 @@ fn material(
             base_color_texture: None,
         },
         double_sided,
+        ..Default::default()
     }
 }
 
@@ -37,6 +47,8 @@ fn flat_triangle() -> GlbPrimitive {
         indices: vec![0, 1, 2],
         material_index: 0,
         geom_name: "triangle".into(),
+        back_triangles: Vec::new(),
+        unpainted_back: false,
     }
 }
 
@@ -56,6 +68,8 @@ fn triangle_scene() -> Scene {
         indices: vec![0, 1, 2],
         material_index: 0,
         geom_name: "triangle".into(),
+        back_triangles: Vec::new(),
+        unpainted_back: false,
     });
     scene
 }
@@ -122,7 +136,11 @@ fn serializes_scene_and_binary_data() {
     let materials = model.list("materials");
     assert_eq!(materials.len(), 1);
     let pbr = materials[0].find("pbrMetallicRoughness").unwrap();
-    assert_eq!(numbers(pbr, "baseColorFactor"), vec![0.25, 0.5, 0.75, 1.0]);
+    let bcf = numbers(pbr, "baseColorFactor");
+    assert!((bcf[0] - srgb_to_linear(0.25)).abs() < 1e-12);
+    assert!((bcf[1] - srgb_to_linear(0.5)).abs() < 1e-12);
+    assert!((bcf[2] - srgb_to_linear(0.75)).abs() < 1e-12);
+    assert_eq!(bcf[3], 1.0);
     assert_eq!(pbr.find("metallicFactor").unwrap().as_double(), Some(0.1));
     assert_eq!(pbr.find("roughnessFactor").unwrap().as_double(), Some(0.9));
     assert_eq!(alpha_mode(&materials[0]), "OPAQUE");
@@ -147,7 +165,7 @@ fn json_chunk_matches_tinygltf_layout() {
         r#""bufferViews":[{"buffer":0,"byteLength":36,"target":34962},{"buffer":0,"byteLength":36,"byteOffset":36,"target":34962},"#,
         r#"{"buffer":0,"byteLength":24,"byteOffset":72,"target":34962},{"buffer":0,"byteLength":12,"byteOffset":96,"target":34963}],"#,
         r#""buffers":[{"byteLength":108}],"#,
-        r#""materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.25,0.5,0.75,1.0],"metallicFactor":0.1,"roughnessFactor":0.9}}],"#,
+        r#""materials":[{"doubleSided":true,"name":"Material_0","pbrMetallicRoughness":{"baseColorFactor":[0.05087608817155679,0.21404114048223255,0.5225215539683921,1.0],"metallicFactor":0.1,"roughnessFactor":0.9}}],"#,
         r#""meshes":[{"name":"OpenSKP Mesh","primitives":[{"attributes":{"NORMAL":1,"POSITION":0,"TEXCOORD_0":2},"indices":3,"material":0,"mode":4}]}],"#,
         r#""nodes":[{"mesh":0,"name":"OpenSKP Scene"}],"scene":0,"scenes":[{"name":"OpenSKP Scene","nodes":[0]}]}"#
     );
@@ -193,7 +211,7 @@ fn declares_mask_alpha_mode_for_textured_opaque_materials() {
         .is_none());
     assert!(model.list("images").is_empty());
 
-    let embedded = load_glb(&to_glb(&scene, &GlbOptions { textures: true }).unwrap());
+    let embedded = load_glb(&to_glb(&scene, &GlbOptions::new().with_textures(true)).unwrap());
     let images = embedded.list("images");
     assert_eq!(images.len(), 1);
     assert_eq!(string(&images[0], "mimeType"), "image/png");
@@ -331,4 +349,383 @@ fn reports_file_failures_without_creating_directories() {
         Err(GlbError::Io(_))
     ));
     assert!(!output.parent().unwrap().exists());
+}
+
+#[test]
+fn converts_srgb_base_color_factor_to_linear_in_baked_and_instanced_exports() {
+    let mats = vec![
+        material(
+            "LayerRed",
+            [1.0, 84.0 / 255.0, 84.0 / 255.0, 1.0],
+            0.0,
+            0.8,
+            false,
+        ),
+        material("White", [1.0, 1.0, 1.0, 1.0], 0.0, 0.8, false),
+        material("Black", [0.0, 0.0, 0.0, 1.0], 0.0, 0.8, false),
+        material(
+            "MidGrey",
+            [188.0 / 255.0, 188.0 / 255.0, 188.0 / 255.0, 1.0],
+            0.0,
+            0.8,
+            false,
+        ),
+        material(
+            "DarkToe",
+            [10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 128.0 / 255.0],
+            0.0,
+            0.8,
+            false,
+        ),
+    ];
+
+    let mut baked = Scene {
+        gltf_materials: mats.clone(),
+        ..Default::default()
+    };
+    for i in 0..mats.len() {
+        let mut p = flat_triangle();
+        p.material_index = i;
+        baked.glb_primitives.push(p);
+    }
+
+    let mut res = InstancedMeshResource {
+        id: "res_0".into(),
+        definition_id: Some(1),
+        definition_name: "Def".into(),
+        variant_key: "1".into(),
+        primitives: Vec::new(),
+    };
+    for i in 0..mats.len() {
+        res.primitives.push(LocalPrimitive {
+            positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            normals: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            indices: vec![0, 1, 2],
+            material_index: i,
+            back_triangles: Vec::new(),
+            unpainted_back: false,
+        });
+    }
+    let instanced = InstancedScene {
+        gltf_materials: mats,
+        mesh_resources: vec![res],
+        scene_hierarchy: InstancedNode {
+            name: "ROOT".into(),
+            mesh_resource_id: Some("res_0".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let factor_of = |mat: &openskp::JsonValue| -> Vec<f64> {
+        mat.find("pbrMetallicRoughness")
+            .and_then(|p| p.find("baseColorFactor"))
+            .map(|_| numbers(mat.find("pbrMetallicRoughness").unwrap(), "baseColorFactor"))
+            .unwrap_or_else(|| vec![1.0, 1.0, 1.0, 1.0])
+    };
+
+    let baked_bytes = glb(&baked);
+    let instanced_bytes = to_instanced_glb(&instanced, &InstancedGlbOptions::default()).unwrap();
+    for bytes in [baked_bytes, instanced_bytes] {
+        let model = load_glb(&bytes);
+        let exported = model.list("materials");
+        assert_eq!(exported.len(), 5);
+
+        let red = factor_of(&exported[0]);
+        assert_eq!(red[0], 1.0);
+        assert!((red[1] - 0.0887).abs() < 1e-4);
+        assert!((red[2] - 0.0887).abs() < 1e-4);
+        assert_eq!(red[3], 1.0);
+
+        assert_eq!(factor_of(&exported[1]), vec![1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(factor_of(&exported[2]), vec![0.0, 0.0, 0.0, 1.0]);
+
+        let mid = factor_of(&exported[3]);
+        assert!((mid[0] - 0.503).abs() < 1e-3);
+        assert!((mid[0] - srgb_to_linear(188.0 / 255.0)).abs() < 1e-12);
+
+        let toe = factor_of(&exported[4]);
+        assert!((toe[0] - (10.0 / 255.0) / 12.92).abs() < 1e-12);
+        assert!((toe[3] - 128.0 / 255.0).abs() < 1e-12);
+    }
+
+    // Scene gltf_materials stay sRGB.
+    assert_eq!(
+        baked.gltf_materials[0]
+            .pbr_metallic_roughness
+            .base_color_factor[1],
+        84.0 / 255.0
+    );
+    assert_eq!(
+        baked.gltf_materials[3]
+            .pbr_metallic_roughness
+            .base_color_factor[0],
+        188.0 / 255.0
+    );
+
+    // Plain textured materials with embedded images write [1, 1, 1, alpha] while
+    // keeping scene.gltf_materials untouched (#657).
+    let capilla_skp = SkpFile::open(common::fixture("capilla_quiroz_v17.skp")).unwrap();
+    let capilla_baked = capilla_skp.build_scene(&Default::default()).unwrap();
+    let capilla_inst = capilla_skp
+        .build_instanced_scene(&Default::default())
+        .unwrap();
+    assert!(capilla_baked.gltf_materials.iter().any(|m| {
+        m.pbr_metallic_roughness.base_color_texture.is_some()
+            && m.pbr_metallic_roughness.base_color_factor[0] < 0.6
+            && m.pbr_metallic_roughness.base_color_factor[2] < 0.2
+    }));
+    for tex_bytes in [
+        to_glb(&capilla_baked, &GlbOptions::new().with_textures(true)).unwrap(),
+        to_instanced_glb(
+            &capilla_inst,
+            &InstancedGlbOptions::new().with_textures(true),
+        )
+        .unwrap(),
+    ] {
+        let tex_model = load_glb(&tex_bytes);
+        let mut tex_count = 0usize;
+        let mut half_alpha_count = 0usize;
+        for gm in tex_model.list("materials") {
+            let has_tex = gm
+                .find("pbrMetallicRoughness")
+                .and_then(|p| p.find("baseColorTexture"))
+                .is_some();
+            if has_tex {
+                tex_count += 1;
+                let bcf = factor_of(gm);
+                assert_eq!(bcf[0], 1.0);
+                assert_eq!(bcf[1], 1.0);
+                assert_eq!(bcf[2], 1.0);
+                if bcf[3] < 1.0 {
+                    assert!((bcf[3] - 0.5).abs() < 1e-2);
+                    half_alpha_count += 1;
+                }
+            }
+        }
+        assert_eq!(tex_count, 4);
+        assert_eq!(half_alpha_count, 2);
+    }
+
+    // End-to-end model -> scene -> GLB on a real .skp containing one plain and one
+    // colorized material sharing the same RGB (200, 80, 60) and PNG image (#657).
+    let cpp_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("cpp")
+        .join("tests")
+        .join("fixtures")
+        .join("colorized_and_plain_texture.skp");
+    let both_skp = SkpFile::open(&cpp_fixture).unwrap();
+    let both_baked = both_skp.build_scene(&Default::default()).unwrap();
+    let both_inst = both_skp.build_instanced_scene(&Default::default()).unwrap();
+    for mats in [&both_baked.gltf_materials, &both_inst.gltf_materials] {
+        assert_eq!(mats.len(), 2);
+        let plain_count = mats
+            .iter()
+            .filter(|m| !m.colorized && m.colorize_type == 0)
+            .count();
+        let col_count = mats
+            .iter()
+            .filter(|m| m.colorized && m.colorize_type == 1)
+            .count();
+        assert_eq!(plain_count, 1);
+        assert_eq!(col_count, 1);
+        for m in mats {
+            assert_eq!(
+                m.pbr_metallic_roughness.base_color_factor,
+                [200.0 / 255.0, 80.0 / 255.0, 60.0 / 255.0, 1.0]
+            );
+        }
+    }
+
+    for with_tex_bytes in [
+        to_glb(&both_baked, &GlbOptions::new().with_textures(true)).unwrap(),
+        to_instanced_glb(&both_inst, &InstancedGlbOptions::new().with_textures(true)).unwrap(),
+    ] {
+        let m = load_glb(&with_tex_bytes);
+        assert_eq!(m.list("images").len(), 2);
+        assert_eq!(m.list("textures").len(), 2);
+        let exported = m.list("materials");
+        assert_eq!(exported.len(), 2);
+        let mut saw_plain = 0usize;
+        let mut saw_col = 0usize;
+        let mut plain_tex_idx = -1i64;
+        let mut col_tex_idx = -1i64;
+        for gm in exported {
+            let pbr = gm.find("pbrMetallicRoughness").unwrap();
+            let tex_idx = int(pbr.find("baseColorTexture").unwrap(), "index");
+            assert!((0..=1).contains(&tex_idx));
+            if let Some(extras) = gm.find("extras") {
+                let skp = extras.find("sketchup").unwrap();
+                assert_eq!(skp.find("colorized"), Some(&openskp::JsonValue::Bool(true)));
+                assert_eq!(int(skp, "colorize_type"), 1);
+                assert_eq!(factor_of(gm), vec![1.0, 1.0, 1.0, 1.0]);
+                col_tex_idx = tex_idx;
+                saw_col += 1;
+            } else {
+                assert_eq!(factor_of(gm), vec![1.0, 1.0, 1.0, 1.0]);
+                plain_tex_idx = tex_idx;
+                saw_plain += 1;
+            }
+        }
+        assert_eq!(saw_plain, 1);
+        assert_eq!(saw_col, 1);
+        assert_ne!(plain_tex_idx, col_tex_idx);
+    }
+
+    for no_tex_bytes in [
+        to_glb(&both_baked, &GlbOptions::new().with_textures(false)).unwrap(),
+        to_instanced_glb(&both_inst, &InstancedGlbOptions::new().with_textures(false)).unwrap(),
+    ] {
+        let m = load_glb(&no_tex_bytes);
+        assert!(m.json.find("textures").is_none());
+        let exported = m.list("materials");
+        assert_eq!(exported.len(), 2);
+        for gm in exported {
+            let pbr = gm.find("pbrMetallicRoughness").unwrap();
+            assert!(pbr.find("baseColorTexture").is_none());
+            let bcf = factor_of(gm);
+            assert!((bcf[0] - srgb_to_linear(200.0 / 255.0)).abs() < 1e-12);
+            assert!((bcf[1] - srgb_to_linear(80.0 / 255.0)).abs() < 1e-12);
+            assert!((bcf[2] - srgb_to_linear(60.0 / 255.0)).abs() < 1e-12);
+            assert_eq!(bcf[3], 1.0);
+        }
+    }
+}
+
+#[test]
+fn preserves_material_names_and_separates_same_color_materials() {
+    use openskp::{build_instanced_scene, build_scene, create, FaceOptions};
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x04,
+        0x00, 0xfb, 0xff, 0x00, 0xdc, 0x28, 0x1e, 0x03, 0x06, 0x01, 0x23, 0xe0, 0x4f, 0x0f, 0xcc,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let dir = std::env::temp_dir().join(format!("openskp-rust-285-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png_path = dir.join("brick.png");
+    std::fs::write(&png_path, PNG_1X1).unwrap();
+
+    let mut b = create();
+    let coral_a = b.add_material("Coral A", [200, 80, 60], None).unwrap();
+    let coral_b = b.add_material("Coral B", [200, 80, 60], None).unwrap();
+    let brick_tex = b
+        .add_texture_material("Brick Tex", &png_path, None, None, None)
+        .unwrap();
+
+    b.add_face(
+        &[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ],
+        &FaceOptions {
+            material: Some(coral_a),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    b.add_face(
+        &[
+            [15.0, 0.0, 0.0],
+            [25.0, 0.0, 0.0],
+            [25.0, 10.0, 0.0],
+            [15.0, 10.0, 0.0],
+        ],
+        &FaceOptions {
+            material: Some(coral_b),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    b.add_face(
+        &[
+            [30.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [40.0, 10.0, 0.0],
+            [30.0, 10.0, 0.0],
+        ],
+        &FaceOptions {
+            material: Some(brick_tex),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    b.add_face(
+        &[
+            [45.0, 0.0, 0.0],
+            [55.0, 0.0, 0.0],
+            [55.0, 10.0, 0.0],
+            [45.0, 10.0, 0.0],
+        ],
+        &FaceOptions::default(),
+    )
+    .unwrap();
+
+    let skp_bytes = b.to_bytes().unwrap();
+    let baked = build_scene(&skp_bytes, &Default::default()).unwrap();
+    let instanced = build_instanced_scene(&skp_bytes, &Default::default()).unwrap();
+
+    for mats in [&baked.gltf_materials, &instanced.gltf_materials] {
+        assert_eq!(mats.len(), 5);
+        let mut named: Vec<&str> = mats
+            .iter()
+            .filter(|m| !m.name.is_empty())
+            .map(|m| m.name.as_str())
+            .collect();
+        named.sort_unstable();
+        assert_eq!(named, vec!["Brick Tex", "Coral A", "Coral B"]);
+        let unnamed_count = mats.iter().filter(|m| m.name.is_empty()).count();
+        assert_eq!(unnamed_count, 2);
+        for m in mats {
+            if m.name == "Coral A" || m.name == "Coral B" {
+                assert_eq!(
+                    m.pbr_metallic_roughness.base_color_factor,
+                    [200.0 / 255.0, 80.0 / 255.0, 60.0 / 255.0, 1.0]
+                );
+            } else if m.name == "Brick Tex" {
+                assert_eq!(m.pbr_metallic_roughness.base_color_texture, Some(0));
+            }
+        }
+    }
+
+    for embed_tex in [false, true] {
+        for glb_bytes in [
+            to_glb(&baked, &GlbOptions::new().with_textures(embed_tex)).unwrap(),
+            to_instanced_glb(
+                &instanced,
+                &InstancedGlbOptions::new().with_textures(embed_tex),
+            )
+            .unwrap(),
+        ] {
+            let m = load_glb(&glb_bytes);
+            let exported = m.list("materials");
+            assert_eq!(exported.len(), 5);
+            let mut named = Vec::new();
+            let mut unnamed_count = 0usize;
+            for gm in exported {
+                if gm.find("name").is_some() {
+                    let n = string(gm, "name").to_owned();
+                    if n == "Brick Tex" {
+                        let pbr = gm.find("pbrMetallicRoughness").unwrap();
+                        assert_eq!(pbr.find("baseColorTexture").is_some(), embed_tex);
+                    }
+                    named.push(n);
+                } else {
+                    unnamed_count += 1;
+                }
+            }
+            named.sort();
+            assert_eq!(named, vec!["Brick Tex", "Coral A", "Coral B"]);
+            assert_eq!(unnamed_count, 2);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

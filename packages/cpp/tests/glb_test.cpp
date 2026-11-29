@@ -7,6 +7,7 @@
 #include <limits>
 #include <string>
 
+#include <openskp/instanced_glb.hpp>
 #include <openskp/openskp.hpp>
 
 #define TINYGLTF_IMPLEMENTATION
@@ -104,7 +105,14 @@ TEST(Glb, SerializesSceneAndBinaryData) {
 
   ASSERT_EQ(model.materials.size(), 1);
   const auto& pbr = model.materials[0].pbrMetallicRoughness;
-  EXPECT_EQ(pbr.baseColorFactor, (std::vector<double>{0.25, 0.5, 0.75, 1.0}));
+  const auto srgb_to_linear = [](double c) {
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+  };
+  ASSERT_EQ(pbr.baseColorFactor.size(), 4U);
+  EXPECT_NEAR(pbr.baseColorFactor[0], srgb_to_linear(0.25), 1e-12);
+  EXPECT_NEAR(pbr.baseColorFactor[1], srgb_to_linear(0.5), 1e-12);
+  EXPECT_NEAR(pbr.baseColorFactor[2], srgb_to_linear(0.75), 1e-12);
+  EXPECT_DOUBLE_EQ(pbr.baseColorFactor[3], 1.0);
   EXPECT_DOUBLE_EQ(pbr.metallicFactor, 0.1);
   EXPECT_DOUBLE_EQ(pbr.roughnessFactor, 0.9);
   EXPECT_EQ(model.materials[0].alphaMode, "OPAQUE");
@@ -240,6 +248,310 @@ TEST(Glb, ReportsFileFailuresWithoutCreatingDirectories) {
       std::filesystem::temp_directory_path() / "openskp-missing-parent" / "asset.any-extension";
   EXPECT_THROW(export_glb(triangle_scene(), output), std::runtime_error);
   EXPECT_FALSE(std::filesystem::exists(output.parent_path()));
+}
+
+TEST(Glb, ConvertsSrgbBaseColorFactorToLinearInBakedAndInstancedExports) {
+  const auto srgb_to_linear = [](double c) {
+    return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+  };
+
+  std::vector<GltfMaterial> mats{
+      {"LayerRed", "", {{1.0, 84.0 / 255.0, 84.0 / 255.0, 1.0}, 0.0, 0.8}, false},
+      {"White", "", {{1.0, 1.0, 1.0, 1.0}, 0.0, 0.8}, false},
+      {"Black", "", {{0.0, 0.0, 0.0, 1.0}, 0.0, 0.8}, false},
+      {"MidGrey", "", {{188.0 / 255.0, 188.0 / 255.0, 188.0 / 255.0, 1.0}, 0.0, 0.8}, false},
+      {"DarkToe", "", {{10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 128.0 / 255.0}, 0.0, 0.8}, false},
+  };
+
+  Scene baked;
+  baked.gltf_materials = mats;
+  for (std::size_t i = 0; i < mats.size(); ++i) {
+    baked.glb_primitives.push_back({
+        {0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F},
+        {0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {0, 1, 2},
+        i,
+        "tri_" + std::to_string(i),
+    });
+  }
+
+  InstancedScene instanced;
+  instanced.gltf_materials = mats;
+  InstancedMeshResource res;
+  res.id = "res_0";
+  res.definition_name = "Def";
+  for (std::size_t i = 0; i < mats.size(); ++i) {
+    res.primitives.push_back({
+        {0.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.0F},
+        {0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {0.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F},
+        {0, 1, 2},
+        i,
+        false,
+    });
+  }
+  instanced.mesh_resources.push_back(std::move(res));
+  instanced.scene_hierarchy.name = "ROOT";
+  instanced.scene_hierarchy.mesh_resource_id = "res_0";
+
+  for (const auto& bytes : {to_glb(baked), to_instanced_glb(instanced)}) {
+    const auto model = load_glb(bytes);
+    ASSERT_EQ(model.materials.size(), 5U);
+
+    const auto& red = model.materials[0].pbrMetallicRoughness.baseColorFactor;
+    EXPECT_DOUBLE_EQ(red[0], 1.0);
+    EXPECT_NEAR(red[1], 0.0887, 1e-4);
+    EXPECT_NEAR(red[2], 0.0887, 1e-4);
+    EXPECT_DOUBLE_EQ(red[3], 1.0);
+
+    const auto& white = model.materials[1].pbrMetallicRoughness.baseColorFactor;
+    EXPECT_EQ(white, (std::vector<double>{1.0, 1.0, 1.0, 1.0}));
+
+    const auto& black = model.materials[2].pbrMetallicRoughness.baseColorFactor;
+    EXPECT_EQ(black, (std::vector<double>{0.0, 0.0, 0.0, 1.0}));
+
+    const auto& mid = model.materials[3].pbrMetallicRoughness.baseColorFactor;
+    EXPECT_NEAR(mid[0], 0.503, 1e-3);
+    EXPECT_NEAR(mid[0], srgb_to_linear(188.0 / 255.0), 1e-12);
+
+    const auto& toe = model.materials[4].pbrMetallicRoughness.baseColorFactor;
+    EXPECT_NEAR(toe[0], (10.0 / 255.0) / 12.92, 1e-12);
+    EXPECT_NEAR(toe[3], 128.0 / 255.0, 1e-12);
+  }
+
+  // Scene gltf_materials remain sRGB.
+  EXPECT_DOUBLE_EQ(baked.gltf_materials[0].pbr_metallic_roughness.base_color_factor[1],
+                   84.0 / 255.0);
+  EXPECT_DOUBLE_EQ(baked.gltf_materials[3].pbr_metallic_roughness.base_color_factor[0],
+                   188.0 / 255.0);
+
+  // Plain textured materials with embedded images write [1, 1, 1, alpha] while
+  // keeping scene.gltf_materials untouched (#657).
+  const auto capilla_skp = SkpFile::open(test::fixture("capilla_quiroz_v17.skp"));
+  const auto capilla_baked = capilla_skp.build_scene();
+  const auto capilla_inst = capilla_skp.build_instanced_scene();
+  tinygltf::TinyGLTF loader;
+  loader.SetImageLoader([](tinygltf::Image*, const int, std::string*, std::string*, int, int,
+                           const unsigned char*, int, void*) { return true; },
+                        nullptr);
+  for (const auto& tex_bytes : {to_glb(capilla_baked, GlbOptions{true}),
+                                to_instanced_glb(capilla_inst, InstancedGlbOptions{true})}) {
+    tinygltf::Model tex_model;
+    std::string err;
+    std::string warn;
+    ASSERT_TRUE(
+        loader.LoadBinaryFromMemory(&tex_model, &err, &warn, tex_bytes.data(), tex_bytes.size()));
+    std::size_t tex_count = 0;
+    std::size_t half_alpha_count = 0;
+    for (const auto& gm : tex_model.materials) {
+      if (gm.pbrMetallicRoughness.baseColorTexture.index >= 0) {
+        ++tex_count;
+        EXPECT_DOUBLE_EQ(gm.pbrMetallicRoughness.baseColorFactor[0], 1.0);
+        EXPECT_DOUBLE_EQ(gm.pbrMetallicRoughness.baseColorFactor[1], 1.0);
+        EXPECT_DOUBLE_EQ(gm.pbrMetallicRoughness.baseColorFactor[2], 1.0);
+        if (gm.pbrMetallicRoughness.baseColorFactor[3] < 1.0) {
+          EXPECT_NEAR(gm.pbrMetallicRoughness.baseColorFactor[3], 0.5, 1e-2);
+          ++half_alpha_count;
+        }
+      }
+    }
+    EXPECT_EQ(tex_count, 4U);
+    EXPECT_EQ(half_alpha_count, 2U);
+  }
+  // Scene gltf_materials still carries the image average colours.
+  bool saw_spanish_tile_avg = false;
+  for (const auto& sm : capilla_baked.gltf_materials) {
+    if (sm.pbr_metallic_roughness.base_color_texture.has_value() &&
+        sm.pbr_metallic_roughness.base_color_factor[0] < 0.6 &&
+        sm.pbr_metallic_roughness.base_color_factor[2] < 0.2) {
+      saw_spanish_tile_avg = true;
+    }
+  }
+  EXPECT_TRUE(saw_spanish_tile_avg);
+
+  // End-to-end model -> scene -> GLB on a real .skp containing one plain and one
+  // colorized material sharing the same RGB (200, 80, 60) and PNG image (#657).
+  const auto both_skp = SkpFile::open(test::fixture("colorized_and_plain_texture.skp"));
+  const auto both_baked = both_skp.build_scene();
+  const auto both_inst = both_skp.build_instanced_scene();
+  for (const auto* mats_ptr : {&both_baked.gltf_materials, &both_inst.gltf_materials}) {
+    ASSERT_EQ(mats_ptr->size(), 2U);
+    std::size_t plain_count = 0;
+    std::size_t col_count = 0;
+    for (const auto& gm : *mats_ptr) {
+      EXPECT_DOUBLE_EQ(gm.pbr_metallic_roughness.base_color_factor[0], 200.0 / 255.0);
+      EXPECT_DOUBLE_EQ(gm.pbr_metallic_roughness.base_color_factor[1], 80.0 / 255.0);
+      EXPECT_DOUBLE_EQ(gm.pbr_metallic_roughness.base_color_factor[2], 60.0 / 255.0);
+      EXPECT_DOUBLE_EQ(gm.pbr_metallic_roughness.base_color_factor[3], 1.0);
+      if (gm.colorized) {
+        EXPECT_EQ(gm.colorize_type, 1);
+        ++col_count;
+      } else {
+        EXPECT_EQ(gm.colorize_type, 0);
+        ++plain_count;
+      }
+    }
+    EXPECT_EQ(plain_count, 1U);
+    EXPECT_EQ(col_count, 1U);
+  }
+
+  for (const auto& with_tex_bytes : {to_glb(both_baked, GlbOptions{true}),
+                                     to_instanced_glb(both_inst, InstancedGlbOptions{true})}) {
+    tinygltf::Model m;
+    std::string err;
+    std::string warn;
+    ASSERT_TRUE(
+        loader.LoadBinaryFromMemory(&m, &err, &warn, with_tex_bytes.data(), with_tex_bytes.size()));
+    ASSERT_EQ(m.materials.size(), 2U);
+    ASSERT_EQ(m.images.size(), 2U);
+    ASSERT_EQ(m.textures.size(), 2U);
+    std::size_t saw_plain = 0;
+    std::size_t saw_col = 0;
+    int plain_tex = -1;
+    int col_tex = -1;
+    for (const auto& gm : m.materials) {
+      EXPECT_GE(gm.pbrMetallicRoughness.baseColorTexture.index, 0);
+      EXPECT_LT(gm.pbrMetallicRoughness.baseColorTexture.index, 2);
+      EXPECT_EQ(gm.pbrMetallicRoughness.baseColorFactor, (std::vector<double>{1.0, 1.0, 1.0, 1.0}));
+      if (gm.extras.IsObject() && gm.extras.Has("sketchup")) {
+        const auto& skp_ext = gm.extras.Get("sketchup");
+        ASSERT_TRUE(skp_ext.IsObject());
+        EXPECT_TRUE(skp_ext.Get("colorized").Get<bool>());
+        EXPECT_EQ(skp_ext.Get("colorize_type").GetNumberAsInt(), 1);
+        col_tex = gm.pbrMetallicRoughness.baseColorTexture.index;
+        ++saw_col;
+      } else {
+        plain_tex = gm.pbrMetallicRoughness.baseColorTexture.index;
+        ++saw_plain;
+      }
+    }
+    EXPECT_EQ(saw_plain, 1U);
+    EXPECT_EQ(saw_col, 1U);
+    EXPECT_NE(plain_tex, col_tex);
+  }
+
+  for (const auto& no_tex_bytes : {to_glb(both_baked, GlbOptions{false}),
+                                   to_instanced_glb(both_inst, InstancedGlbOptions{false})}) {
+    const auto m = load_glb(no_tex_bytes);
+    ASSERT_EQ(m.materials.size(), 2U);
+    EXPECT_TRUE(m.textures.empty());
+    for (const auto& gm : m.materials) {
+      EXPECT_EQ(gm.pbrMetallicRoughness.baseColorTexture.index, -1);
+      EXPECT_NEAR(gm.pbrMetallicRoughness.baseColorFactor[0], srgb_to_linear(200.0 / 255.0), 1e-12);
+      EXPECT_NEAR(gm.pbrMetallicRoughness.baseColorFactor[1], srgb_to_linear(80.0 / 255.0), 1e-12);
+      EXPECT_NEAR(gm.pbrMetallicRoughness.baseColorFactor[2], srgb_to_linear(60.0 / 255.0), 1e-12);
+      EXPECT_DOUBLE_EQ(gm.pbrMetallicRoughness.baseColorFactor[3], 1.0);
+    }
+  }
+}
+
+TEST(Glb, PreservesMaterialNamesAndSeparatesSameColorMaterials) {
+  const ByteBuffer png1x1{
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+      0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x04,
+      0x00, 0xfb, 0xff, 0x00, 0xdc, 0x28, 0x1e, 0x03, 0x06, 0x01, 0x23, 0xe0, 0x4f, 0x0f, 0xcc,
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  };
+
+  const auto dir = std::filesystem::temp_directory_path() / "openskp-cpp-285-mat-names";
+  std::filesystem::create_directories(dir);
+  const auto png_path = dir / "brick.png";
+  {
+    std::ofstream out(png_path, std::ios::binary);
+    ASSERT_TRUE(out);
+    out.write(reinterpret_cast<const char*>(png1x1.data()),
+              static_cast<std::streamsize>(png1x1.size()));
+  }
+
+  auto b = create();
+  const int coral_a = b->add_material("Coral A", Color3{200, 80, 60});
+  const int coral_b = b->add_material("Coral B", Color3{200, 80, 60});
+  const int brick_tex = b->add_texture_material("Brick Tex", png_path);
+
+  FaceOptions fa;
+  fa.material = coral_a;
+  FaceOptions fb;
+  fb.material = coral_b;
+  FaceOptions ft;
+  ft.material = brick_tex;
+  b->add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}}, fa);
+  b->add_face({{15, 0, 0}, {25, 0, 0}, {25, 10, 0}, {15, 10, 0}}, fb);
+  b->add_face({{30, 0, 0}, {40, 0, 0}, {40, 10, 0}, {30, 10, 0}}, ft);
+  b->add_face({{45, 0, 0}, {55, 0, 0}, {55, 10, 0}, {45, 10, 0}});
+
+  const auto skp_bytes = b->to_bytes();
+  const auto baked = build_scene(skp_bytes);
+  const auto instanced = build_instanced_scene(skp_bytes);
+
+  for (const auto* mats : {&baked.gltf_materials, &instanced.gltf_materials}) {
+    ASSERT_EQ(mats->size(), 5u);
+    std::vector<std::string> named;
+    std::size_t unnamed_count = 0;
+    for (const auto& m : *mats) {
+      if (m.name.empty()) {
+        ++unnamed_count;
+      } else {
+        named.push_back(m.name);
+        if (m.name == "Coral A" || m.name == "Coral B") {
+          EXPECT_EQ(m.pbr_metallic_roughness.base_color_factor,
+                    (std::array<double, 4>{200.0 / 255.0, 80.0 / 255.0, 60.0 / 255.0, 1.0}));
+        } else if (m.name == "Brick Tex") {
+          EXPECT_EQ(m.pbr_metallic_roughness.base_color_texture, std::optional<std::size_t>(0));
+        }
+      }
+    }
+    std::sort(named.begin(), named.end());
+    EXPECT_EQ(named, (std::vector<std::string>{"Brick Tex", "Coral A", "Coral B"}));
+    EXPECT_EQ(unnamed_count, 2u);
+  }
+
+  tinygltf::TinyGLTF loader;
+  loader.SetImageLoader([](tinygltf::Image*, const int, std::string*, std::string*, int, int,
+                           const unsigned char*, int, void*) { return true; },
+                        nullptr);
+
+  for (bool embed_tex : {false, true}) {
+    for (const auto& glb_bytes : {to_glb(baked, GlbOptions{embed_tex}),
+                                  to_instanced_glb(instanced, InstancedGlbOptions{embed_tex})}) {
+      ASSERT_GE(glb_bytes.size(), 20u);
+      std::uint32_t json_len = 0;
+      std::memcpy(&json_len, glb_bytes.data() + 12, sizeof(json_len));
+      ASSERT_LE(20u + json_len, glb_bytes.size());
+      const std::string json_chunk(reinterpret_cast<const char*>(glb_bytes.data() + 20), json_len);
+      EXPECT_EQ(json_chunk.find("\"name\":\"\""), std::string::npos);
+
+      tinygltf::Model gltf;
+      std::string err;
+      std::string warn;
+      ASSERT_TRUE(
+          loader.LoadBinaryFromMemory(&gltf, &err, &warn, glb_bytes.data(), glb_bytes.size()))
+          << err << warn;
+      ASSERT_EQ(gltf.materials.size(), 5u);
+      std::vector<std::string> named;
+      std::size_t unnamed_count = 0;
+      for (const auto& m : gltf.materials) {
+        if (m.name.empty()) {
+          ++unnamed_count;
+        } else {
+          named.push_back(m.name);
+          if (m.name == "Brick Tex") {
+            if (embed_tex) {
+              EXPECT_EQ(m.pbrMetallicRoughness.baseColorTexture.index, 0);
+            } else {
+              EXPECT_EQ(m.pbrMetallicRoughness.baseColorTexture.index, -1);
+            }
+          }
+        }
+      }
+      std::sort(named.begin(), named.end());
+      EXPECT_EQ(named, (std::vector<std::string>{"Brick Tex", "Coral A", "Coral B"}));
+      EXPECT_EQ(unnamed_count, 2u);
+    }
+  }
+
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

@@ -3,9 +3,9 @@
 **The open-source SketchUp (`.skp`) file parser, writer, and converter — TypeScript / JavaScript edition.**
 
 Parse, write, and convert `.skp` files without SketchUp. No SDK. No
-license. Zero native dependencies — `fflate` handles ZIP extraction and a
-ported `earcut` handles triangulation, so it runs anywhere JavaScript
-does: Node.js or the browser.
+license. Zero native dependencies — `fflate` handles ZIP extraction,
+`earcut` handles triangulation, and `flatbuffers` handles Fragments (`.frag`)
+serialization, so it runs anywhere JavaScript does: Node.js or the browser.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![npm](https://img.shields.io/npm/v/openskp.svg?logo=npm&logoColor=white)](https://www.npmjs.com/package/openskp)
@@ -13,15 +13,19 @@ does: Node.js or the browser.
 
 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer](https://iamahsanmehmood.github.io/openskp/) · 📖 [Docs](https://iamahsanmehmood.github.io/openskp/docs/) · [Changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md)
 
+![A house model read from a .skp file, turning around](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
+
+Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions). If OpenSKP is useful to you, a [star on GitHub](https://github.com/iamahsanmehmood/openskp) helps others find it.
+
 > [!IMPORTANT]
 > This project was built by reverse engineering a proprietary binary format. It is not affiliated with or endorsed by Trimble Inc. or SketchUp.
 
 ## What is OpenSKP?
 
-OpenSKP is the first and only open-source, cross-platform parser for
+OpenSKP is an open-source, cross-platform parser for
 SketchUp binary files — reverse-engineered from both the modern **VFF
 container** (SketchUp 2021+) and the classic **MFC `CArchive`** container
-(SketchUp 2013–2020). It gives you full programmatic access to geometry,
+(SketchUp 4–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives you full programmatic access to geometry,
 materials, components, layers, and metadata, with no SketchUp installation
 and no proprietary SDK required. The same parser and export API also ship
 as first-class packages for Python, .NET, Dart, and C++ — see the
@@ -29,16 +33,17 @@ as first-class packages for Python, .NET, Dart, and C++ — see the
 cross-language picture.
 
 This package can also *write* new `.skp` files from scratch, and edit
-existing ones, validated feature-by-feature against the real SketchUp
-SDK (see [Writing](#writing) below).
+existing ones, checked byte-for-byte in CI against the SDK-validated
+Python writer (see [Writing](#writing) below and
+[Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)).
 
 ## Features
 
 - **Full-fidelity parsing** — vertices, edges, faces, normals, UV
   coordinates, nested component hierarchies, layers/tags, materials,
   textures, styles, and dynamic-component attributes.
-- **Both SketchUp file generations** — modern VFF (2021+) and legacy MFC
-  (2013–2020) containers, transparently, behind one `parseSkp()`/`.parse()`
+- **Both SketchUp file generations** — modern VFF (2021+) and classic MFC
+  (SketchUp 4–2020) containers, transparently, behind one `parseSkp()`/`.parse()`
   call.
 - **Scene baking** — an opt-in `buildScene()` pass resolves the full placed
   scene graph to world-space, triangulated, export-ready geometry.
@@ -63,8 +68,10 @@ SDK (see [Writing](#writing) below).
   materials (solid + PNG/JPEG textures), layers, nested component
   definitions and groups, instance rotation/visibility, and custom
   attribute dictionaries — or load and extend an existing file with
-  `openExisting()`. No SDK involved; every feature validated against the
-  real SketchUp SDK. See [Writing](#writing) below.
+  `openExisting()`. No SDK at runtime; checked byte-for-byte in CI against
+  the SDK-validated Python writer (see
+  [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)
+  and [Writing](#writing) below).
 
 ## Installation
 
@@ -80,11 +87,6 @@ import { SkpFile } from 'openskp';
 // Node.js
 const skp = SkpFile.open('model.skp');
 const model = skp.parse();
-
-// Browser: parse from a File/Blob's ArrayBuffer
-import { parseSkp } from 'openskp';
-const buffer = await file.arrayBuffer();
-const model2 = parseSkp(buffer);
 
 console.log(model.version, model.layers.length, 'layers');
 
@@ -105,6 +107,18 @@ console.log(scene.glbPrimitives.length, 'renderable mesh primitives');
 // once, plus a transform per placement.
 const instanced = skp.buildInstancedScene();
 console.log(instanced.meshResources.length, 'unique meshes');
+```
+
+In the browser, parse a `File` or `Blob` (for example from an
+`<input type="file">`), or pass any `Uint8Array` (including a Node.js
+`Buffer` from `fs.readFileSync` or `builder.toBytes()`) directly:
+
+```typescript
+import { parseSkp } from 'openskp';
+
+async function read(file: File) {
+  return parseSkp(await file.arrayBuffer());
+}
 ```
 
 ## Choosing an API
@@ -211,8 +225,10 @@ triangles stitched by edges that define the shape and are never shown.
 These are parsed and exposed on `Edge`, but acting on them is opt-in.
 
 ```typescript
+import fs from 'fs';
 import { parseSkp, isDrawableEdge } from 'openskp';
 
+const buffer = fs.readFileSync('model.skp');
 const model = parseSkp(buffer);
 const visible = model.root.edges.filter(isDrawableEdge);
 ```
@@ -243,7 +259,10 @@ Two things an asset browser or block library needs, without paying for a
 full parse or a render:
 
 ```typescript
+import fs from 'fs';
 import { extractThumbnail, buildScene } from 'openskp';
+
+const buffer = fs.readFileSync('model.skp');
 
 // The preview image SketchUp already saved inside the file. Reads
 // container metadata only - no geometry parsing, no renderer.
@@ -344,11 +363,41 @@ const fragBytes = toFragments(instanced);
 const meta = toJSON(model, scene);
 ```
 
+STL contains only the front winding of each SketchUp face, including faces
+painted differently on each side; STL does not carry colour. GLB and the
+colour-capable OBJ, PLY, DXF, IFC and Fragments exports retain separately
+painted sides.
+
+### Colorized textures in GLB
+
+With `{ textures: true }`, `toGLB()` and `toInstancedGLB()` bake SketchUp's
+colorized PNG textures (hue shift and tint) automatically using the existing
+`fflate` dependency. To bake colorized JPEG textures synchronously as well,
+pass an `imageCodec` — for example with [`jpeg-js`](https://www.npmjs.com/package/jpeg-js)
+(install separately if needed; not a dependency of `openskp`):
+
+```typescript
+import * as jpeg from 'jpeg-js';
+import { toGLB, type ImageCodec } from 'openskp';
+
+const jpegCodec: ImageCodec = {
+  decode: (bytes) => jpeg.decode(bytes, { useTArray: true }),
+  encode: (image, _mimeType, quality) => jpeg.encode(image, quality).data,
+};
+
+const glb = toGLB(scene, { textures: true, imageCodec: jpegCodec });
+```
+
+Without `imageCodec`, JPEG textures are still embedded (with any EXIF `APP1`
+orientation block stripped) and colorized ones keep their material tint factor,
+logging one warning via `onLog`.
+
 ## Writing
 
 OpenSKP can also *create* new `.skp` files from scratch — a genuine,
-from-scratch binary writer for the legacy MFC `CArchive` format (SketchUp
-2013–2020), with no SketchUp SDK involved at any point. Ports the same
+from-scratch binary writer that emits a **SketchUp 2017 (`{17.0.1}`)** classic
+MFC `CArchive` file (spliced into a bundled blank-document scaffold, readable in
+SketchUp 2017+), with no SketchUp SDK involved at any point. Ports the same
 feature set as the Python package's writer, verified byte-identical to
 Python's own output on the same input: geometry, materials (solid +
 PNG/JPEG textures), layers (with color and default visibility),
@@ -359,7 +408,7 @@ attribute dictionaries, circular faces and partial arcs, freeform
 polyline curves, faces with holes cut out, and non-planar
 auto-triangulation. `openExisting()` loads an *existing* legacy-format
 file and rebuilds it as a new builder, so more geometry can be added
-before saving. See [`src/create.ts`](src/create.ts) for the full scope
+before saving. See [`src/create.ts`](https://github.com/iamahsanmehmood/openskp/blob/main/packages/typescript/src/create.ts) for the full scope
 notes.
 
 ```typescript
@@ -369,7 +418,7 @@ const builder = create();
 
 // Materials and layers
 const red = builder.addMaterial('Red', [255, 0, 0]);
-const brick = builder.addTextureMaterial('Brick', brickPngBytes);
+const brick = builder.addTextureMaterial('Brick', brickPngBytes); // a Uint8Array with a PNG or JPEG
 const roofLayer = builder.addLayer('Roof', { color: [180, 60, 40] });
 
 // All addComponentDefinition/addGroup calls must come before any
@@ -440,7 +489,7 @@ const model = skp.parse({
 Parse failures throw `SkpParseError`, carrying `stage`, `recordIndex`,
 `totalRecords`, `tag`, and `definitionId` context, with the original
 error preserved as `.cause`. See
-[docs/OBSERVABILITY.md](../../docs/OBSERVABILITY.md) for the full
+[docs/OBSERVABILITY.md](https://github.com/iamahsanmehmood/openskp/blob/main/docs/OBSERVABILITY.md) for the full
 cross-language reference.
 
 ## Known limitation: large files
@@ -450,7 +499,7 @@ a 113 MB file needs 8–16 GB of Node heap, and files beyond ~150-200 MB
 may not parse in a browser tab at all (a typical tab's heap ceiling is
 ~4 GB). Root cause: V8's per-object overhead on millions of small
 geometry objects. See
-[docs/DEVELOPER_GUIDE.md](../../docs/DEVELOPER_GUIDE.md#performance) for
+[docs/DEVELOPER_GUIDE.md](https://github.com/iamahsanmehmood/openskp/blob/main/docs/DEVELOPER_GUIDE.md#performance) for
 verified numbers before parsing very large files in this package.
 
 ## Package Structure
@@ -459,9 +508,9 @@ verified numbers before parsing very large files in this package.
 |---|---|
 | `parser.ts` | TLV binary parser for SketchUp's internal format |
 | `model.ts` | Interfaces for geometry, layers, materials, scenes |
-| `legacy.ts` | Legacy MFC container support (SketchUp 2013–2020) |
+| `legacy.ts` | Classic MFC container support (SketchUp 4–2020) |
 | `vff.ts` | VFF/ZIP container handling (`fflate`-based) |
-| `triangulator.ts` | Planar polygon triangulation (ported `earcut`) |
+| `triangulator.ts` | Planar polygon triangulation (`earcut`) |
 | `transforms.ts` | 3D matrix transforms and coordinate conversions |
 | `observability.ts` | Progress/log callback types |
 | `errors.ts` | `SkpParseError` and structured failure context |
@@ -472,23 +521,24 @@ verified numbers before parsing very large files in this package.
 
 ## Requirements
 
-Node.js ≥ 16, or any modern browser. No native dependencies.
+Node.js ≥ 22.12.0 (building from source requires 22.18+, 24.11+, or 26+), or any modern browser. No native dependencies (pure-JavaScript runtime dependencies: `earcut`, `fflate`, `flatbuffers`).
 
 ## Used in Production
 
 OpenSKP powers the SketchUp import pipeline for
-[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform with
-nearly 200 active users) and [IngeTrazo](https://ingetrazo.com/) (a
+[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform) and
+[IngeTrazo](https://ingetrazo.com/) (a
 SketchUp-alternative 3D modeler with a BIM → IFC bridge). Using OpenSKP in
 your own project? [Open an issue](https://github.com/iamahsanmehmood/openskp/issues)
 or a PR to get added here.
 
 ## Contributing
 
-The Python package in `../python/` and this package are both full,
-independent implementations at parity — neither is a stub for the other.
-See [CONTRIBUTING.md](../../CONTRIBUTING.md) for guidelines.
+The Python package in `../python/` and this package are both independent
+implementations — see [docs/LANGUAGE_PARITY.md](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md)
+for current feature differences.
+See [CONTRIBUTING.md](https://github.com/iamahsanmehmood/openskp/blob/main/CONTRIBUTING.md) for guidelines.
 
 ## License
 
-MIT — see [LICENSE](../../LICENSE)
+MIT — see [LICENSE](https://github.com/iamahsanmehmood/openskp/blob/main/LICENSE)

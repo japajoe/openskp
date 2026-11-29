@@ -1,34 +1,9 @@
 // C++ port of packages/python/src/openskp/create.py - see the module docstring at the top of
-// include/openskp/create.hpp for the overall approach (blank-scaffold splicing) and scope.
+// include/openskp/create.hpp for the overall approach and scope.
 //
-// This file additionally bakes in, as compile-time constants, the handful of scaffold-derived
-// *positions* that Python's `SkpBuilder.__init__` computes at runtime by walking the scaffold
-// file with the generic MFC archive reader (openskp.legacy._Archive + _probe_layer_anchor_bases).
-// Since the scaffold (scaffold_blank_v17.hpp's kScaffoldBlankV17) is a fixed, version-controlled
-// byte array - identical to the Python copy, sha256-verified below - those walked-to positions
-// are themselves fixed for as long as the scaffold is. Re-deriving them generically here would
-// mean porting a large fraction of the generic archive reader (entity preambles, drawbase
-// records, definition/instance decoding) purely to recompute numbers that never change; baking
-// them in avoids that duplication with no behavioral difference.
-//
-// The constants below were produced by running, against the *exact* bundled scaffold file
-// (packages/python/src/openskp/_scaffold/blank_v17.skp, sha256
-// 809a1ab73a20a192ab13aaff197afb1c67d0e9352f6a353a9cd8030919f8a6c3):
-//
-//   import openskp
-//   b = sys.modules['openskp.create'].SkpBuilder()
-//   # then print each of: b._material_insert_pos, b._base, b._layer_count_pos,
-//   # b._orig_layer_count, b._layer_insert_pos, b._layer_writer_base, b._def_count_pos,
-//   # b._orig_def_count, b._root_count_pos, b._orig_root_count, b._tail_pos,
-//   # b._scaffold_next_slot, b._scaffold_class_slot
-//
-// If the bundled scaffold is ever swapped for a different blank document, re-run that recipe
-// against the new file and update scaffold_blank_v17.hpp (see its own regeneration comment) AND
-// every constant below together. Unlike Python's `_load_scaffold` (which hashes the scaffold at
-// *runtime* because it loads it from a separate file on disk via importlib.resources, a resource
-// that could drift from the offsets independently), this port has no equivalent runtime check:
-// the byte array here is a compile-time constant reviewed and compiled together with the offset
-// constants below, not a mutable external resource that could go stale between builds.
+// `detail::build_blank_v17()` in `blank_document.hpp` constructs the entire classic SketchUp 2017
+// empty document field by field in code and records every splice position, option offset, length,
+// and MFC store-map slot needed by this writer - no SketchUp-written file or byte array is bundled.
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +21,7 @@
 
 #include <openskp/create.hpp>
 
-#include "scaffold_blank_v17.hpp"
+#include "blank_document.hpp"
 
 namespace openskp {
 namespace detail {
@@ -54,53 +29,44 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// ---------------------------------------------------------------------------------------------
-// Scaffold-derived constants (see the file-level comment above for how these were produced).
-// ---------------------------------------------------------------------------------------------
+const BlankDocument& blank_doc() {
+  static const BlankDocument kDoc = build_blank_v17();
+  return kDoc;
+}
 
-// Absolute byte offset of the material-manager insertion point (the position right before the
-// "layer list marker" that a zero-material scaffold starts with) - Python's `_material_insert_pos`
-// / `start`.
-constexpr std::size_t kMaterialInsertPos = 3400;
-// The scaffold-derived starting archive slot for anything spliced in after the (empty) material
-// section - Python's `_base`.
-constexpr int kBase = 9;
-// Absolute offset of the u32 layer-count field that precedes the layer list.
-constexpr std::size_t kLayerCountPos = 3405;
-constexpr int kOrigLayerCount = 1;
-// Absolute offset right after the scaffold's own existing layer records (Layer0) - where new
-// layers splice in.
-constexpr std::size_t kLayerInsertPos = 3505;
-// Scaffold-derived starting archive slot for a freshly-created layer writer, before accounting
-// for any material shift - Python's `_layer_writer_base` (local var `layer_writer_base`).
-constexpr int kLayerWriterBase = 11;
-// Absolute offset of the u32 component-definition-count field.
-constexpr std::size_t kDefCountPos = 3507;
-constexpr int kOrigDefCount = 0;
-// Absolute offset of the u32 root-entity-count field.
-constexpr std::size_t kRootCountPos = 3511;
-constexpr int kOrigRootCount = 0;
-// Absolute offset where the document "tail" (the undecoded style/font-manager region) begins.
-constexpr std::size_t kTailPos = 3515;
-// The scaffold-derived starting slot for anything written after the (always byte-for-byte-
-// copied) layer/definition/root-entity region - Python's `_scaffold_next_slot`.
-constexpr int kScaffoldNextSlot = 11;
+struct IsoCameraOverrides {
+  std::size_t prefix_offset;
+  ByteBuffer prefix_patch;
+  std::array<std::uint8_t, 16> saved_style_guid;
+  std::array<std::uint8_t, 15> working_style_guid_prefix;
+};
 
-// Absolute offset of the uint64 next persistent entity ID. IDs are document-wide,
-// not per archive section; the scaffold has already consumed IDs below 18.
-constexpr std::size_t kPidCounterPos = 1987;
-constexpr std::uint64_t kFirstNewPid = 18;
-
-// Offsets (relative to the start of the document "tail") of internal references that must be
-// renumbered by the same amount as the number of new archive slots inserted before them. See
-// create.hpp's module docstring / the Python module's own `_TAIL_REF_POSITIONS` comment for how
-// these were found.
-constexpr std::size_t kTailRefPositions[] = {409, 468, 477, 479, 1383, 1385};
-
-// Offset (relative to the material-manager insertion point) of the active-layer anchor - a
-// back-reference to the model's first layer (Layer0). Moves only when materials shift Layer0's
-// own slot.
-constexpr std::size_t kActiveLayerAnchorRel = 0;
+const IsoCameraOverrides& iso_overrides() {
+  static const IsoCameraOverrides kIso = [] {
+    const BlankDocument& doc = blank_doc();
+    CameraBodyParams params;
+    params.eye = {100.0, -100.0, 100.0};
+    params.target = {0.0, 0.0, 0.0};
+    params.up = {-0.4082482904638631, 0.4082482904638631, 0.8164965809277261};
+    params.clip_near = 1.0;
+    params.clip_far = 1000.0;
+    params.perspective = false;
+    params.fov = 30.0;
+    params.ortho_height = 92.82032302755093;
+    const ByteBuffer body = pack_camera_body(params);
+    const auto saved = uuid_to_bytes_le("6169a8d0-443c-472d-99a4-667d1adfa836");
+    const auto working_full = uuid_to_bytes_le("44c8534e-0277-4692-bba9-5827bba7e261");
+    std::array<std::uint8_t, 15> working_prefix{};
+    std::copy_n(working_full.begin(), 15, working_prefix.begin());
+    return IsoCameraOverrides{
+        doc.camera_body_offset + 6,
+        ByteBuffer(body.begin() + 6, body.begin() + 104),
+        saved,
+        working_prefix,
+    };
+  }();
+  return kIso;
+}
 
 constexpr int kLayerSchema = 3;
 constexpr int kMaterialSchema = 12;
@@ -133,14 +99,6 @@ constexpr int kConstructionPointSchema = 0;
 // direction - real SketchUp's own value, ground-truth verified against
 // Sketchup::ConstructionLine#start/#end returning nil for that side.
 constexpr double kClineInfinite = 1e30;
-
-// CCamera's class is declared inside the scaffold's own style/scene-manager prefix - ground-truth
-// confirmed fixed at slot 7 for this exact bundled scaffold file.
-constexpr int kCCameraSlot = 7;
-// CAttributeContainer's class, likewise pre-declared in the scaffold's own prefix.
-constexpr int kAttrContainerSlot = 3;
-// CAttributeNamed's class, likewise pre-declared in the scaffold's own prefix.
-constexpr int kAttributeNamedSlot = 5;
 
 constexpr std::uint8_t kAttrTypeInt32 = 0x04;
 constexpr std::uint8_t kAttrTypeDouble = 0x06;
@@ -178,33 +136,10 @@ constexpr std::uint8_t kCameraTemplate[176] = {
     0,  0, 240, 63, 0, 0, 0, 0, 0, 0,   0,   0,   0,  0, 0, 0, 0, 0,  0,  0,
 };
 
-// The blank scaffold ships with SketchUp's own arbitrary default camera; every file this writer
-// produces instead patches it to the standard "Iso" view. Found by diffing two SDK-authored blank
-// documents that differ only in an explicit SUCameraSetOrientation + SUCameraSetPerspective(False)
-// call before saving - copied verbatim rather than decoded.
-constexpr std::size_t kIsoCameraPrefixOffset = 2993;
-constexpr std::uint8_t kIsoCameraPrefixPatch[98] = {
-    89,  64,  0,   0,  0,   0,   0,   0,  89,  192, 0,  0,  0,   0,   0,   0,   89,  64, 0,  0,
-    0,   0,   0,   0,  0,   0,   0,   0,  0,   0,   0,  0,  0,   0,   0,   0,   0,   0,  0,  0,
-    0,   0,   63,  44, 12,  112, 189, 32, 218, 191, 63, 44, 12,  112, 189, 32,  218, 63, 63, 44,
-    12,  112, 189, 32, 234, 63,  0,   0,  0,   0,   0,  0,  240, 63,  0,   0,   0,   0,  0,  64,
-    143, 64,  0,   0,  0,   0,   0,   0,  0,   62,  64, 42, 223, 39,  44,  128, 52,  87,
-};
-
-const std::uint8_t kIsoCameraTailPatch1[16] = {208, 168, 105, 97,  60, 68,  45,  71,
-                                               153, 164, 102, 125, 26, 223, 168, 54};
-const std::uint8_t kIsoCameraTailPatch2[15] = {78,  83,  200, 68, 119, 2,   146, 70,
-                                               187, 169, 88,  39, 187, 167, 226};
-
 struct TailPatch {
   std::size_t pos;
   const std::uint8_t* data;
   std::size_t size;
-};
-
-const TailPatch kIsoCameraTailPatches[2] = {
-    {509, kIsoCameraTailPatch1, sizeof(kIsoCameraTailPatch1)},
-    {1390, kIsoCameraTailPatch2, sizeof(kIsoCameraTailPatch2)},
 };
 
 // A face with no explicit texture positioning stores no CFaceTextureCoords at all, so this
@@ -275,10 +210,11 @@ void write_u32_at(ByteBuffer& buf, std::size_t pos, std::uint32_t v) {
   for (int i = 0; i < 4; ++i) buf[pos + i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF);
 }
 
-// The two style item tables belong to the fixed scaffold (working and saved style).
-// Patch before archive references are widened, so all offsets still refer to that scaffold.
-void patch_style_items(ByteBuffer& tail, std::size_t pos, const DocumentOptions& options) {
-  for (int i = 0; i < 56; ++i) {
+// The two style item tables belong to the blank document's saved and working styles.
+// Patch before archive references are widened, so all offsets still refer to the blank tail.
+void patch_style_items(ByteBuffer& tail, std::size_t pos, std::size_t item_count,
+                       const DocumentOptions& options) {
+  for (std::size_t i = 0; i < item_count; ++i) {
     const auto read32 = [&](std::size_t p) {
       return std::uint32_t(read_u16_le(tail, p)) | (std::uint32_t(read_u16_le(tail, p + 2)) << 16);
     };
@@ -311,33 +247,14 @@ void patch_style_items(ByteBuffer& tail, std::size_t pos, const DocumentOptions&
   }
 }
 
-// Current rendering options are also stored outside the style manager. These
-// scaffold offsets were cross-checked by changing one option at a time with the
-// SketchUp 2026 C API, saving as v17, and reading the resulting file with that API.
-void patch_rendering_options(ByteBuffer& prefix, const DocumentOptions& options) {
-  struct Field {
-    int id;
-    std::size_t offset;
-    bool boolean;
-  };
-
-  const Field fields[] = {
-      {1000, 3173, false}, {1001, 3279, false}, {1002, 3197, false}, {1004, 3201, true},
-      {1005, 3202, false}, {1006, 3206, true},  {1007, 3207, false}, {1008, 3211, true},
-      {1009, 3212, false}, {1010, 3216, true},  {1011, 3217, false}, {1012, 3172, true},
-      {1014, 3181, false}, {1015, 3353, true},  {2001, 3166, false}, {2002, 3227, false},
-      {2003, 3231, false}, {2004, 3170, true},  {2005, 3171, true},  {2006, 3326, false},
-      {2007, 3196, true},  {4000, 3177, false}, {4001, 3287, false}, {4002, 3299, true},
-      {4003, 3295, false}, {4004, 3300, true},  {4005, 3302, false}, {4006, 3301, true},
-      {4007, 3291, false}, {5000, 3344, true},  {7000, 3185, false}, {7001, 3340, false},
-      {7002, 3189, false}, {7003, 3306, false}, {7004, 3310, false}, {7005, 3314, false},
-      {7008, 3283, true},  {7010, 3222, true},  {7011, 3195, true},  {7012, 3286, true},
-      {7014, 3318, false},
-  };
-  for (const auto& field : fields) {
+// Current rendering options are also stored outside the style manager, using the offsets recorded
+// while building the blank document's CRenderingOptions record.
+void patch_rendering_options(ByteBuffer& prefix, const BlankDocument& doc,
+                             const DocumentOptions& options) {
+  for (const auto& field : doc.rendering_option_fields) {
     const auto it = options.style_items.find(field.id);
     if (it == options.style_items.end()) continue;
-    if (field.boolean)
+    if (field.is_bool)
       prefix[field.offset] = it->second != 0.0;
     else
       write_u32_at(prefix, field.offset,
@@ -379,6 +296,8 @@ std::u16string utf8_to_utf16(const std::string& s) {
         throw SkpWriteError("invalid UTF-8 string passed to openskp::create");
       cp = (cp << 6) | (ck & 0x3F);
     }
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+      throw SkpWriteError("invalid UTF-8 string passed to openskp::create");
     i += static_cast<std::size_t>(len);
     if (cp <= 0xFFFF) {
       out.push_back(static_cast<char16_t>(cp));
@@ -767,8 +686,25 @@ AttributeDictList named_dicts(const std::map<std::string, AttributeDict>& dictio
   return dicts;
 }
 
+AttributeDictList resolve_attribute_dicts(const AttributeDict& attributes, const std::string& name,
+                                          const AttributeDictList& attribute_dicts) {
+  if (!attributes.empty() && !attribute_dicts.empty()) {
+    throw SkpWriteError("pass either attributes/attribute_dict_name or attribute_dicts, not both");
+  }
+  if (!attributes.empty()) return {{name, attributes}};
+  return attribute_dicts;
+}
+
 AttributeDictList named_dicts(const std::map<std::string, AttributeDict>& dictionaries,
-                              const AttributeDict& attributes, const std::string& name) {
+                              const AttributeDict& attributes, const std::string& name,
+                              const AttributeDictList& attribute_dicts = {}) {
+  if (!attribute_dicts.empty()) {
+    if (!attributes.empty() || !dictionaries.empty()) {
+      throw SkpWriteError(
+          "pass either attributes/attribute_dict_name or attribute_dicts, not both");
+    }
+    return attribute_dicts;
+  }
   if (!dictionaries.empty()) return named_dicts(dictionaries);
   AttributeDictList dicts;
   if (!attributes.empty()) dicts.emplace_back(name, attributes);
@@ -888,7 +824,7 @@ class ArchiveWriter {
     if (real_attrs) {
       // Ground truth: CComponentDefinition and CComponentInstance both reference a real (but
       // childless) CAttributeContainer here instead of the null pointer every other entity uses.
-      append_u16(buf, 0x8000u | static_cast<std::uint32_t>(kAttrContainerSlot));
+      append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().attr_container_slot));
       alloc();  // a class-ref always allocates a new object slot, even a bookkeeping-only one
       append_bytes(buf, reinterpret_cast<const std::uint8_t*>("\0\0\0"), 3);
       append_u16(buf, 0);  // empty children-list terminator
@@ -912,12 +848,12 @@ class ArchiveWriter {
                                 const AttributeDictList& attribute_dicts,
                                 std::optional<std::uint64_t> pid = std::nullopt) {
     const auto entity_class = current_class;
-    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(kAttrContainerSlot));
+    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().attr_container_slot));
     alloc();
     append_bytes(buf, reinterpret_cast<const std::uint8_t*>("\0\0\0"), 3);
-    if (front_matrix || back_matrix) write_face_texture_coords(front_matrix, back_matrix);
     for (const auto& [dict_name, entries] : attribute_dicts)
       write_attribute_dict(dict_name, entries);
+    if (front_matrix || back_matrix) write_face_texture_coords(front_matrix, back_matrix);
     write_null();  // children-list terminator
     std::uint64_t p = entity_pid(entity_class, pid);
     auto enc = encode_pid(p);
@@ -1030,14 +966,17 @@ class ArchiveWriter {
   // (generated via SketchUpAPI and harvested - see docs/dimension-record-notes.md): connection
   // type 1 with the point stored inline in each connection block and null object refs. Free
   // dimensions render in any orientation; anchored (type 2) dimensions are a future refinement.
-  void write_dimension(Point3 p1, Point3 p2, double offset,
-                       std::optional<Point3> offset_vector = std::nullopt,
-                       const DimensionOptions& options = {}) {
+  static std::tuple<Point3, Point3, double> prepare_dimension(
+      Point3 p1, Point3 p2, double offset, std::optional<Point3> offset_vector = std::nullopt) {
+    for (int i = 0; i < 3; ++i) {
+      if (!std::isfinite(p1[i]) || !std::isfinite(p2[i]))
+        throw SkpWriteError("add_dimension coordinates must be finite");
+    }
     if (p1 == p2) throw SkpWriteError("add_dimension endpoints coincide");
     Point3 normal{0, 0, 1}, xaxis{1, 0, 0};
     if (offset_vector) {
       for (int i = 0; i < 3; ++i) {
-        if (!std::isfinite(p1[i]) || !std::isfinite(p2[i]) || !std::isfinite((*offset_vector)[i]))
+        if (!std::isfinite((*offset_vector)[i]))
           throw SkpWriteError("add_dimension coordinates must be finite");
         xaxis[i] = p2[i] - p1[i];
       }
@@ -1056,7 +995,17 @@ class ArchiveWriter {
         const Point3 seed = std::abs(xaxis[2]) < 0.9 ? Point3{0, 0, 1} : Point3{0, 1, 0};
         normal = normalize3(cross3(xaxis, seed));
       }
+    } else if (!std::isfinite(offset)) {
+      throw SkpWriteError("add_dimension offset must be finite");
     }
+    return {normal, xaxis, offset};
+  }
+
+  void write_dimension(Point3 p1, Point3 p2, double offset,
+                       std::optional<Point3> offset_vector = std::nullopt,
+                       const DimensionOptions& options = {}) {
+    auto [normal, xaxis, resolved_offset] = prepare_dimension(p1, p2, offset, offset_vector);
+    offset = resolved_offset;
     new_of_known_class("CDimensionLinear", kDimensionLinearSchema);
     preamble();
     drawbase(0, options.layer.value_or(0), options.hidden);
@@ -1097,12 +1046,14 @@ class ArchiveWriter {
   // only produces SCREEN texts - its two 0.5 doubles are screen fractions): screen slot zeroed,
   // the free-connection block dimensions use ([u32 1][u32 4][point3d]), the label's world
   // position in the placement tail, and leader type 2 (pushpin) before the arrow delimiter.
-  void write_text(const std::string& text, Point3 point, Point3 leader,
-                  const TextOptions& options) {
+  static Point3 prepare_text(const std::string& text, Point3 point, Point3 leader,
+                             const TextOptions& options) {
+    const std::u16string encoded = utf8_to_utf16(text);
+    if (encoded.size() >= 0xFFFFFFFFu) throw SkpWriteError("string too long to encode");
     Point3 label{};
     for (int i = 0; i < 3; ++i) {
       label[i] = point[i] + leader[i];
-      if (!std::isfinite(point[i]) || !std::isfinite(label[i]))
+      if (!std::isfinite(point[i]) || !std::isfinite(leader[i]) || !std::isfinite(label[i]))
         throw SkpWriteError("add_text coordinates must be finite");
     }
     if (options.leader_type < 0 || options.leader_type > 2 || options.arrow_type < 0 ||
@@ -1112,6 +1063,12 @@ class ArchiveWriter {
       for (double value : *options.screen_position)
         if (!std::isfinite(value) || value < 0 || value > 1)
           throw SkpWriteError("add_text screen position must be between zero and one");
+    return label;
+  }
+
+  void write_text(const std::string& text, Point3 point, Point3 leader,
+                  const TextOptions& options) {
+    const Point3 label = prepare_text(text, point, leader, options);
     new_of_known_class("CText", kTextSchema);
     preamble();
     drawbase(0, options.layer.value_or(0), options.hidden);
@@ -1148,37 +1105,38 @@ class ArchiveWriter {
   // and a genuinely v17-native save): the record stores a point + normalized direction + two
   // signed distance parameters along that direction marking the visible segment's start/end. An
   // unbounded direction is written as the real +/-1e30 sentinel SketchUp itself uses.
-  void write_construction_line(Point3 point, std::optional<Point3> point2 = std::nullopt,
-                               std::optional<Point3> direction = std::nullopt,
-                               const GuideOptions& options = {}) {
+  static std::tuple<double, double, double, double, double> resolve_construction_line_params(
+      Point3 point, std::optional<Point3> point2, std::optional<Point3> direction) {
+    for (double v : point)
+      if (!std::isfinite(v)) throw SkpWriteError("construction line must be finite");
     if (point2.has_value() == direction.has_value()) {
       throw SkpWriteError("add_construction_line: pass exactly one of point2 or direction");
     }
-    double dx, dy, dz, start_param, end_param;
     if (point2) {
-      dx = (*point2)[0] - point[0];
-      dy = (*point2)[1] - point[1];
-      dz = (*point2)[2] - point[2];
-      double length = std::sqrt(dx * dx + dy * dy + dz * dz);
-      if (length == 0.0) throw SkpWriteError("add_construction_line: point and point2 coincide");
-      dx /= length;
-      dy /= length;
-      dz /= length;
-      start_param = 0.0;
-      end_param = length;
-    } else {
-      const Point3& d = *direction;
-      double dlen = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-      for (double v : {point[0], point[1], point[2]})
+      for (double v : *point2)
         if (!std::isfinite(v)) throw SkpWriteError("construction line must be finite");
-      if (!std::isfinite(dlen) || dlen == 0.0)
-        throw SkpWriteError("add_construction_line: direction must be finite and nonzero");
-      dx = d[0] / dlen;
-      dy = d[1] / dlen;
-      dz = d[2] / dlen;
-      start_param = -kClineInfinite;
-      end_param = kClineInfinite;
+      double dx = (*point2)[0] - point[0];
+      double dy = (*point2)[1] - point[1];
+      double dz = (*point2)[2] - point[2];
+      double length = std::hypot(dx, dy, dz);
+      if (!std::isfinite(length) || length == 0.0)
+        throw SkpWriteError("add_construction_line: point and point2 coincide");
+      return {dx / length, dy / length, dz / length, 0.0, length};
     }
+    const Point3& d = *direction;
+    for (double v : d)
+      if (!std::isfinite(v)) throw SkpWriteError("construction line must be finite");
+    double dlen = std::hypot(d[0], d[1], d[2]);
+    if (!std::isfinite(dlen) || dlen == 0.0)
+      throw SkpWriteError("add_construction_line: direction must be finite and nonzero");
+    return {d[0] / dlen, d[1] / dlen, d[2] / dlen, -kClineInfinite, kClineInfinite};
+  }
+
+  void write_construction_line(Point3 point, std::optional<Point3> point2 = std::nullopt,
+                               std::optional<Point3> direction = std::nullopt,
+                               const GuideOptions& options = {}) {
+    auto [dx, dy, dz, start_param, end_param] =
+        resolve_construction_line_params(point, point2, direction);
     new_of_known_class("CConstructionLine", kConstructionLineSchema);
     preamble();
     drawbase(0, options.layer.value_or(0), options.hidden);
@@ -1193,7 +1151,13 @@ class ArchiveWriter {
   // Ground truth (real SketchUp 2025, SDK/Ruby cross-checked): a second, always-zero 3-double
   // block and a trailing zero byte follow the position - reserved/unused, written as zero to
   // match every real-file sample seen.
+  static void validate_construction_point(Point3 position) {
+    for (double v : position)
+      if (!std::isfinite(v)) throw SkpWriteError("construction point must be finite");
+  }
+
   void write_construction_point(Point3 position, const GuideOptions& options = {}) {
+    validate_construction_point(position);
     new_of_known_class("CConstructionPoint", kConstructionPointSchema);
     preamble();
     drawbase(0, options.layer.value_or(0), options.hidden);
@@ -1316,7 +1280,7 @@ class ArchiveWriter {
   void write_thumbnail(const std::optional<ThumbnailCamera>& camera) {
     new_of_known_class("CThumbnail", kThumbnailSchema);
     preamble(0);  // structural container: ground truth carries no pid
-    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(kCCameraSlot));
+    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().ccamera_slot));
     alloc();
     if (!camera) {
       append_bytes(buf, kCameraTemplate, sizeof(kCameraTemplate));
@@ -1403,6 +1367,9 @@ class ArchiveWriter {
       flags |= 2;
     }
     buf[gap + 43 - 9] = flags;
+    // SDK oracle: native u32 scale mask precedes the definition-kind field.
+    for (int i = 0; i < 4; ++i)
+      buf[gap + 43 - 8 + i] = static_cast<std::uint8_t>(options.no_scale_mask >> (8 * i));
     // Native group definitions have a separate flag four bytes before CThumbnail.
     // A CGroup pointing at an ordinary definition opens, but editing it in SketchUp
     // can leave picking and push/pull updates inconsistent.
@@ -1497,37 +1464,117 @@ class ArchiveWriter {
     auto points = input_points;
     int n = static_cast<int>(points.size());
     int pair_count = closed ? n : n - 1;
-    std::vector<std::optional<int>> point_slots(static_cast<std::size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      auto it = vertex_slots.find(points[static_cast<std::size_t>(i)]);
-      if (it != vertex_slots.end()) point_slots[static_cast<std::size_t>(i)] = it->second;
+
+    struct SegCurveSpec {
+      bool is_arc = false;
+      ArcCurveParams arc{};
+      int poly_edges = 0;
+      int run_id = -1;
+    };
+
+    std::vector<std::optional<SegCurveSpec>> curve_for_seg(static_cast<std::size_t>(pair_count));
+    if (curve_params || polyline_num_edges) {
+      std::map<Point3, int> temp_slots;
+      int next_temp = -1;
+      std::set<std::pair<int, int>> sim_edges;
+      for (const auto& kv : edge_registry) sim_edges.insert(kv.first);
+      std::vector<bool> seg_is_new(static_cast<std::size_t>(pair_count), false);
+      for (int i = 0; i < pair_count; ++i) {
+        const auto& p1 = points[static_cast<std::size_t>(i)];
+        const auto& p2 = points[static_cast<std::size_t>((i + 1) % n)];
+        if (p1 == p2) continue;
+        auto resolve_sim = [&](const Point3& pt) {
+          auto it = vertex_slots.find(pt);
+          if (it != vertex_slots.end()) return it->second;
+          auto tit = temp_slots.find(pt);
+          if (tit != temp_slots.end()) return tit->second;
+          int t = next_temp--;
+          temp_slots[pt] = t;
+          return t;
+        };
+        int s1 = resolve_sim(p1);
+        int s2 = resolve_sim(p2);
+        if (sim_edges.insert(std::minmax(s1, s2)).second) {
+          seg_is_new[static_cast<std::size_t>(i)] = true;
+        }
+      }
+      std::vector<std::vector<int>> runs;
+      std::vector<int> cur_run;
+      for (int i = 0; i < pair_count; ++i) {
+        if (seg_is_new[static_cast<std::size_t>(i)]) {
+          cur_run.push_back(i);
+        } else if (!cur_run.empty()) {
+          runs.push_back(std::move(cur_run));
+          cur_run.clear();
+        }
+      }
+      if (!cur_run.empty()) runs.push_back(std::move(cur_run));
+      if (closed && runs.size() >= 2 && runs.front().front() == 0 &&
+          runs.back().back() == pair_count - 1) {
+        std::vector<int> merged = runs.back();
+        merged.insert(merged.end(), runs.front().begin(), runs.front().end());
+        std::vector<std::vector<int>> next_runs;
+        next_runs.push_back(std::move(merged));
+        for (std::size_t r = 1; r + 1 < runs.size(); ++r) next_runs.push_back(std::move(runs[r]));
+        runs = std::move(next_runs);
+      }
+      for (std::size_t run_id = 0; run_id < runs.size(); ++run_id) {
+        const auto& run = runs[run_id];
+        int run_len = static_cast<int>(run.size());
+        if (run_len < 2) continue;
+        if (curve_params) {
+          ArcCurveParams sub_cp = *curve_params;
+          if (run_len != curve_params->num_segments) {
+            int s0 = run.front();
+            double sweep = curve_params->end_angle - curve_params->start_angle;
+            double a0 = curve_params->start_angle +
+                        sweep * (static_cast<double>(s0) / curve_params->num_segments);
+            double a1 = curve_params->start_angle +
+                        sweep * (static_cast<double>(s0 + run_len) / curve_params->num_segments);
+            if (closed && s0 + run_len > curve_params->num_segments) {
+              a0 -= 2.0 * kPi;
+              a1 -= 2.0 * kPi;
+            }
+            sub_cp.start_angle = a0;
+            sub_cp.end_angle = a1;
+            sub_cp.num_segments = run_len;
+          }
+          for (int seg_idx : run) {
+            curve_for_seg[static_cast<std::size_t>(seg_idx)] =
+                SegCurveSpec{true, sub_cp, 0, static_cast<int>(run_id)};
+          }
+        } else {
+          for (int seg_idx : run) {
+            curve_for_seg[static_cast<std::size_t>(seg_idx)] =
+                SegCurveSpec{false, {}, run_len, static_cast<int>(run_id)};
+          }
+        }
+      }
     }
+
     EdgeChainResult result;
-    std::optional<int> curve_slot;
+    std::map<int, int> run_curve_slots;
 
     for (int i = 0; i < pair_count; ++i) {
       int v1_idx = i, v2_idx = (i + 1) % n;
-      // Earlier segments may have introduced this same point (closed arcs and
-      // repeated vertices). Refresh slots before looking up the shared edge.
-      for (int idx : {v1_idx, v2_idx}) {
-        auto found = vertex_slots.find(points[static_cast<std::size_t>(idx)]);
-        if (found != vertex_slots.end()) point_slots[static_cast<std::size_t>(idx)] = found->second;
-      }
-      auto v1_known = point_slots[static_cast<std::size_t>(v1_idx)];
-      auto v2_known = point_slots[static_cast<std::size_t>(v2_idx)];
-      if (v1_known && v2_known) {
-        std::pair<int, int> key = std::minmax(*v1_known, *v2_known);
+      const auto& p1 = points[static_cast<std::size_t>(v1_idx)];
+      const auto& p2 = points[static_cast<std::size_t>(v2_idx)];
+      if (p1 == p2) continue;
+      auto it1 = vertex_slots.find(p1);
+      auto it2 = vertex_slots.find(p2);
+      if (it1 != vertex_slots.end() && it2 != vertex_slots.end()) {
+        std::pair<int, int> key = std::minmax(it1->second, it2->second);
         auto it = edge_registry.find(key);
         if (it != edge_registry.end()) {
           int edge_slot = it->second.first;
           int fwd_v1 = it->second.second;
           result.edge_slots.push_back(edge_slot);
-          result.edge_senses.push_back(fwd_v1 == *v1_known ? 0 : 1);
+          result.edge_senses.push_back(fwd_v1 == it1->second ? 0 : 1);
           continue;
         }
       }
 
-      auto endpoints = std::minmax(points[v1_idx], points[v2_idx]);
+      auto endpoints = std::minmax(p1, p2);
       auto id = identities->edges.find({endpoints.first, endpoints.second});
       if (id != identities->edges.end()) identities->pending["CEdge"] = id->second;
       int edge_slot = new_of_known_class("CEdge", 2);
@@ -1538,33 +1585,36 @@ class ArchiveWriter {
       }
       drawbase(0, 0, hidden_edges, soft_edges, smooth_edges, locked, casts_shadows,
                receives_shadows);
-      for (int idx : {v1_idx, v2_idx}) {
-        auto& slot = point_slots[static_cast<std::size_t>(idx)];
-        if (!slot) {
-          slot = write_vertex(points[static_cast<std::size_t>(idx)]);
-          vertex_slots[points[static_cast<std::size_t>(idx)]] = *slot;
+      for (const Point3* pt : {&p1, &p2}) {
+        auto vit = vertex_slots.find(*pt);
+        if (vit == vertex_slots.end()) {
+          vertex_slots[*pt] = write_vertex(*pt);
         } else {
-          backref(*slot);
+          backref(vit->second);
         }
       }
-      if (curve_slot) {
-        backref(*curve_slot);
-      } else if (curve_params) {
-        curve_slot =
-            write_arc_curve(curve_params->center, curve_params->normal, curve_params->xaxis,
-                            curve_params->start_angle, curve_params->end_angle,
-                            curve_params->radius, curve_params->num_segments, curve_params->yaxis);
-      } else if (polyline_num_edges) {
-        curve_slot = write_curve(*polyline_num_edges);
-      } else {
+      const auto& spec = curve_for_seg[static_cast<std::size_t>(i)];
+      if (!spec) {
         write_null();  // curve = None
+      } else {
+        auto cs_it = run_curve_slots.find(spec->run_id);
+        if (cs_it != run_curve_slots.end()) {
+          backref(cs_it->second);
+        } else if (spec->is_arc) {
+          const auto& cp = spec->arc;
+          run_curve_slots[spec->run_id] =
+              write_arc_curve(cp.center, cp.normal, cp.xaxis, cp.start_angle, cp.end_angle,
+                              cp.radius, cp.num_segments, cp.yaxis);
+        } else {
+          run_curve_slots[spec->run_id] = write_curve(spec->poly_edges);
+        }
       }
       result.edge_slots.push_back(edge_slot);
       result.edge_senses.push_back(0);
       result.new_entities += 1;
-      std::pair<int, int> key2 = std::minmax(*point_slots[static_cast<std::size_t>(v1_idx)],
-                                             *point_slots[static_cast<std::size_t>(v2_idx)]);
-      edge_registry[key2] = {edge_slot, *point_slots[static_cast<std::size_t>(v1_idx)]};
+      int s1_final = vertex_slots[p1];
+      int s2_final = vertex_slots[p2];
+      edge_registry[std::minmax(s1_final, s2_final)] = {edge_slot, s1_final};
     }
     return result;
   }
@@ -1735,7 +1785,7 @@ void ArchiveWriter::write_attribute_dict(const std::string& dict_name,
                                          const AttributeDict& entries) {
   // Unlike every other class this project declares, CAttributeNamed is already pre-declared in
   // the scaffold's own prefix - always a short class-ref, never a fresh 0xFFFF declaration.
-  append_u16(buf, 0x8000u | static_cast<std::uint32_t>(kAttributeNamedSlot));
+  append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().attribute_named_slot));
   alloc();
   append_bytes(buf, reinterpret_cast<const std::uint8_t*>("\0\0\0"),
                3);     // null attrs (2) + mask=0 (1), pid=0
@@ -1816,9 +1866,14 @@ int write_face_or_triangulate(ArchiveWriter& writer, const std::vector<Point3>& 
   return total;
 }
 
+std::optional<UvCorrespondence> scale_pins(const std::optional<UvCorrespondence>& pins,
+                                           const std::map<int, std::pair<double, double>>& sizes,
+                                           int slot);
+
 int do_add_circle(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
-                  EdgeRegistry& edge_registry, Point3 center, Point3 normal, double radius,
-                  const CircleOptions& options) {
+                  EdgeRegistry& edge_registry,
+                  const std::map<int, std::pair<double, double>>& applied_sizes, Point3 center,
+                  Point3 normal, double radius, const CircleOptions& options) {
   if (options.num_segments < 3 || options.num_segments > 255) {
     throw SkpWriteError("num_segments must be between 3 and 255, got " +
                         std::to_string(options.num_segments));
@@ -1841,14 +1896,14 @@ int do_add_circle(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
       throw SkpWriteError("circle tessellation must have num_segments vertices");
     points = options.vertices;
   }
-  AttributeDictList dicts;
-  if (!options.attributes.empty())
-    dicts.emplace_back(options.attribute_dict_name, options.attributes);
-  return writer.write_face(points, vertex_slots, edge_registry, options.material.value_or(0),
-                           options.layer.value_or(0), options.back_material.value_or(0),
-                           options.hidden, false, false, false, options.front_uv, options.back_uv,
-                           dicts, curve_params, {}, options.locked, options.casts_shadows,
-                           options.receives_shadows);
+  AttributeDictList dicts = resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                                    options.attribute_dicts);
+  auto front_uv = scale_pins(options.front_uv, applied_sizes, options.material.value_or(0));
+  auto back_uv = scale_pins(options.back_uv, applied_sizes, options.back_material.value_or(0));
+  return writer.write_face(
+      points, vertex_slots, edge_registry, options.material.value_or(0), options.layer.value_or(0),
+      options.back_material.value_or(0), options.hidden, false, false, false, front_uv, back_uv,
+      dicts, curve_params, {}, options.locked, options.casts_shadows, options.receives_shadows);
 }
 
 int do_add_arc(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
@@ -1891,10 +1946,11 @@ int do_add_polyline(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
                     EdgeRegistry& edge_registry, const std::vector<Point3>& points,
                     const PolylineOptions& options) {
   if (points.size() < 2) throw SkpWriteError("a polyline needs at least 2 points");
-  return writer.write_polyline(
-      points, vertex_slots, edge_registry, options.closed, options.hidden_edges, options.soft_edges,
-      options.smooth_edges, options.locked, options.casts_shadows, options.receives_shadows,
-      named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name));
+  return writer.write_polyline(points, vertex_slots, edge_registry, options.closed,
+                               options.hidden_edges, options.soft_edges, options.smooth_edges,
+                               options.locked, options.casts_shadows, options.receives_shadows,
+                               named_dicts(options.dictionaries, options.attributes,
+                                           options.attribute_dict_name, options.attribute_dicts));
 }
 
 // A caller's front_uv/back_uv pins are in TILES of the image ((1, 0) = one full repeat
@@ -2031,15 +2087,19 @@ struct SkpBuilder::Impl {
   int new_entity_count = 0;
   int face_count = 0;
 
-  Impl() : material_writer(detail::kBase, {}, detail::kFirstNewPid) {}
+  Impl()
+      : material_writer(detail::blank_doc().material_base_slot, {}, detail::blank_doc().next_pid) {}
 
-  int material_shift() const { return material_writer.next_slot - detail::kBase; }
+  int material_shift() const {
+    return material_writer.next_slot - detail::blank_doc().material_base_slot;
+  }
 
   std::map<std::string, int> material_shifted_class_slot() const {
     int shift = material_shift();
     std::map<std::string, int> out;
-    out["CLayer"] =
-        detail::kBase + shift;  // the scaffold's only pre-declared class (see kScaffoldClassSlot)
+    for (const auto& [cls, slot] : detail::blank_doc().scaffold_class_slot) {
+      out[cls] = slot + shift;
+    }
     return out;
   }
 
@@ -2074,8 +2134,9 @@ struct SkpBuilder::Impl {
     const auto next_pid = definition_writer ? definition_writer->next_pid
                           : layer_writer    ? layer_writer->next_pid
                                             : material_writer.next_pid;
-    geometry_writer.emplace(detail::kScaffoldNextSlot + mshift + layer_shift() + definition_shift(),
-                            post_definition_class_slot(), next_pid);
+    geometry_writer.emplace(
+        detail::blank_doc().scaffold_next_slot + mshift + layer_shift() + definition_shift(),
+        post_definition_class_slot(), next_pid);
     geometry_writer->identities = material_writer.identities;
     // Flush any groups that closed earlier, in the order they were created - deferred until now
     // so closing one group doesn't lock in root-level slot numbering before a later
@@ -2106,7 +2167,8 @@ struct SkpBuilder::Impl {
                           "' is still open - call close() on it before starting another");
     }
     if (!definition_writer) {
-      definition_writer_start = detail::kScaffoldNextSlot + material_shift() + layer_shift();
+      definition_writer_start =
+          detail::blank_doc().scaffold_next_slot + material_shift() + layer_shift();
       definition_writer.emplace(definition_writer_start, post_layer_class_slot(),
                                 layer_writer ? layer_writer->next_pid : material_writer.next_pid);
     }
@@ -2125,51 +2187,57 @@ struct SkpBuilder::Impl {
     if (face_count == 0)
       throw SkpWriteError("no geometry added - call add_face at least once before saving");
 
+    const detail::BlankDocument& doc = detail::blank_doc();
+    const detail::IsoCameraOverrides& iso = detail::iso_overrides();
     int mshift = material_shift();
     int lshift = layer_shift();
     int dshift = definition_shift();
-    int geometry_initial_slot = detail::kScaffoldNextSlot + mshift + lshift + dshift;
+    int geometry_initial_slot = doc.scaffold_next_slot + mshift + lshift + dshift;
     int geometry_shift = geometry_writer->next_slot - geometry_initial_slot;
-    int new_root_count = detail::kOrigRootCount + new_entity_count;
+    int new_root_count = doc.orig_root_count + new_entity_count;
 
     ByteBuffer out;
-    const std::uint8_t* data = detail::kScaffoldBlankV17;
+    const std::uint8_t* data = doc.data.data();
 
-    ByteBuffer prefix(data, data + (detail::kMaterialInsertPos - 4));
-    std::copy(model_guid.begin(), model_guid.end(), prefix.begin() + 52);
+    ByteBuffer prefix(data, data + doc.material_count_pos);
+    std::copy(model_guid.begin(), model_guid.end(),
+              prefix.begin() + static_cast<std::ptrdiff_t>(doc.model_guid_offset));
     if (document_options) {
-      // Native named UnitsOptions, fixed offsets in the immutable v17 scaffold.
-      detail::write_u32_at(prefix, 2327, document_options->length_precision);
-      detail::write_u32_at(prefix, 2360, 0);  // LengthFormat: decimal
-      detail::write_u32_at(prefix, 2389, document_options->length_unit);
-      detail::write_u32_at(prefix, 2689, document_options->length_unit);  // AreaUnit
-      detail::write_u32_at(prefix, 2718, document_options->length_unit);  // VolumeUnit
-      detail::patch_rendering_options(prefix, *document_options);
+      detail::write_u32_at(prefix, doc.no_scale_mask_offset, document_options->no_scale_mask);
+      const auto& u = doc.unit_option_offsets;
+      detail::write_u32_at(prefix, u.at("LengthPrecision"), document_options->length_precision);
+      detail::write_u32_at(prefix, u.at("LengthFormat"), 0);  // LengthFormat: decimal
+      detail::write_u32_at(prefix, u.at("LengthUnit"), document_options->length_unit);
+      detail::write_u32_at(prefix, u.at("AreaUnit"), document_options->length_unit);
+      detail::write_u32_at(prefix, u.at("VolumeUnit"), document_options->length_unit);
+      detail::patch_rendering_options(prefix, doc, *document_options);
     }
     for (int i = 0; i < 8; ++i)
-      prefix[detail::kPidCounterPos + i] =
+      prefix[doc.pid_counter_offset + static_cast<std::size_t>(i)] =
           static_cast<std::uint8_t>(geometry_writer->next_pid >> (8 * i));
-    std::copy(std::begin(detail::kIsoCameraPrefixPatch), std::end(detail::kIsoCameraPrefixPatch),
-              prefix.begin() + static_cast<std::ptrdiff_t>(detail::kIsoCameraPrefixOffset));
+    std::copy(iso.prefix_patch.begin(), iso.prefix_patch.end(),
+              prefix.begin() + static_cast<std::ptrdiff_t>(iso.prefix_offset));
     out.insert(out.end(), prefix.begin(), prefix.end());
     detail::append_u32(out, static_cast<std::uint32_t>(material_count));
     out.insert(out.end(), material_writer.buf.begin(), material_writer.buf.end());
 
     // material_insert_pos -> layer_insert_pos: Layer0 (and any already-existing layers) plus the
     // layer_count field, unmodified except for that count.
-    ByteBuffer middle1(data + detail::kMaterialInsertPos, data + detail::kLayerInsertPos);
-    std::size_t layer_count_rel = detail::kLayerCountPos - detail::kMaterialInsertPos;
+    ByteBuffer middle1(data + doc.material_insert_pos, data + doc.layer_insert_pos);
+    std::size_t layer_count_rel = doc.layer_count_pos - doc.material_insert_pos;
     detail::write_u32_at(middle1, layer_count_rel,
-                         static_cast<std::uint32_t>(detail::kOrigLayerCount + layer_count));
+                         static_cast<std::uint32_t>(doc.orig_layer_count + layer_count));
     if (document_options && document_options->next_persistent_id) {
-      const auto base = std::max<std::uint64_t>(18, document_options->next_persistent_id);
+      const auto base = std::max<std::uint64_t>(doc.next_pid, document_options->next_persistent_id);
       const auto patch = [&](std::size_t offset, std::uint64_t id) {
         auto encoded = geometry_writer->encode_pid(id);
-        middle1.erase(middle1.begin() + offset, middle1.begin() + offset + 2);
-        middle1.insert(middle1.begin() + offset, encoded.begin(), encoded.end());
+        middle1.erase(middle1.begin() + static_cast<std::ptrdiff_t>(offset),
+                      middle1.begin() + static_cast<std::ptrdiff_t>(offset + 2));
+        middle1.insert(middle1.begin() + static_cast<std::ptrdiff_t>(offset), encoded.begin(),
+                       encoded.end());
       };
-      patch(3444 - detail::kMaterialInsertPos, base + 4);  // Layer0's embedded material
-      patch(3423 - detail::kMaterialInsertPos, base + 3);
+      patch(doc.layer0_material_pid_offset - doc.material_insert_pos, base + 4);
+      patch(doc.layer0_pid_offset - doc.material_insert_pos, base + 3);
     }
     out.insert(out.end(), middle1.begin(), middle1.end());
     if (layer_writer) out.insert(out.end(), layer_writer->buf.begin(), layer_writer->buf.end());
@@ -2177,33 +2245,43 @@ struct SkpBuilder::Impl {
     // layer_insert_pos -> def_count_pos: just the active-layer anchor, which needs
     // +material_shift (never +layer_shift - Layer0 itself never moves just because more layers
     // are appended after it).
-    ByteBuffer middle2a(data + detail::kLayerInsertPos, data + detail::kDefCountPos);
-    if (mshift) detail::shift_ref(middle2a, detail::kActiveLayerAnchorRel, mshift);
+    ByteBuffer middle2a(data + doc.layer_insert_pos, data + doc.def_count_pos);
+    if (mshift) {
+      detail::shift_ref(middle2a, doc.active_layer_ref_pos - doc.layer_insert_pos, mshift);
+    }
     out.insert(out.end(), middle2a.begin(), middle2a.end());
 
-    detail::append_u32(out, static_cast<std::uint32_t>(detail::kOrigDefCount + definition_count));
+    detail::append_u32(out, static_cast<std::uint32_t>(doc.orig_def_count + definition_count));
     if (definition_writer)
       out.insert(out.end(), definition_writer->buf.begin(), definition_writer->buf.end());
 
     // def_count_pos+4 -> root_count_pos: any already-existing definitions (none, in the blank
-    // scaffold), unmodified.
-    out.insert(out.end(), data + detail::kDefCountPos + 4, data + detail::kRootCountPos);
+    // document), unmodified.
+    out.insert(out.end(), data + doc.def_count_pos + 4, data + doc.root_count_pos);
 
     detail::append_u32(out, static_cast<std::uint32_t>(new_root_count));
-    out.insert(out.end(), data + detail::kRootCountPos + 4, data + detail::kTailPos);
+    out.insert(out.end(), data + doc.root_count_pos + 4, data + doc.tail_pos);
     out.insert(out.end(), geometry_writer->buf.begin(), geometry_writer->buf.end());
 
-    ByteBuffer tail(data + detail::kTailPos, data + detail::kScaffoldBlankV17Size);
+    ByteBuffer tail(data + doc.tail_pos, data + doc.data.size());
     if (document_options) {
-      detail::patch_style_items(tail, 4070 - detail::kTailPos, *document_options);
-      detail::patch_style_items(tail, 4951 - detail::kTailPos, *document_options);
+      detail::patch_style_items(tail, doc.saved_style_items_tail_rel, doc.style_item_count,
+                                *document_options);
+      detail::patch_style_items(tail, doc.working_style_items_tail_rel, doc.style_item_count,
+                                *document_options);
     }
     int total_tail_shift = mshift + lshift + dshift + geometry_shift;
 
-    // _TAIL_REF_POSITIONS and the iso-camera tail patches both index into this same tail buffer.
+    // tail_ref_positions and the iso-camera tail patches both index into this same tail buffer.
     // A ref-shift that widens to the 6-byte escape form grows the buffer at that point, pushing
     // every later position forward - so every action is applied in ascending original-offset
     // order, tracking that growth, rather than at its original hardcoded offset.
+    const detail::TailPatch iso_tail_patches[2] = {
+        {doc.saved_style_guid_tail_rel, iso.saved_style_guid.data(), iso.saved_style_guid.size()},
+        {doc.working_style_guid_tail_rel, iso.working_style_guid_prefix.data(),
+         iso.working_style_guid_prefix.size()},
+    };
+
     struct Action {
       std::size_t pos;
       bool is_ref;
@@ -2212,13 +2290,13 @@ struct SkpBuilder::Impl {
     };
 
     std::vector<Action> actions;
-    for (std::size_t pos : detail::kTailRefPositions) actions.push_back({pos, true, nullptr});
-    for (const auto& p : detail::kIsoCameraTailPatches) actions.push_back({p.pos, false, &p});
+    for (std::size_t pos : doc.tail_ref_positions) actions.push_back({pos, true, nullptr});
+    for (const auto& p : iso_tail_patches) actions.push_back({p.pos, false, &p});
     if (document_options && document_options->next_persistent_id) {
-      const auto base = std::max<std::uint64_t>(18, document_options->next_persistent_id);
-      actions.push_back({3832 - detail::kTailPos, false, nullptr, base + 1});  // Arial
-      actions.push_back({3928 - detail::kTailPos, false, nullptr, base + 2});  // Tahoma
-      actions.push_back({4022 - detail::kTailPos, false, nullptr, base});      // saved style
+      const auto base = std::max<std::uint64_t>(doc.next_pid, document_options->next_persistent_id);
+      actions.push_back({doc.arial_font_pid_tail_rel, false, nullptr, base + 1});   // Arial
+      actions.push_back({doc.tahoma_font_pid_tail_rel, false, nullptr, base + 2});  // Tahoma
+      actions.push_back({doc.saved_style_pid_tail_rel, false, nullptr, base});      // saved style
     }
     std::sort(actions.begin(), actions.end(),
               [](const Action& a, const Action& b) { return a.pos < b.pos; });
@@ -2272,7 +2350,8 @@ void ComponentDefinitionBuilder::add_face(const std::vector<Point3>& points,
   detail::check_layer_handle(*impl_->skp, options.layer);
   if (points.size() < 3) throw SkpWriteError("a face needs at least 3 points");
   detail::AttributeDictList dicts =
-      detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name);
+      detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
+                          options.attribute_dicts);
   auto front_uv = detail::scale_pins(options.front_uv, impl_->skp->impl_->applied_sizes,
                                      options.material.value_or(0));
   auto back_uv = detail::scale_pins(options.back_uv, impl_->skp->impl_->applied_sizes,
@@ -2291,8 +2370,9 @@ void ComponentDefinitionBuilder::add_circle(Point3 center, Point3 normal, double
   detail::check_material_handle(*impl_->skp, options.material, "material");
   detail::check_material_handle(*impl_->skp, options.back_material, "back_material");
   detail::check_layer_handle(*impl_->skp, options.layer);
-  impl_->new_entity_count += detail::do_add_circle(
-      *impl_->writer, impl_->vertex_slots, impl_->edge_registry, center, normal, radius, options);
+  impl_->new_entity_count +=
+      detail::do_add_circle(*impl_->writer, impl_->vertex_slots, impl_->edge_registry,
+                            impl_->skp->impl_->applied_sizes, center, normal, radius, options);
 }
 
 void ComponentDefinitionBuilder::add_arc(Point3 center, Point3 normal, double radius,
@@ -2369,9 +2449,8 @@ void ComponentDefinitionBuilder::add_instance(const ComponentDefinitionBuilder& 
                         "' cannot nest an instance of itself");
   }
   auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
-  detail::AttributeDictList dicts;
-  if (!options.attributes.empty())
-    dicts.emplace_back(options.attribute_dict_name, options.attributes);
+  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
+      options.attributes, options.attribute_dict_name, options.attribute_dicts);
   impl_->new_entity_count += impl_->writer->write_instance(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
       options.material.value_or(0), options.layer.value_or(0), dicts, options.hidden,
@@ -2393,10 +2472,9 @@ void ComponentDefinitionBuilder::add_group_instance(const ComponentDefinitionBui
                         "' cannot nest a group instance of itself");
   }
   auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
+  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
+      options.attributes, options.attribute_dict_name, options.attribute_dicts);
   definition.impl_->mark_as_group();
-  detail::AttributeDictList dicts;
-  if (!options.attributes.empty())
-    dicts.emplace_back(options.attribute_dict_name, options.attributes);
   impl_->new_entity_count += impl_->writer->write_group(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
       options.material.value_or(0), options.layer.value_or(0), dicts, options.hidden,
@@ -2462,12 +2540,35 @@ int SkpBuilder::add_texture_material(const std::string& name,
                                      const std::filesystem::path& image_path,
                                      std::optional<double> applied_height,
                                      std::optional<double> applied_width,
-                                     std::optional<double> opacity) {
+                                     std::optional<double> opacity,
+                                     std::optional<std::string> filename) {
+  if (impl_->geometry_writer)
+    throw SkpWriteError("add_texture_material must be called before any add_face calls");
+  if (impl_->layer_writer)
+    throw SkpWriteError("add_texture_material must be called before any add_layer calls");
+  if (impl_->definition_writer) {
+    throw SkpWriteError(
+        "add_texture_material must be called before any add_component_definition calls");
+  }
+  auto it = materials_by_name.find(name);
+  if (it != materials_by_name.end()) return it->second;
+  std::ifstream f(image_path, std::ios::binary);
+  if (!f) throw SkpWriteError("cannot open texture image file: " + image_path.string());
+  ByteBuffer image_bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  int subtype = detail::detect_image_subtype(image_bytes);
   TextureMaterialOptions options;
   options.width = applied_width.value_or(1.0);
   options.height = applied_height.value_or(1.0);
   if (opacity) options.transparency = *opacity;
-  return add_texture_material(name, image_path, options);
+  const std::string stored = filename.has_value() ? *filename : image_path.string();
+  int slot =
+      impl_->material_writer.write_textured_material(name, image_bytes, stored, subtype, options);
+  materials_by_name[name] = slot;
+  const double applied_w = options.width > 0.0 ? options.width : 1.0;
+  const double applied_h = options.height.value_or(1.0);
+  impl_->applied_sizes[slot] = {applied_w, applied_h};
+  impl_->material_count += 1;
+  return slot;
 }
 
 int SkpBuilder::add_texture_material(const std::string& name,
@@ -2507,7 +2608,8 @@ int SkpBuilder::add_layer(const std::string& name, const LayerOptions& options) 
   auto it = layers_by_name.find(name);
   if (it != layers_by_name.end()) return it->second;
   if (!impl_->layer_writer) {
-    impl_->layer_writer_start = detail::kLayerWriterBase + impl_->material_shift();
+    impl_->layer_writer_start =
+        detail::blank_doc().layer_writer_base_slot + impl_->material_shift();
     impl_->layer_writer.emplace(impl_->layer_writer_start, impl_->material_shifted_class_slot(),
                                 impl_->material_writer.next_pid);
   }
@@ -2530,12 +2632,9 @@ int SkpBuilder::add_layer(const std::string& name, const LayerOptions& options) 
 ComponentDefinitionBuilder& SkpBuilder::add_component_definition(const std::string& name,
                                                                  const DefinitionOptions& options) {
   detail::archive_uuid(options.guid);
-  detail::AttributeDictList dicts;
-  if (!options.dictionaries.empty()) {
-    for (const auto& kv : options.dictionaries) dicts.emplace_back(kv.first, kv.second);
-  } else if (!options.attributes.empty()) {
-    dicts.emplace_back(options.attribute_dict_name, options.attributes);
-  }
+  detail::AttributeDictList dicts =
+      detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
+                          options.attribute_dicts);
   auto [slot, count_patch_pos] =
       impl_->begin_definition_header("add_component_definition", dicts, options.hidden);
   auto cdb_impl = std::make_unique<ComponentDefinitionBuilder::Impl>();
@@ -2546,6 +2645,7 @@ ComponentDefinitionBuilder& SkpBuilder::add_component_definition(const std::stri
   cdb_impl->writer = &*impl_->definition_writer;
   cdb_impl->options = options;
   cdb_impl->options.attributes.clear();
+  cdb_impl->options.attribute_dicts.clear();
   cdb_impl->options.dictionaries.clear();
   impl_->definitions.push_back(std::unique_ptr<ComponentDefinitionBuilder>(
       new ComponentDefinitionBuilder(std::move(cdb_impl))));
@@ -2558,6 +2658,8 @@ ComponentDefinitionBuilder& SkpBuilder::add_group(const GroupOptions& options) {
   detail::check_material_handle(*this, options.material, "material");
   detail::check_layer_handle(*this, options.layer);
   auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
+  detail::AttributeDictList group_dicts = detail::resolve_attribute_dicts(
+      options.attributes, options.attribute_dict_name, options.attribute_dicts);
   auto [slot, count_patch_pos] = impl_->begin_definition_header("add_group", {}, false);
   auto cdb_impl = std::make_unique<ComponentDefinitionBuilder::Impl>();
   cdb_impl->skp = this;
@@ -2566,9 +2668,6 @@ ComponentDefinitionBuilder& SkpBuilder::add_group(const GroupOptions& options) {
   cdb_impl->count_patch_pos = count_patch_pos;
   cdb_impl->writer = &*impl_->definition_writer;
   cdb_impl->mark_as_group();
-  detail::AttributeDictList group_dicts;
-  if (!options.attributes.empty())
-    group_dicts.emplace_back(options.attribute_dict_name, options.attributes);
   cdb_impl->group_placement =
       ComponentDefinitionBuilder::Impl::GroupPlacement{options.translation,
                                                        matrix,
@@ -2600,10 +2699,9 @@ void SkpBuilder::add_instance(const ComponentDefinitionBuilder& definition,
                         "' is still open - call close() on it before calling add_instance");
   }
   auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
+  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
+      options.attributes, options.attribute_dict_name, options.attribute_dicts);
   impl_->ensure_geometry_writer();
-  detail::AttributeDictList dicts;
-  if (!options.attributes.empty())
-    dicts.emplace_back(options.attribute_dict_name, options.attributes);
   impl_->new_entity_count += impl_->geometry_writer->write_instance(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
       options.material.value_or(0), options.layer.value_or(0), dicts, options.hidden,
@@ -2625,11 +2723,10 @@ void SkpBuilder::add_group_instance(const ComponentDefinitionBuilder& definition
                         "' is still open - call close() on it before calling add_group_instance");
   }
   auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
+  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
+      options.attributes, options.attribute_dict_name, options.attribute_dicts);
   impl_->ensure_geometry_writer();
   definition.impl_->mark_as_group();
-  detail::AttributeDictList dicts;
-  if (!options.attributes.empty())
-    dicts.emplace_back(options.attribute_dict_name, options.attributes);
   impl_->new_entity_count += impl_->geometry_writer->write_group(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
       options.material.value_or(0), options.layer.value_or(0), dicts, options.hidden,
@@ -2641,7 +2738,8 @@ void SkpBuilder::add_image(const std::filesystem::path& image_path, double width
                            const ImageOptions& options) {
   detail::check_layer_handle(*this, options.layer);
   int mat =
-      add_texture_material("__openskp_image_" + std::to_string(impl_->material_count), image_path);
+      add_texture_material("__openskp_image_" + std::to_string(impl_->material_count), image_path,
+                           std::nullopt, std::nullopt, std::nullopt, options.filename);
   auto& image_def = add_component_definition("Image" + std::to_string(impl_->definition_count));
   // Standard (0,0)-at-bottom-left, V increasing upward - no vertical flip. Every other UV-related
   // fact in this file is calibrated against real SketchUp output; this one specific sense is NOT
@@ -2669,9 +2767,10 @@ void SkpBuilder::add_face(const std::vector<Point3>& points, const FaceOptions& 
   detail::check_material_handle(*this, options.back_material, "back_material");
   detail::check_layer_handle(*this, options.layer);
   if (points.size() < 3) throw SkpWriteError("a face needs at least 3 points");
-  impl_->ensure_geometry_writer();
   detail::AttributeDictList dicts =
-      detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name);
+      detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
+                          options.attribute_dicts);
+  impl_->ensure_geometry_writer();
   auto front_uv =
       detail::scale_pins(options.front_uv, impl_->applied_sizes, options.material.value_or(0));
   auto back_uv =
@@ -2690,10 +2789,12 @@ void SkpBuilder::add_circle(Point3 center, Point3 normal, double radius,
   detail::check_material_handle(*this, options.material, "material");
   detail::check_material_handle(*this, options.back_material, "back_material");
   detail::check_layer_handle(*this, options.layer);
+  detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                  options.attribute_dicts);
   impl_->ensure_geometry_writer();
   impl_->new_entity_count +=
       detail::do_add_circle(*impl_->geometry_writer, impl_->vertex_slots, impl_->edge_registry,
-                            center, normal, radius, options);
+                            impl_->applied_sizes, center, normal, radius, options);
   impl_->face_count += 1;
 }
 
@@ -2714,6 +2815,7 @@ void SkpBuilder::add_polyline(const std::vector<Point3>& points, const PolylineO
 }
 
 void SkpBuilder::add_dimension(Point3 p1, Point3 p2, double offset) {
+  detail::ArchiveWriter::prepare_dimension(p1, p2, offset);
   impl_->ensure_geometry_writer();
   impl_->geometry_writer->write_dimension(p1, p2, offset);
   impl_->new_entity_count += 1;
@@ -2727,6 +2829,7 @@ void SkpBuilder::add_dimension(Point3 p1, Point3 p2, Point3 offset_vector) {
 void SkpBuilder::add_dimension(Point3 p1, Point3 p2, Point3 offset_vector,
                                const DimensionOptions& options) {
   detail::check_layer_handle(*this, options.layer);
+  detail::ArchiveWriter::prepare_dimension(p1, p2, 0.0, offset_vector);
   impl_->ensure_geometry_writer();
   impl_->geometry_writer->write_dimension(p1, p2, 0.0, offset_vector, options);
   impl_->new_entity_count += 1;
@@ -2740,6 +2843,7 @@ void SkpBuilder::add_text(const std::string& text, Point3 point, Point3 leader) 
 void SkpBuilder::add_text(const std::string& text, Point3 point, Point3 leader,
                           const TextOptions& options) {
   detail::check_layer_handle(*this, options.layer);
+  detail::ArchiveWriter::prepare_text(text, point, leader, options);
   impl_->ensure_geometry_writer();
   impl_->geometry_writer->write_text(text, point, leader, options);
   impl_->new_entity_count += 1;
@@ -2750,6 +2854,7 @@ void SkpBuilder::add_construction_line(Point3 point, std::optional<Point3> point
                                        std::optional<Point3> direction,
                                        const GuideOptions& options) {
   detail::check_layer_handle(*this, options.layer);
+  detail::ArchiveWriter::resolve_construction_line_params(point, point2, direction);
   impl_->ensure_geometry_writer();
   impl_->geometry_writer->write_construction_line(point, point2, direction, options);
   impl_->new_entity_count += 1;
@@ -2758,6 +2863,7 @@ void SkpBuilder::add_construction_line(Point3 point, std::optional<Point3> point
 
 void SkpBuilder::add_construction_point(Point3 position, const GuideOptions& options) {
   detail::check_layer_handle(*this, options.layer);
+  detail::ArchiveWriter::validate_construction_point(position);
   impl_->ensure_geometry_writer();
   impl_->geometry_writer->write_construction_point(position, options);
   impl_->new_entity_count += 1;
@@ -2854,6 +2960,11 @@ void ComponentDefinitionBuilder::add_construction_line(Point3 point, Point3 dire
 void SkpBuilder::add_construction_line(Point3 point, Point3 direction, double start_param,
                                        double end_param, const GuideOptions& options) {
   detail::check_layer_handle(*this, options.layer);
+  const double dlen = std::hypot(direction[0], direction[1], direction[2]);
+  for (double v : {point[0], point[1], point[2], start_param, end_param})
+    if (!std::isfinite(v)) throw SkpWriteError("construction line must be finite");
+  if (!std::isfinite(dlen) || dlen == 0.0)
+    throw SkpWriteError("add_construction_line: direction must be finite and nonzero");
   impl_->ensure_geometry_writer();
   impl_->new_entity_count += impl_->geometry_writer->write_construction_line(
       point, direction, start_param, end_param, options);

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { parseSkp } from '../src/index';
+import { Archive, scanPages } from '../src/legacy';
 import { parsePages, parseDimensions } from '../src/pages-dimensions';
 import { TlvNode } from '../src/parser';
 
@@ -114,6 +115,61 @@ describe('linear dimensions', () => {
     expect(d.offset).toBe(15.5);
     expect(d.planeX).toEqual([1.0, 0.0, 0.0]);
     expect(d.normal).toEqual([0.0, 0.0, 1.0]);
+    expect(d.offsetVector).toBeNull();
+  });
+
+  it('constrained offsets preserve plane side and endpoint order', () => {
+    function pointBlock(wrapTag: number, p: [number, number, number]): Uint8Array {
+      const inner = concat(tlv(0x5209, u32le(1)), tlv(0x520a, vec3(p[0], p[1], p[2])));
+      return tlv(wrapTag, tlv(0x5208, inner));
+    }
+    const a: [number, number, number] = [1, 2, 3];
+    const b: [number, number, number] = [1, 2, 13];
+    for (const axis of [1, 2]) {
+      for (const distance of [-4.0, 4.0]) {
+        for (const reversed of [false, true]) {
+          const p1 = reversed ? b : a;
+          const p2 = reversed ? a : b;
+          const body = concat(
+            pointBlock(0x5bcd, p1),
+            pointBlock(0x5bce, p2),
+            tlv(0x5bcf, vec3(0, -1, 0)),
+            tlv(0x5bd0, vec3(1, 0, 0)),
+            tlv(0x5bd1, u32le(axis)),
+            tlv(0x5bd2, f64le(distance))
+          );
+          const dims = parseDimensions(tlv(0x5bcc, body), new Map(), new Map());
+          expect(dims).toHaveLength(1);
+          const expected = axis === 1 ? [0, 0, distance] : [-distance, 0, 0];
+          expect(dims[0].offsetVector).toEqual(expected);
+          expect(dims[0].a).toEqual(p1);
+          expect(dims[0].b).toEqual(p2);
+        }
+      }
+    }
+  });
+
+  it('unsupported or malformed constraint keeps scalar fallback', () => {
+    function pointBlock(wrapTag: number, p: [number, number, number]): Uint8Array {
+      const inner = concat(tlv(0x5209, u32le(1)), tlv(0x520a, vec3(p[0], p[1], p[2])));
+      return tlv(wrapTag, tlv(0x5208, inner));
+    }
+    for (const axisPayload of [new Uint8Array(0), new Uint8Array([2]), u32le(0), u32le(3)]) {
+      let body = concat(
+        pointBlock(0x5bcd, [1, 2, 3]),
+        pointBlock(0x5bce, [1, 2, 13]),
+        tlv(0x5bcf, vec3(0, -1, 0)),
+        tlv(0x5bd0, vec3(1, 0, 0)),
+        tlv(0x5bd2, f64le(-4))
+      );
+      if (axisPayload.length > 0) {
+        body = concat(body, tlv(0x5bd1, axisPayload));
+      }
+      const dims = parseDimensions(tlv(0x5bcc, body), new Map(), new Map());
+      expect(dims).toHaveLength(1);
+      expect(dims[0].offsetVector).toBeNull();
+      expect(dims[0].offset).toBe(-4);
+    }
   });
 
   it('resolves a connected point through its instance transform, and drops an unresolvable one', () => {
@@ -203,5 +259,62 @@ describe('scenes (pages)', () => {
     const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
     const model = parseSkp(arrayBuffer);
     expect(model.pages).toEqual([]);
+  });
+
+  it('recovers classic scene names and hidden layers via the narrow scan fallback', () => {
+    function legacyPageRecord(name: string, flags: number, hiddenIds: number[] = []): Uint8Array {
+      const marker = new Uint8Array([0xff, 0xfe, 0xff]);
+      const utf16 = new Uint8Array(2 * name.length);
+      for (let i = 0; i < name.length; i++) {
+        const c = name.charCodeAt(i);
+        utf16[2 * i] = c & 0xff;
+        utf16[2 * i + 1] = (c >> 8) & 0xff;
+      }
+      const parts: Uint8Array[] = [
+        marker,
+        new Uint8Array([name.length]),
+        utf16,
+        marker,
+        new Uint8Array([0]),
+        u32le(flags),
+        new Uint8Array([0, 0]), // camera: null ref
+        new Uint8Array([0, 0]), // thumbnail dib: null ref
+      ];
+      if (flags & 0x20) {
+        for (const hid of hiddenIds) {
+          parts.push(new Uint8Array([hid & 0xff, (hid >> 8) & 0xff]));
+        }
+        parts.push(u32le(1));
+      }
+      return concat(...parts);
+    }
+
+    const data = concat(
+      legacyPageRecord('Baseline', 0xc00),
+      legacyPageRecord('WithHidden', 0xc20, [5, 6]),
+      legacyPageRecord('TooFull', 0xfff, [5])
+    );
+    const ar = new Archive(data, 17);
+    ar.slots.set(5, ['obj', 'CLayer', { name: 'Layer0' }]);
+    ar.slots.set(6, ['obj', 'CLayer', { name: 'Roof' }]);
+
+    const pages = scanPages(data, ar);
+    expect(pages.map((p) => p.name)).toEqual(['Baseline', 'WithHidden']);
+    expect(pages[0].hiddenLayerIds).toEqual([]);
+    expect(pages[1].hiddenLayerIds).toEqual([5, 6]);
+    expect(pages[0].captureFlags).toBeNull();
+    expect(pages[1].captureFlags).toBeNull();
+
+    const noise = new Uint8Array([255, 254, 255, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(scanPages(noise, new Archive(noise, 17))).toEqual([]);
+
+    const fixtureBuf = new Uint8Array(
+      fs.readFileSync(path.join(FIXTURES, 'classic_narrow_scan_pages_2017.skp'))
+    );
+    const model = parseSkp(fixtureBuf);
+    expect(model.pages.map((p) => [p.name, p.hiddenLayers, p.captureFlags, p.eye])).toEqual([
+      ['Baseline', [], null, null],
+      ['WithHidden', ['Plan', 'Roof'], null, null],
+    ]);
   });
 });

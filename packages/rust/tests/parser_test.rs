@@ -84,7 +84,7 @@ fn modern_untitled() {
     assert_eq!(model.version, "{25.0.575}");
     assert_eq!(model.units.as_deref(), Some("Millimeter"));
     assert_eq!(model.layers.len(), 14);
-    assert_eq!(model.materials.len(), 15);
+    assert_eq!(model.materials.len(), 1);
     assert_eq!(model.definitions.len(), 46);
 
     // Exact FILE order, not alphabetical.
@@ -137,16 +137,9 @@ fn modern_untitled() {
     let in_list = model.materials.iter().find(|m| m.name == "*").unwrap();
     assert!(std::ptr::eq(joined, in_list));
 
-    let layer_material = model
-        .materials
-        .iter()
-        .find(|m| m.name == "Layer_Layer0")
-        .unwrap();
-    assert_eq!(layer_material.transparency, 1.0);
-    assert!(layer_material.id.is_none());
-    assert!(layer_material.texture.is_none());
-    assert!(!layer_material.colorized);
-    assert_eq!(layer_material.colorize_type, 0);
+    assert_eq!(in_list.transparency, 1.0);
+    assert!(!in_list.colorized);
+    assert_eq!(in_list.colorize_type, 0);
 
     assert_eq!(model.styles.len(), 2);
     let s0 = &model.styles[0];
@@ -221,8 +214,7 @@ fn modern_root_only() {
     assert_eq!(model.root().name, "ROOT_MODEL");
     assert_eq!(model.layers.len(), 1);
     assert_eq!(model.layers[0].name, "Layer0");
-    assert_eq!(model.materials.len(), 1);
-    assert_eq!(model.materials[0].name, "Layer_Layer0");
+    assert!(model.materials.is_empty());
 }
 
 #[test]
@@ -233,7 +225,8 @@ fn modern_root_only_scene() {
         .unwrap();
     assert_eq!(scene.scene_hierarchy.name, "ROOT");
     assert_eq!(scene.scene_hierarchy.definition_name, "ROOT_MODEL");
-    assert_eq!(scene.mesh_index.len(), 1);
+    assert_eq!(scene.surface_primitives().len(), 1);
+    assert_eq!(scene.mesh_index.len(), 2);
     assert_eq!(
         scene.mesh_index.values().next().unwrap().definition_name,
         "ROOT_MODEL"
@@ -260,11 +253,22 @@ fn modern_model_attribute_dictionaries() {
     );
 }
 
+// A classic file's own dictionaries sit in the header region before the
+// material manager (#532); Python reads the same three here.
 #[test]
-fn legacy_model_attribute_dictionaries_are_empty() {
-    assert!(parse("capilla_quiroz_v17.skp")
+fn legacy_model_attribute_dictionaries_come_from_the_header() {
+    let model = parse("capilla_quiroz_v17.skp");
+    let names: Vec<&str> = model
         .attribute_dictionaries
-        .is_empty());
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(names, ["GSU_ContributorsInfo", "GeoReference", "temp"]);
+    assert_eq!(model.attribute_dictionaries["GeoReference"].len(), 7);
+    assert_eq!(
+        model.root().parsed_dictionaries,
+        model.attribute_dictionaries
+    );
 }
 
 #[test]
@@ -295,12 +299,20 @@ fn modern_instances_carry_unique_entity_ids() {
 }
 
 #[test]
-fn legacy_instances_have_no_entity_id() {
+fn classic_instances_carry_entity_ids_from_sketchup_2017_on() {
     let model = parse("gondola_v20.skp");
-    for definition in model.definitions.values() {
+    let mut ids = BTreeSet::new();
+    for definition in model.definitions.values().chain([model.root()]) {
+        for instance in &definition.instances {
+            assert!(ids.insert(instance.id.expect("no id")));
+        }
+    }
+    assert_eq!(ids.len(), 53);
+
+    let older = parse("nesting_2013.skp");
+    for definition in older.definitions.values().chain([older.root()]) {
         assert!(definition.instances.iter().all(|i| i.id.is_none()));
     }
-    assert!(model.root().instances.iter().all(|i| i.id.is_none()));
 }
 
 #[test]
@@ -425,8 +437,9 @@ fn legacy_matches_reference() {
 fn legacy_scene_matches_reference() {
     let file = SkpFile::open(fixture("capilla_quiroz_v17.skp")).unwrap();
     let scene = file.build_scene(&opts()).unwrap();
-    assert_eq!(scene.glb_primitives.len(), 21);
-    assert_eq!(scene.mesh_index.len(), 21);
+    assert_eq!(scene.surface_primitives().len(), 21);
+    assert_eq!(scene.glb_primitives.len(), 22);
+    assert_eq!(scene.mesh_index.len(), 22);
     assert_eq!(scene.gltf_materials.len(), 13);
     assert_eq!(scene.scene_hierarchy.children.len(), 3);
     let mut placed: Vec<&str> = scene
@@ -458,8 +471,9 @@ fn modern_scene_matches_reference() {
     assert_eq!(scene.scene_hierarchy.name, "ROOT");
     assert_eq!(scene.scene_hierarchy.definition_name, "ROOT_MODEL");
     assert!(!scene.scene_hierarchy.children.is_empty());
-    assert_eq!(scene.mesh_index.len(), 43);
-    assert_eq!(scene.glb_primitives.len(), 43);
+    assert_eq!(scene.surface_primitives().len(), 43);
+    assert_eq!(scene.mesh_index.len(), 86);
+    assert_eq!(scene.glb_primitives.len(), 86);
     for (name, metadata) in &scene.mesh_index {
         assert!(!name.is_empty());
         assert!(!metadata.layer.is_empty());
@@ -519,7 +533,7 @@ fn streaming_definitions_preserves_geometry() {
     let model = parse("Untitled.skp");
     assert_eq!(model.definitions.len(), 46);
     assert_eq!(model.layers.len(), 14);
-    assert_eq!(model.materials.len(), 15);
+    assert_eq!(model.materials.len(), 1);
     assert_eq!(model.dimensions.len(), 13);
 }
 
@@ -532,7 +546,14 @@ fn streaming_definitions_preserves_hierarchy() {
     assert!(!scene.mesh_resources.is_empty());
     assert_eq!(scene.scene_hierarchy.name, "ROOT");
     assert!(!scene.scene_hierarchy.children.is_empty());
-    assert_eq!(scene.gltf_materials.len(), 8);
+    assert_eq!(scene.gltf_materials.len(), 2);
+    let surface_faces: usize = scene
+        .mesh_resources
+        .iter()
+        .flat_map(|r| &r.primitives)
+        .filter(|p| !p.unpainted_back)
+        .map(|p| p.indices.len() / 3)
+        .sum();
     let total_faces: usize = scene
         .mesh_resources
         .iter()
@@ -540,7 +561,8 @@ fn streaming_definitions_preserves_hierarchy() {
         .map(|p| p.indices.len() / 3)
         .sum();
     // 16883: the post-openskp#285 overlapping-hole triangulation count.
-    assert_eq!(total_faces, 16883);
+    assert_eq!(surface_faces, 16883);
+    assert_eq!(total_faces, 33766);
 }
 
 #[test]
@@ -588,5 +610,37 @@ fn loose_edge_runs_follow_curve_ids() {
         let edge = &root.edges[e];
         let ends = [edge.v1_id, edge.v2_id];
         assert!(ends.contains(&run.vertex_ids[k]) && ends.contains(&run.vertex_ids[k + 1]));
+    }
+}
+
+#[test]
+fn component_guid_matches_across_classic_and_vff_containers() {
+    for filename in ["nesting_2017.skp", "nesting_2020.skp", "nesting_2021.skp"] {
+        let model = parse(filename);
+        let shelves: Vec<_> = model
+            .definitions
+            .values()
+            .filter(|d| d.name == "Shelf")
+            .collect();
+        assert_eq!(shelves.len(), 1, "{filename}");
+        assert_eq!(shelves[0].guid, "1614E9C58C0B40338881DDE62E6E2D80");
+        let mut references = 0usize;
+        for defn in std::iter::once(model.root()).chain(model.definitions.values()) {
+            for inst in &defn.instances {
+                let Some(ref_idx) = inst.ref_idx else {
+                    continue;
+                };
+                assert!(model.definitions.contains_key(&ref_idx));
+                references += 1;
+            }
+        }
+        assert!(references > 0);
+        if filename == "nesting_2021.skp" {
+            assert_eq!(model.root().instances.len(), 1);
+            assert_eq!(
+                model.root().instances[0].guid,
+                "0BFF75653E97458E9B7238A6E9CF1A99"
+            );
+        }
     }
 }

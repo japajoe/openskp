@@ -103,6 +103,84 @@ namespace OpenSkp.Tests
             Assert.Equal(15.5, d.Offset);
             Assert.Equal((1.0, 0.0, 0.0), d.PlaneX);
             Assert.Equal((0.0, 0.0, 1.0), d.Normal);
+            Assert.Null(d.OffsetVector);
+        }
+
+        [Fact]
+        public void ConstrainedOffsetsPreservePlaneSideAndEndpointOrder()
+        {
+            byte[] PointBlock(ushort wrapTag, (double X, double Y, double Z) p)
+            {
+                var inner = Concat(Tlv(0x5209, BitConverter.GetBytes((uint)1)), Tlv(0x520A, Vec3(p.X, p.Y, p.Z)));
+                return Tlv(wrapTag, Tlv(0x5208, inner));
+            }
+
+            var a = (X: 1.0, Y: 2.0, Z: 3.0);
+            var b = (X: 1.0, Y: 2.0, Z: 13.0);
+            foreach (uint axis in new uint[] { 1, 2 })
+            {
+                foreach (double distance in new[] { -4.0, 4.0 })
+                {
+                    foreach (bool reversed in new[] { false, true })
+                    {
+                        var p1 = reversed ? b : a;
+                        var p2 = reversed ? a : b;
+                        var body = Concat(
+                            PointBlock(0x5BCD, p1),
+                            PointBlock(0x5BCE, p2),
+                            Tlv(0x5BCF, Vec3(0, -1, 0)),
+                            Tlv(0x5BD0, Vec3(1, 0, 0)),
+                            Tlv(0x5BD1, BitConverter.GetBytes(axis)),
+                            Tlv(0x5BD2, BitConverter.GetBytes(distance)));
+                        var dims = PagesDimensions.ParseDimensions(
+                            ChunkedBuffer.FromArray(Tlv(0x5BCC, body)),
+                            new Dictionary<string, (double X, double Y, double Z)>(),
+                            new Dictionary<string, List<double>?>());
+                        var dim = Assert.Single(dims);
+                        var expected = axis == 1 ? (0.0, 0.0, distance) : (-distance, 0.0, 0.0);
+                        Assert.Equal(expected, dim.OffsetVector);
+                        Assert.Equal(p1, dim.A);
+                        Assert.Equal(p2, dim.B);
+                    }
+                }
+            }
+        }
+
+        [Fact]
+        public void UnsupportedOrMalformedConstraintKeepsScalarFallback()
+        {
+            byte[] PointBlock(ushort wrapTag, (double X, double Y, double Z) p)
+            {
+                var inner = Concat(Tlv(0x5209, BitConverter.GetBytes((uint)1)), Tlv(0x520A, Vec3(p.X, p.Y, p.Z)));
+                return Tlv(wrapTag, Tlv(0x5208, inner));
+            }
+
+            foreach (var axisPayload in new[]
+            {
+                Array.Empty<byte>(),
+                new byte[] { 2 },
+                BitConverter.GetBytes((uint)0),
+                BitConverter.GetBytes((uint)3),
+            })
+            {
+                var body = Concat(
+                    PointBlock(0x5BCD, (1, 2, 3)),
+                    PointBlock(0x5BCE, (1, 2, 13)),
+                    Tlv(0x5BCF, Vec3(0, -1, 0)),
+                    Tlv(0x5BD0, Vec3(1, 0, 0)),
+                    Tlv(0x5BD2, BitConverter.GetBytes(-4.0)));
+                if (axisPayload.Length > 0)
+                {
+                    body = Concat(body, Tlv(0x5BD1, axisPayload));
+                }
+                var dims = PagesDimensions.ParseDimensions(
+                    ChunkedBuffer.FromArray(Tlv(0x5BCC, body)),
+                    new Dictionary<string, (double X, double Y, double Z)>(),
+                    new Dictionary<string, List<double>?>());
+                var dim = Assert.Single(dims);
+                Assert.Null(dim.OffsetVector);
+                Assert.Equal(-4.0, dim.Offset);
+            }
         }
 
         [Fact]
@@ -196,6 +274,69 @@ namespace OpenSkp.Tests
             Assert.Empty(PagesDimensions.ParsePages(null));
             var model = SkpFile.Open(System.IO.Path.Combine("fixtures", "SU_File.skp"));
             Assert.Empty(model.Pages);
+        }
+
+        private static byte[] LegacyPageRecord(string name, uint flags, ushort[]? hiddenIds = null)
+        {
+            byte[] marker = { 0xFF, 0xFE, 0xFF };
+            byte[] utf16 = System.Text.Encoding.Unicode.GetBytes(name);
+            var parts = new List<byte[]>
+            {
+                marker,
+                new[] { (byte)name.Length },
+                utf16,
+                marker,
+                new byte[] { 0 },
+                BitConverter.GetBytes(flags),
+                new byte[] { 0, 0 }, // camera: null ref
+                new byte[] { 0, 0 }, // thumbnail dib: null ref
+            };
+            if ((flags & 0x20u) != 0)
+            {
+                if (hiddenIds != null)
+                {
+                    foreach (var hid in hiddenIds)
+                    {
+                        parts.Add(BitConverter.GetBytes(hid));
+                    }
+                }
+                parts.Add(BitConverter.GetBytes(1u));
+            }
+            return Concat(parts.ToArray());
+        }
+
+        [Fact]
+        public void ScanPagesLegacyFallbackMatchesPython()
+        {
+            var data = Concat(
+                LegacyPageRecord("Baseline", 0xC00u),
+                LegacyPageRecord("WithHidden", 0xC20u, new ushort[] { 5, 6 }),
+                LegacyPageRecord("TooFull", 0xFFFu, new ushort[] { 5 }));
+            var ar = new Archive(data, 17);
+            ar.Slots[5] = new SlotEntry { Kind = "obj", Name = "CLayer" };
+            ar.Slots[6] = new SlotEntry { Kind = "obj", Name = "CLayer" };
+
+            var pages = LegacyPages.ScanPages(data, ar);
+            Assert.Equal(new[] { "Baseline", "WithHidden" }, pages.ConvertAll(p => p.Name));
+            Assert.Empty(pages[0].HiddenLayerIds);
+            Assert.Equal(new List<long> { 5, 6 }, pages[1].HiddenLayerIds);
+            Assert.Null(pages[0].CaptureFlags);
+            Assert.Null(pages[1].CaptureFlags);
+
+            byte[] noise = { 255, 254, 255, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+            Assert.Empty(LegacyPages.ScanPages(noise, new Archive(noise, 17)));
+
+            string fixturePath = System.IO.Path.Combine(AppContext.BaseDirectory, "fixtures", "classic_narrow_scan_pages_2017.skp");
+            var model = SkpFile.Open(fixturePath);
+            Assert.Equal(2, model.Pages.Count);
+            Assert.Equal("Baseline", model.Pages[0].Name);
+            Assert.Empty(model.Pages[0].HiddenLayers);
+            Assert.Null(model.Pages[0].CaptureFlags);
+            Assert.Null(model.Pages[0].Eye);
+            Assert.Equal("WithHidden", model.Pages[1].Name);
+            Assert.Equal(new[] { "Plan", "Roof" }, model.Pages[1].HiddenLayers);
+            Assert.Null(model.Pages[1].CaptureFlags);
+            Assert.Null(model.Pages[1].Eye);
         }
     }
 }

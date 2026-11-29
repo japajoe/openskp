@@ -9,15 +9,19 @@ Parse, write, and convert `.skp` files without SketchUp. No SDK. No license. Jus
 
 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer](https://iamahsanmehmood.github.io/openskp/) · 📖 [Docs](https://iamahsanmehmood.github.io/openskp/docs/) · [Changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md)
 
+![A house model read from a .skp file, turning around](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
+
+Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions). If OpenSKP is useful to you, a [star on GitHub](https://github.com/iamahsanmehmood/openskp) helps others find it.
+
 > [!IMPORTANT]
 > This project was built by reverse engineering a proprietary binary format. It is not affiliated with or endorsed by Trimble Inc. or SketchUp.
 
 ## What is OpenSKP?
 
-OpenSKP is the first and only open-source, cross-platform parser for
+OpenSKP is an open-source, cross-platform parser for
 SketchUp binary files — reverse-engineered from both the modern **VFF
 container** (SketchUp 2021+) and the classic **MFC `CArchive`** container
-(SketchUp 2013–2020). It gives you full programmatic access to geometry,
+(SketchUp 4–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives you full programmatic access to geometry,
 materials, components, layers, and metadata, with no SketchUp installation
 and no proprietary SDK required. The same parser and export API also ship
 as first-class packages for Python, TypeScript, .NET, and Dart — see the
@@ -25,22 +29,24 @@ as first-class packages for Python, TypeScript, .NET, and Dart — see the
 cross-language picture.
 
 This package can also *write* new `.skp` files from scratch, and edit
-existing ones, validated feature-by-feature against the real SketchUp
-SDK (see [Writing](#writing) below).
+existing ones, checked against SketchUp's C library via
+`tools/check_native_skp.py` (see [Writing](#writing) below and
+[Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)).
 
 ## Features
 
 - **Full-fidelity parsing** — vertices, edges, faces, normals, UV
   coordinates, nested component hierarchies, layers/tags, materials,
   textures, styles, and dynamic-component attributes.
-- **Both SketchUp file generations** — modern VFF (2021+) and legacy MFC
-  (2013–2020) containers, transparently, behind one `parse()` call.
+- **Both SketchUp file generations** — modern VFF (2021+) and classic MFC
+  (SketchUp 4–2020) containers, transparently, behind one `parse()` call.
 - **Scene baking** — an opt-in `build_scene()` pass resolves the full
   placed scene graph to world-space, triangulated, export-ready geometry.
 - **Native multi-format conversion** — glTF (GLB), Wavefront OBJ/MTL, STL,
   PLY, AutoCAD DXF (3DFACE and Polyface Mesh), IFC4 (BIM/ISO 10303-21
-  STEP), and JSON — no third-party CAD/BIM SDK involved beyond the two
-  privately-bundled dependencies below (miniz for ZIP, TinyGLTF for GLB).
+  STEP), and JSON — no third-party CAD/BIM SDK involved beyond the three
+  privately-bundled dependencies below (miniz for ZIP, TinyGLTF for GLB,
+  FlatBuffers for Fragments).
   The DXF writer is verified against real desktop AutoCAD, not just
   lenient DXF readers.
 - **Write support** — build new legacy-format `.skp` files from scratch:
@@ -49,8 +55,10 @@ SDK (see [Writing](#writing) below).
   materials (solid + PNG/JPEG textures), layers, nested component
   definitions and groups, instance rotation/visibility, and custom
   attribute dictionaries — or load and extend an existing file with
-  `openskp::open_existing()`. No SDK involved; every feature validated
-  against the real SketchUp SDK. See [Writing](#writing) below.
+  `openskp::open_existing()`. No SDK at runtime; checked against SketchUp's C
+  library via `tools/check_native_skp.py` (see
+  [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)
+  and [Writing](#writing) below).
 
 ## Dependencies
 
@@ -68,16 +76,17 @@ CMake fetches these pinned dependencies:
 | --- | --- | --- | --- |
 | [miniz](https://github.com/richgel999/miniz) | 3.1.2 (`77d0dce8627735138c51770d1799a1ef48f2117d`) | Reading modern SKP ZIP containers | Always |
 | [TinyGLTF](https://github.com/syoyo/tinygltf) | 2.9.7 (`488a70a3df62a4df1a736e9e56fb8836580c4888`) | Writing binary glTF 2.0 assets | Always |
+| [FlatBuffers](https://github.com/google/flatbuffers) | 25.12.19 (headers only) | Reading and writing Fragments (`.frag`) | Always |
 | [GoogleTest](https://github.com/google/googletest) | 1.17.0 (`52eb8108c5bdec04579160ae17225d66034bd723`) | C++ test suite | `OPENSKP_BUILD_TESTS=ON` |
 
-miniz and TinyGLTF are compiled privately into OpenSKP, and GoogleTest is used
+miniz, TinyGLTF and FlatBuffers are compiled privately into OpenSKP, and GoogleTest is used
 only by the test executable. None is a transitive dependency for installed consumers.
 The triangulation implementation is included in this source tree and does not
 require a separate library.
 
 Standard FetchContent source overrides and offline workflows are supported,
-including `FETCHCONTENT_SOURCE_DIR_MINIZ` and
-`FETCHCONTENT_SOURCE_DIR_TINYGLTF`, and
+including `FETCHCONTENT_SOURCE_DIR_MINIZ`,
+`FETCHCONTENT_SOURCE_DIR_TINYGLTF`, `FETCHCONTENT_SOURCE_DIR_FLATBUFFERS` and
 `FETCHCONTENT_SOURCE_DIR_GOOGLETEST`.
 
 clang-format is an optional developer dependency. Version 18 is the canonical
@@ -132,11 +141,20 @@ auto ifc_str = openskp::to_ifc(scene);
 openskp::export_ifc(scene, "model.ifc");
 ```
 
+STL contains only the front winding of each SketchUp face, including faces
+painted differently on each side; STL does not carry colour. GLB and the
+colour-capable OBJ, PLY, DXF, IFC and Fragments exports retain separately
+painted sides.
+
 `to_glb()` returns the complete binary asset as a `ByteBuffer`.
-`export_glb()` writes those bytes to disk. Metadata JSON export is provided
-via `to_json(model, scene)`, which returns a `JsonValue` tree — pass it to
+`export_glb()` writes those bytes to disk. With `textures = true`, `to_glb` /
+`export_glb` and `to_instanced_glb` / `export_instanced_glb` bake colorized PNG
+and JPEG textures out of the box (hue shift and tint within 1/255 of SketchUp's
+own result, with no extra dependency) and strip JPEG EXIF `APP1` orientation
+blocks without re-encoding. Metadata JSON export is provided
+via `to_json(model, &scene)`, which returns a `JsonValue` tree — pass it to
 `to_json_string(value, indent)` for actual JSON text, or use
-`export_json(model, path, scene)` to write a file directly (note: `path`
+`export_json(model, path, &scene)` to write a file directly (note: `path`
 comes before `scene` in that signature).
 
 `BUILD_SHARED_LIBS` controls static/shared output (static is the CMake
@@ -148,8 +166,10 @@ a small command-line export example.
 ## Writing
 
 OpenSKP can also *create* new `.skp` files from scratch — a genuine,
-from-scratch binary writer for the legacy MFC `CArchive` format (SketchUp
-2013–2020), with no SketchUp SDK involved at any point. Ports the same
+from-scratch binary writer that emits a **SketchUp 2017 (`{17.0.1}`)** classic
+MFC `CArchive` file (constructing the empty v17 document field by field in code,
+readable in SketchUp 2017+), with no SketchUp SDK or bundled template file
+involved at any point. Ports the same
 feature set as the Python package's writer: geometry (including true,
 editable circular/arc curves, freeform polylines, faces with holes cut
 out, and non-planar auto-triangulation), materials (solid + PNG/JPEG
@@ -158,10 +178,12 @@ dictionaries), component
 definitions with multiple instances, groups, nested definitions and
 nested group instances, per-instance rotation and visibility, explicit
 per-side texture positioning, and custom key/value attribute
-dictionaries. Verified structurally against Python's own already-SDK-
-validated output (no local C++ toolchain in this project's own
-development environment to diff generated bytes directly) plus its own
-full test suite passing in CI across GCC, Clang, and MSVC.
+dictionaries. Checked against SketchUp's C library via
+`tools/check_native_skp.py` and diffed against the Python and Rust writers in
+CI (see [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)
+for the randomized 16-byte file GUID at `0x34..0x43` — the only non-GUID/timestamp
+byte difference relative to Python), plus its own full test suite passing in CI across GCC,
+Clang, and MSVC.
 Each new builder now has a distinct file/model GUID, stable across repeated writes.
 Use `builder->set_guid("00112233-4455-4677-8899-aabbccddeeff")` to preserve a known
 model identity, and set `DefinitionOptions::guid` when recreating an existing
@@ -176,10 +198,14 @@ instead of exposing Windows GUID storage order. Consumers that persisted old
 raw-order strings should migrate or normalize them before comparing identities.
 The same component now retains the same GUID across classic and VFF containers.
 
-For VFF files, `Definition::parsed_dictionaries` exposes the definition's own
-attribute dictionaries with native value types, including booleans, integers,
-`nil`, and nested arrays. Attributes on child instances stay on those instances.
-The new field is empty for legacy files.
+For both VFF (2021+) and classic (pre-2021) files, `Definition::parsed_dictionaries`
+exposes the definition's own attribute dictionaries with native value types,
+including booleans, integers, `nil`, `Point3d`/`Vector3d`/`Length` values, and
+nested arrays (`SkpModel::attribute_dictionaries` exposes model-level
+dictionaries on both VFF and classic files, shared on `root().parsed_dictionaries`,
+and `InstanceNode::definition_attribute_dictionaries` exposes stringified
+definition dictionaries in built scenes). Attributes on child instances stay on
+those instances.
 
 `openskp::open_existing()` loads an *existing* legacy-format file and
 rebuilds it as a new builder, so more geometry can be added before
@@ -226,6 +252,11 @@ builder->save("output.skp");
 ### Editing an existing file
 
 ```cpp
+#include <iostream>
+#include <openskp/openskp.hpp>
+
+using namespace openskp;
+
 OpenExistingResult result = open_existing("building.skp");
 for (const auto& w : result.warnings) std::cerr << "not fully reproduced: " << w << '\n';
 
@@ -247,6 +278,11 @@ keep editing, it returns a **string of source code** — a re-runnable
 transcript of `create()` calls that rebuilds an equivalent file when run:
 
 ```cpp
+#include <iostream>
+#include <openskp/openskp.hpp>
+
+using namespace openskp;
+
 SkpModel model = SkpFile::open("building.skp").parse();
 std::cout << to_cpp_code(model);
 ```
@@ -274,8 +310,8 @@ If CMake does not find the desired executable automatically, configure with
 ## Used in Production
 
 OpenSKP powers the SketchUp import pipeline for
-[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform with
-nearly 200 active users) and [IngeTrazo](https://ingetrazo.com/) (a
+[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform) and
+[IngeTrazo](https://ingetrazo.com/) (a
 SketchUp-alternative 3D modeler with a BIM → IFC bridge). Using OpenSKP in
 your own project? [Open an issue](https://github.com/iamahsanmehmood/openskp/issues)
 or a PR to get added here.
@@ -297,9 +333,9 @@ this method is called.
 ABGR integers; booleans use 0 or 1. For example, `{{4000, 0xff563412u},
 {1006, 0}, {1007, 5}}` sets background RGB(18,52,86), disables profile edges,
 and sets profile width to 5. Supported fields update current rendering options
-and the scaffold's saved and working styles. Items absent from the fixed v17
-scaffold are ignored. This does not add scene, watermark-image, or modern SKP
-compression support. These display-setting additions are currently C++ only.
+and the saved and working styles in the empty v17 document. Items absent from
+that v17 style table are ignored. This does not add scene, watermark-image, or
+modern SKP compression support.
 
 Native compatibility tests inspect serialized face equations and persistent IDs,
 not only OpenSKP self round-trips. Face planes use `ax+by+cz+d=0`; persistent IDs
@@ -307,8 +343,7 @@ are document-wide and the next-ID header is 64-bit. Nonplanar fan triangulation
 skips degenerate wedges before writing any valid triangles. Legacy textured
 materials store image-average and paint colors separately, followed by material
 type (1 textured / 2 colorized) and colorize mode (0 shift / 1 tint); image alpha
-is not a colorization flag. Other language implementations may need matching
-corrections to these fields. No proprietary SDK is needed at runtime or in CI.
+is not a colorization flag. No proprietary SDK is needed at runtime or in CI.
 
 For optional independent validation with your own locally installed SketchUp C API:
 
@@ -318,4 +353,7 @@ python3 packages/cpp/tools/check_native_skp.py generated.skp \
   --background 18,52,86 --textured-material paint --resave new-modern.skp
 ```
 
-The checker validates native units, background, group definition types and named\ntexture dimensions. `--resave` exercises the SDK's modern-format serialization,\nwhich can expose persistent-ID conflicts that a self round-trip misses. The SDK\nis optional and is neither downloaded nor redistributed by this project.
+The checker validates native units, background, group definition types and named
+texture dimensions. `--resave` exercises the SDK's modern-format serialization,
+which can expose persistent-ID conflicts that a self round-trip misses. The SDK
+is optional and is neither downloaded nor redistributed by this project.

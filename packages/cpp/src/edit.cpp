@@ -119,15 +119,14 @@ std::map<const Material*, int> replay_materials(SkpBuilder& builder, const SkpMo
                 static_cast<std::streamsize>(mat.texture->data->size()));
       }
       try {
-        // applied_height: 1.0 - every textured face is now replayed with
-        // an explicit front_uv/back_uv (see replay_uv), whose pins already
-        // bake in the SOURCE's real tile size via compute_face_uv - the
-        // material's own stored applied height must be a no-op divisor
-        // (1.0) or the read-side UV formula divides by it a second time.
-        // This happens to match add_texture_material's own default too,
-        // but is kept explicit here since it's a hard requirement of this
-        // call site specifically, not just a safe default.
-        slot = builder.add_texture_material(mat.name, tmp_path, 1.0);
+        // The source's real applied size travels with the material, and the
+        // replayed pins - in tiles, from compute_face_uv - are scaled by it
+        // inside add_face, so the read-side division by the applied size
+        // lands back on the same UV.
+        double app_h = mat.texture->height != 0.0 ? mat.texture->height : 1.0;
+        double app_w = mat.texture->width != 0.0 ? mat.texture->width : 1.0;
+        slot = builder.add_texture_material(mat.name, tmp_path, app_h, app_w, std::nullopt,
+                                            mat.texture->filename);
       } catch (...) {
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
@@ -211,6 +210,25 @@ std::vector<EntityId> definition_order(const SkpModel& model) {
   return order;
 }
 
+bool is_replayable_construction_line(const ConstructionLine& cl) {
+  if (cl.start && cl.end) {
+    double dx = (*cl.end)[0] - (*cl.start)[0];
+    double dy = (*cl.end)[1] - (*cl.start)[1];
+    double dz = (*cl.end)[2] - (*cl.start)[2];
+    double length = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return std::isfinite(length) && length > 0.0;
+  }
+  if (!cl.start && !cl.end) {
+    for (double v : cl.point) {
+      if (!std::isfinite(v)) return false;
+    }
+    double dlen = std::sqrt(cl.direction[0] * cl.direction[0] + cl.direction[1] * cl.direction[1] +
+                            cl.direction[2] * cl.direction[2]);
+    return std::isfinite(dlen) && dlen > 0.0;
+  }
+  return false;
+}
+
 bool definition_has_content(const Definition& defn,
                             const std::map<EntityId, ComponentDefinitionBuilder*>& def_builders) {
   EdgeMap edges = build_edge_map(defn);
@@ -222,7 +240,10 @@ bool definition_has_content(const Definition& defn,
   for (const auto& inst : defn.instances) {
     if (inst.ref_idx && def_builders.count(*inst.ref_idx)) return true;
   }
-  if (!defn.construction_points.empty() || !defn.construction_lines.empty()) return true;
+  if (!defn.construction_points.empty()) return true;
+  for (const auto& cl : defn.construction_lines) {
+    if (is_replayable_construction_line(cl)) return true;
+  }
   return false;
 }
 
@@ -506,6 +527,9 @@ OpenExistingResult open_existing(const std::filesystem::path& path) {
 
   OpenExistingResult result;
   result.builder = create();
+  DocumentOptions document;
+  document.no_scale_mask = model.root().no_scale_mask;
+  result.builder->set_document_options(document);
   SkpBuilder& builder = *result.builder;
 
   std::map<EntityId, const Material*> by_id = model.materials_by_id();
@@ -531,7 +555,9 @@ OpenExistingResult open_existing(const std::filesystem::path& path) {
     // in real files - same reasoning as replay_instance's own name
     // handling below. context_name stays fallback-safe since it's only
     // ever used for a human-readable warning message.
-    ComponentDefinitionBuilder& db = builder.add_component_definition(defn.name);
+    DefinitionOptions options;
+    options.no_scale_mask = defn.no_scale_mask;
+    ComponentDefinitionBuilder& db = builder.add_component_definition(defn.name, options);
     replay_body(db, defn, by_id, material_slots, layer_slots, result.warnings, context,
                 def_builders);
     db.close();

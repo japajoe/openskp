@@ -24,13 +24,16 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 import pathlib
 import re
 from array import array
 from typing import Dict, List, Optional
 
-from openskp.export.ifc import to_ifc
-from openskp.scene import GlbPrimitive, InstanceNode, MeshMetadata, Scene
+import pytest
+
+from openskp.export.ifc import export, to_ifc
+from openskp.scene import CurveSetMetadata, GlbPrimitive, InstanceNode, MeshMetadata, Scene
 
 # The attribute-count table the exporter itself consults. Loaded here from the
 # file rather than imported, so the test fails if the emitter and the table
@@ -206,6 +209,68 @@ class TestStepStringEscaping:
         assert raw.decode("utf-16-be") == "剪力墙"
         assert raw.decode("utf-16-le") != "剪力墙"
 
+    def test_control_characters_and_del_are_escaped_without_splitting_lines(self):
+        text = to_ifc(_mesh_scene(
+            "Wall\nOne\x7f",
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0, 1, 2],
+            properties={"note\tkey": "line1\r\nline2\x00\x1f\x7f"},
+        ))
+        assert "Wall\\X2\\000A\\X0\\One\\X2\\007F\\X0\\" in text
+        assert "note\\X2\\0009\\X0\\key" in text
+        assert "line1\\X2\\000D000A\\X0\\line2\\X2\\0000001F007F\\X0\\" in text
+        lines = text.split("\r\n")
+        data_idx = lines.index("DATA;") + 1
+        end_idx = lines.index("ENDSEC;", data_idx)
+        for line in lines[data_idx:end_idx]:
+            assert line.startswith("#") and line.endswith(");")
+            assert all(0x20 <= ord(ch) <= 0x7E for ch in line)
+
+
+class TestRealNumbersAndFiniteValidation:
+    """STEP REAL numbers never use bare '1e-05' or non-finite values."""
+
+    def test_small_and_large_coordinates_are_valid_step_reals(self):
+        # 1e-8 m * 1000.0 = 1e-5 mm; Python str(round(...)) would emit '1e-05'.
+        scene = _mesh_scene(
+            "Tiny",
+            [1e-8, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0, 1, 2],
+        )
+        scene.curve_sets = [
+            CurveSetMetadata(
+                name="TinyCurve",
+                points_m=[(1e-8, 0.0, 0.0), (1e17, 0.0, 0.0)],
+            )
+        ]
+        text = to_ifc(scene)
+        assert "1e-" not in text and "1e+" not in text
+        assert "(0.00001,-0.0,0.0)" in text
+        assert "(1.0E+20,-0.0,0.0)" in text
+
+    def test_non_finite_scale_and_coordinates_raise_value_error(self, tmp_path):
+        good = _mesh_scene("Wall", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2])
+        for bad_scale in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValueError, match="scale must be finite"):
+                to_ifc(good, scale=bad_scale)
+
+        nan_mesh = _mesh_scene("Wall", [math.nan, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0, 1, 2])
+        with pytest.raises(ValueError, match="coordinates must be finite"):
+            to_ifc(nan_mesh)
+
+        inf_curve = Scene(
+            scene_hierarchy=InstanceNode(name="Root"),
+            curve_sets=[CurveSetMetadata(name="C", points_m=[(0.0, 0.0, 0.0), (1e308, 0.0, 0.0)])],
+        )
+        with pytest.raises(ValueError, match="coordinates must be finite"):
+            to_ifc(inf_curve, scale=1000.0)
+
+        out_file = tmp_path / "nested" / "bad.ifc"
+        with pytest.raises(ValueError, match="coordinates must be finite"):
+            export(nan_mesh, out_file)
+        assert not out_file.exists()
+        assert not out_file.parent.exists()
+
 
 class TestClosedFlag:
     """``Closed`` computed from the mesh, not asserted."""
@@ -264,3 +329,135 @@ class TestClosedFlag:
              *self.A, *self.B],
             [0, 1, 2, 0, 1, 3, 0, 1, 4, 0, 1, 5]))
         assert _closed_flag(text) == ".F."
+
+
+def _assert_dense_ids(text: str) -> None:
+    ids = [
+        int(line[1:line.index("=")])
+        for line in text.splitlines()
+        if line.startswith("#") and "=" in line
+    ]
+    assert ids == list(range(1, len(ids) + 1))
+
+
+class TestIfc2x3Conformance:
+    """schema='IFC2X3' writes IFC2X3-valid geometry, curves, and product attributes (#658)."""
+
+    A = (0.0, 0.0, 0.0)
+    B = (1.0, 0.0, 0.0)
+    C = (0.0, 1.0, 0.0)
+    D = (0.0, 0.0, 1.0)
+
+    def test_closed_solid_uses_faceted_brep_and_open_mesh_uses_surface_model(self):
+        closed_scene = _mesh_scene(
+            "Tetra",
+            [*self.A, *self.B, *self.C, *self.D],
+            [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3],
+        )
+        closed_text = to_ifc(closed_scene, schema="IFC2X3")
+        assert "FILE_SCHEMA(('IFC2X3'));" in closed_text
+        assert "IFCTRIANGULATEDFACESET(" not in closed_text
+        assert "IFCCARTESIANPOINTLIST3D(" not in closed_text
+        assert closed_text.count("IFCPOLYLOOP(") == 4
+        assert closed_text.count("IFCFACEOUTERBOUND(") == 4
+        assert closed_text.count("IFCFACE(") == 4
+        assert "IFCCLOSEDSHELL(" in closed_text
+        assert "IFCFACETEDBREP(" in closed_text
+        assert "'Body','Brep'," in closed_text
+        _assert_dense_ids(closed_text)
+
+        open_scene = _mesh_scene("Sheet", [*self.A, *self.B, *self.C], [0, 1, 2])
+        open_text = to_ifc(open_scene, schema="IFC2X3")
+        assert "IFCTRIANGULATEDFACESET(" not in open_text
+        assert "IFCCARTESIANPOINTLIST3D(" not in open_text
+        assert "IFCCONNECTEDFACESET(" in open_text
+        assert "IFCFACEBASEDSURFACEMODEL(" in open_text
+        assert "'Body','SurfaceModel'," in open_text
+        _assert_dense_ids(open_text)
+
+    def test_arcs_and_circles_use_trimmed_curve_circle_and_composite_curve(self):
+        s45 = math.sqrt(0.5)
+        open_arc = CurveSetMetadata(
+            name="QuarterArc",
+            points_m=[(1.0, 0.0, 0.0), (s45, 0.0, -s45), (0.0, 0.0, -1.0)],
+            closed=False,
+            arc={
+                "points": [(1.0, 0.0, 0.0), (s45, 0.0, -s45), (0.0, 0.0, -1.0)],
+                "segments": [(0, 1, 2)],
+            },
+        )
+        closed_circle = CurveSetMetadata(
+            name="FullCircle",
+            points_m=[(1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0)],
+            closed=True,
+            arc={
+                "points": [(1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0)],
+                "segments": [(0, 1, 2), (2, 3, 0)],
+            },
+        )
+        two_seg_arc = CurveSetMetadata(
+            name="WaveArc",
+            points_m=[
+                (0.0, 0.0, 0.0), (1.0, 0.0, -1.0), (2.0, 0.0, 0.0),
+                (3.0, 0.0, 1.0), (4.0, 0.0, 0.0),
+            ],
+            closed=False,
+            arc={
+                "points": [
+                    (0.0, 0.0, 0.0), (1.0, 0.0, -1.0), (2.0, 0.0, 0.0),
+                    (3.0, 0.0, 1.0), (4.0, 0.0, 0.0),
+                ],
+                "segments": [(0, 1, 2), (2, 3, 4)],
+            },
+        )
+        collinear_arc = CurveSetMetadata(
+            name="DegenerateArc",
+            points_m=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)],
+            closed=False,
+            arc={
+                "points": [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)],
+                "segments": [(0, 1, 2)],
+            },
+        )
+
+        scene = Scene(
+            scene_hierarchy=InstanceNode(name="Root"),
+            curve_sets=[open_arc, closed_circle, two_seg_arc, collinear_arc],
+        )
+        text = to_ifc(scene, schema="IFC2X3")
+        assert "IFCINDEXEDPOLYCURVE(" not in text
+        assert "IFCARCINDEX(" not in text
+        assert "IFCCARTESIANPOINTLIST3D(" not in text
+        assert text.count("IFCCIRCLE(") == 4
+        assert text.count("IFCTRIMMEDCURVE(") == 3
+        assert "IFCPARAMETERVALUE(1.570796)" in text
+        assert text.count("IFCCOMPOSITECURVE(") == 1
+        assert text.count("IFCCOMPOSITECURVESEGMENT(") == 2
+        assert text.count("IFCPOLYLINE(") == 1
+        _assert_dense_ids(text)
+
+    def test_proxy_composition_type_roof_shape_type_and_door_attr_count(self):
+        ifc2x3_counts = json.loads(_ATTR_COUNTS.read_text(encoding="utf-8"))["IFC2X3"]
+        proxy_text = to_ifc(
+            _mesh_scene("Mystery Box", [*self.A, *self.B, *self.C], [0, 1, 2]),
+            schema="IFC2X3",
+        )
+        proxy_attrs = _split_attributes(_entity_line(proxy_text, "IFCBUILDINGELEMENTPROXY("))
+        assert len(proxy_attrs) == ifc2x3_counts["IfcBuildingElementProxy"] == 9
+        assert proxy_attrs[8] == ".ELEMENT."
+
+        roof_text = to_ifc(
+            _mesh_scene("Gable Roof", [*self.A, *self.B, *self.C], [0, 1, 2]),
+            schema="IFC2X3",
+        )
+        roof_attrs = _split_attributes(_entity_line(roof_text, "IFCROOF("))
+        assert len(roof_attrs) == ifc2x3_counts["IfcRoof"] == 9
+        assert roof_attrs[8] == ".NOTDEFINED."
+
+        door_text = to_ifc(
+            _mesh_scene("Front Door", [*self.A, *self.B, *self.C], [0, 1, 2]),
+            schema="IFC2X3",
+        )
+        door_attrs = _split_attributes(_entity_line(door_text, "IFCDOOR("))
+        assert len(door_attrs) == ifc2x3_counts["IfcDoor"] == 10
+        _assert_dense_ids(door_text)

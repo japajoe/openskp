@@ -1,5 +1,8 @@
 import type { InstancedScene, InstancedNode } from './instanced';
+import { resolveGltfTextures } from './glb-textures';
+import type { ImageCodec } from './glb-textures';
 import { encodeIndices } from './gltf-indices';
+import type { LogLevel } from './observability';
 
 /** Options for {@link toInstancedGLB}. */
 export interface InstancedGlbOptions {
@@ -8,38 +11,23 @@ export interface InstancedGlbOptions {
    * {@link toGLB}: photographic textures can multiply the file size, and
    * the geometry alone is what most callers are after. */
   textures?: boolean;
+  /** Optional synchronous codec (`decode` / `encode`, e.g. `jpeg-js`) used to
+   * bake colorized JPEG textures when `textures: true` (PNG textures are baked
+   * natively via `fflate`). Without it, colorized JPEGs keep their source bytes
+   * and tinted material factor with one warning. */
+  imageCodec?: ImageCodec;
+  /** Optional log hook receiving warnings (e.g. when a non-PNG/JPEG texture
+   * kept via `originalTextures: true` is omitted from the GLB). */
+  onLog?: (level: LogLevel, message: string) => void;
 }
 
-/**
- * Drops `baseColorTexture` from materials when the images are not being
- * embedded, so the reference does not dangle and a strict glTF reader
- * still accepts the file. Mirrors {@link toGLB}'s own handling.
- */
-function stripTextureRefs(materials: unknown[]): unknown[] {
-  let needsCopy = false;
-  for (const mat of materials) {
-    if ((mat as any)?.pbrMetallicRoughness?.baseColorTexture) {
-      needsCopy = true;
-      break;
-    }
-  }
-  if (!needsCopy) return materials;
-  return materials.map((mat) => {
-    const pbr = (mat as any)?.pbrMetallicRoughness;
-    if (!pbr?.baseColorTexture) return mat;
-    const restPbr = { ...pbr };
-    delete restPbr.baseColorTexture;
-    return { ...(mat as any), pbrMetallicRoughness: restPbr };
-  });
-}
-
-function createGlb(json: any, binaryBuffer: Uint8Array): Uint8Array {
-  let jsonString = JSON.stringify(json);
-  const jsonRemainder = jsonString.length % 4;
-  if (jsonRemainder !== 0) {
-    jsonString += ' '.repeat(4 - jsonRemainder);
-  }
-  const jsonBuffer = new TextEncoder().encode(jsonString);
+/** Wrap glTF JSON and a binary buffer into a GLB container. Shared by
+ * {@link toInstancedGLB} and index.ts's `toGLB`. */
+export function createGlb(json: any, binaryBuffer: Uint8Array): Uint8Array {
+  // Pad by UTF-8 byte length (not string length) with spaces, per the GLB spec.
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(json));
+  const jsonBuffer = new Uint8Array((jsonBytes.length + 3) & ~3).fill(0x20);
+  jsonBuffer.set(jsonBytes);
 
   let paddedBinaryBuffer = binaryBuffer;
   const binaryRemainder = binaryBuffer.length % 4;
@@ -95,8 +83,14 @@ export function toInstancedGLB(
   options?: InstancedGlbOptions
 ): Uint8Array {
   const resources = scene.meshResources || [];
-  const gltfMaterials = scene.gltfMaterials || [];
-  const sceneTextures = options?.textures ? scene.textures || [] : [];
+  const rawMaterials = scene.gltfMaterials || [];
+  const { textures: sceneTextures, materials } = resolveGltfTextures(
+    scene.textures || [],
+    rawMaterials,
+    Boolean(options?.textures),
+    options?.onLog,
+    options?.imageCodec
+  );
 
   // Narrow each index buffer to UNSIGNED_SHORT where every index fits.
   // Keyed by resource id + primitive position so the layout pass and the
@@ -337,7 +331,7 @@ export function toInstancedGLB(
     scenes: [{ nodes: [rootIdx] }],
     nodes: gltfNodes,
     meshes: gltfMeshes,
-    materials: sceneTextures.length > 0 ? gltfMaterials : stripTextureRefs(gltfMaterials),
+    materials,
     buffers: [{ byteLength: totalBinaryLength }],
     bufferViews,
     accessors,

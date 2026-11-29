@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openskp"
-version = "1.5.0"
+version = "1.7.0"
 description = "Open-source SketchUp (.skp) binary file parser, writer, and converter — extract geometry, metadata, layers, and materials; create and edit .skp files; convert to GLB, OBJ, STL, PLY, DXF, and IFC4"
 readme = "README.md"
 license = "MIT"
@@ -18,8 +18,11 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Graphics :: 3D Modeling",
     "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
 ]
 dependencies = [
     "numpy>=2.2.6",
@@ -61,13 +64,13 @@ Issues = "https://github.com/iamahsanmehmood/openskp/issues"
 Changelog = "https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md"
 
 [project.scripts]
-openskp = "openskp.__init__:main"
+openskp = "openskp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-openskp = ["_scaffold/*.skp", "_fragments_fb/*.fbs"]
+openskp = ["_scaffold/blank_vff.skp", "_fragments_fb/*.fbs", "export/*.json", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

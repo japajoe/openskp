@@ -5,10 +5,10 @@
  * - a genuine, from-scratch binary writer for the same MFC `CArchive`
  * object-stream format `legacy.ts` reads, built by inverting that reader's
  * own, already-proven decoding logic (the class-ref/back-ref protocol,
- * entity preambles, drawbase records). No SketchUp SDK is called at
- * runtime; this module never links against or shells out to any
- * proprietary library. See `scaffold.ts` for the one place SDK-authored
- * bytes are involved, and how.
+ * entity preambles, drawbase records) and constructing the empty SketchUp
+ * 2017 document in code via `blank-document.ts`. No SketchUp SDK is called
+ * at runtime and no SDK-written file or byte blob is bundled; this module
+ * never links against or shells out to any proprietary library.
  *
  * **Scope (deliberately limited for this first version, matching Python's
  * own):** faces built directly from vertex coordinates, sharing vertices
@@ -30,35 +30,25 @@
  * Coordinates are in **inches** - SketchUp's own native internal unit for
  * this era of the format. Every file opens to the standard "Iso" view.
  *
- * **The blank scaffold.** See `scaffold.ts`'s own docstring for the full
- * explanation of why new files are built by splicing genuinely-written
- * geometry into a bundled minimal empty-document template, and where that
- * template's bytes came from (disclosed plainly, exactly as Python's own
- * module docstring discloses it).
+ * **Empty-document construction.** `buildBlankV17()` in `blank-document.ts`
+ * synthesizes the entire classic v17 empty document field by field in code
+ * and returns both the serialized bytes and the named offsets and MFC
+ * store-map slots where this module splices new records and renumbers
+ * downstream object references.
  */
 import {
-  loadScaffold,
-  MATERIAL_INSERT_POS,
-  BASE,
-  LAYER_COUNT_POS,
-  ORIG_LAYER_COUNT,
-  LAYER_INSERT_POS,
-  DEF_COUNT_POS,
-  ORIG_DEF_COUNT,
-  ROOT_COUNT_POS,
-  ORIG_ROOT_COUNT,
-  TAIL_POS,
-  SCAFFOLD_NEXT_SLOT,
-  LAYER_WRITER_BASE,
-  SCAFFOLD_CLASS_SLOT,
-} from './scaffold';
+  buildBlankV17,
+  packCameraBody,
+  uuidToBytesLe,
+} from './blank-document';
+import { nodeFs } from './node-builtins';
+import { faceUvBasis } from './model';
 
 // This package has no hard dependency on @types/node (it targets the
 // browser too), so - like index.ts's own SkpFile.open - Node-only globals
 // used only by SkpBuilder.save() are declared `any` here rather than
 // pulled in via @types/node.
 declare const process: any;
-declare const require: any;
 declare const Buffer: any;
 
 export type Point3 = [number, number, number];
@@ -85,6 +75,26 @@ export interface Rotation {
 export type AttributeValue = string | number;
 export type AttributeDict = Record<string, AttributeValue>;
 
+/** Drawing properties for linear dimensions. */
+export interface DimensionOptions {
+  /** Layer slot (from `addLayer`); unset = Layer0. */
+  layer?: number;
+  hidden?: boolean;
+}
+
+/** Text placement and drawing properties; point/leader are in owner-local inches. */
+export interface TextOptions {
+  layer?: number;
+  hidden?: boolean;
+  /** Zero with no screenPosition writes model text with a hidden leader (native type 2). */
+  leaderType?: number;
+  arrowType?: number;
+  /** Normalized screen fractions for screen text; overrides leaderType. */
+  screenPosition?: [number, number];
+  /** Hide the leader without turning owner-local text into screen text. */
+  displayLeader?: boolean;
+}
+
 /** Raised when a `.skp` file cannot be constructed. */
 export class SkpWriteError extends Error {
   constructor(message: string) {
@@ -106,35 +116,43 @@ function hexToBytes(hex: string): number[] {
   return out;
 }
 
+const BLANK_DOC = buildBlankV17();
+
 /** Offsets (relative to the start of the document "tail") of internal
  * references that must be renumbered by the same amount as the number of
  * new archive slots inserted before them. */
-const TAIL_REF_POSITIONS = [409, 468, 477, 479, 1383, 1385];
+const TAIL_REF_POSITIONS = BLANK_DOC.tailRefPositions;
 
-/** The blank scaffold ships with SketchUp's own arbitrary default camera;
- * every file this writer produces is instead patched to the standard
- * "Iso" view (eye along the (1, -1, 1) octant, up = Z, parallel
- * projection). */
-const ISO_CAMERA_PREFIX_OFFSET = 2993;
-const ISO_CAMERA_PREFIX_PATCH = hexToBytes(
-  '594000000000000059c000000000000059400000000000000000000000000000' +
-    '000000000000000000003f2c0c70bd20dabf3f2c0c70bd20da3f3f2c0c70bd20' +
-    'ea3f000000000000f03f0000000000408f40000000000000003e402adf272c80' +
-    '3457'
-);
+/** Every file this writer produces opens to the standard "Iso" view (eye
+ * along the (1, -1, 1) octant looking at the origin, parallel projection). */
+const ISO_CAMERA_UP: Point3 = [-0.4082482904638631, 0.4082482904638631, 0.8164965809277261];
+const ISO_CAMERA_ORTHO_HEIGHT = 92.82032302755093;
+const ISO_CAMERA_BODY = packCameraBody({
+  eye: [100.0, -100.0, 100.0],
+  target: [0.0, 0.0, 0.0],
+  up: ISO_CAMERA_UP,
+  clipNear: 1.0,
+  clipFar: 1000.0,
+  perspective: false,
+  fov: 30.0,
+  orthoHeight: ISO_CAMERA_ORTHO_HEIGHT,
+});
+const ISO_CAMERA_PREFIX_OFFSET = BLANK_DOC.cameraBodyOffset + 6;
+const ISO_CAMERA_PREFIX_PATCH = Array.from(ISO_CAMERA_BODY.subarray(6, 104));
+const ISO_SAVED_STYLE_GUID = Array.from(uuidToBytesLe('6169a8d0-443c-472d-99a4-667d1adfa836'));
+const ISO_WORKING_STYLE_GUID = Array.from(uuidToBytesLe('44c8534e-0277-4692-bba9-5827bba7e261'));
 const ISO_CAMERA_TAIL_PATCHES: Array<[number, number[]]> = [
-  [509, hexToBytes('d0a869613c442d4799a4667d1adfa836')],
-  [1390, hexToBytes('4e53c84477029246bba95827bba7e2')],
+  [BLANK_DOC.savedStyleGuidTailRel, ISO_SAVED_STYLE_GUID],
+  [BLANK_DOC.workingStyleGuidTailRel, ISO_WORKING_STYLE_GUID.slice(0, 15)],
 ];
 
 /** Offset (relative to the layer insertion point) of the active-layer
  * anchor - a back-reference to the model's first layer (Layer0). */
-const ACTIVE_LAYER_ANCHOR_REL = 0;
+const ACTIVE_LAYER_ANCHOR_REL = BLANK_DOC.activeLayerRefPos - BLANK_DOC.layerInsertPos;
 
-/** Absolute offset of the u32 persistent-id counter that lives before the
- * material insertion point: the last pid handed out, in every section of
- * the file. */
-const PID_COUNTER_POS = 1987;
+/** Absolute offset of the u64 persistent-id counter that lives before the
+ * material insertion point: the next unused pid across every section. */
+const PID_COUNTER_POS = BLANK_DOC.pidCounterOffset;
 
 const MATERIAL_SCHEMA = 12;
 const DIB_SCHEMA = 3;
@@ -192,23 +210,16 @@ const DIM_FONT_PAYLOAD = hexToBytes(
     '00' +
     'ecf57abd5eaf2340' // height f64
 );
-// Leader-text delimiter block: [u32 1][u8 flag=1][u8 0][u32 ARROW=3 closed][u8 1]
-const TEXT_DELIM = hexToBytes('0100000001000300000001');
 // Sentinel a CConstructionLine's start/end distance-parameter carries when
 // unbounded in that direction - real SketchUp's own value, ground-truth
 // verified against Sketchup::ConstructionLine#start/#end returning nil for
 // that side.
 const CLINE_INFINITE = 1e30;
 
-/** CCamera's class is declared inside the scaffold's own prefix - ground
- * truth confirmed fixed at slot 7 for this exact bundled scaffold. */
-const CCAMERA_SLOT = 7;
-/** CAttributeContainer's class is declared in the scaffold's own prefix,
- * ground truth confirmed fixed at slot 3. */
-const ATTR_CONTAINER_SLOT = 3;
-/** CAttributeNamed is also pre-declared in the scaffold's own prefix,
- * ground truth confirmed fixed at slot 5. */
-const ATTRIBUTE_NAMED_SLOT = 5;
+/** Pre-declared class slots recorded when building the blank document's prefix. */
+const CCAMERA_SLOT = BLANK_DOC.ccameraSlot;
+const ATTR_CONTAINER_SLOT = BLANK_DOC.attrContainerSlot;
+const ATTRIBUTE_NAMED_SLOT = BLANK_DOC.attributeNamedSlot;
 
 const ATTR_TYPE_INT32 = 0x04;
 const ATTR_TYPE_DOUBLE = 0x06;
@@ -307,14 +318,17 @@ function resolveMatrix3x3(matrix3x3?: Matrix3x3, rotation?: Rotation): Matrix3x3
   return matrix3x3;
 }
 
-/** The in-plane 2D basis (U, W) real SketchUp uses to parameterize a
- * face's texture mapping: the face's own first edge direction
- * (points[1] - points[0], normalized) as U, and the plane normal crossed
- * with that as W. */
-function faceUvBasis(points: readonly Point3[], normal: Point3): [Point3, Point3] {
-  const u = normalize3([points[1][0] - points[0][0], points[1][1] - points[0][1], points[1][2] - points[0][2]]);
-  const w = normalize3(cross(normal, u));
-  return [u, w];
+/** Turn `(point, (u, v))` pins from tiles into texture-space inches so
+ * SketchUp's read-side division by `(appliedWidth, appliedHeight)` lands
+ * back on `(u, v)`. */
+function scalePins(
+  pins: readonly UvPair[] | undefined,
+  size: readonly [number, number] | undefined
+): readonly UvPair[] | undefined {
+  if (pins === undefined || size === undefined) return pins;
+  const [w, h] = size;
+  if (w === 1.0 && h === 1.0) return pins;
+  return pins.map(([pt, [u, v]]): UvPair => [pt, [u * w, v * h]]);
 }
 
 /** An arbitrary orthonormal in-plane basis (U, W) for a circle/arc's
@@ -377,8 +391,9 @@ function solveUvMatrix(pairs: readonly UvPair[], basis: [Point3, Point3]): numbe
   return [a0, b0, 0.0, c0, d0, 0.0, e0, f0, 1.0];
 }
 
-function uvMatrixForFace(points: readonly Point3[], pairs: readonly UvPair[], normal: Point3): number[] {
-  return solveUvMatrix(pairs, faceUvBasis(points, normal));
+function uvMatrixForFace(pairs: readonly UvPair[], normal: Point3): number[] {
+  const { xr, yr } = faceUvBasis(normal);
+  return solveUvMatrix(pairs, [xr, yr]);
 }
 
 // ---------------------------------------------------------------------
@@ -449,6 +464,10 @@ function readU32(buf: ArrayLike<number>, pos: number): number {
   return (buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16) | (buf[pos + 3] << 24)) >>> 0;
 }
 
+function readU64(buf: ArrayLike<number>, pos: number): number {
+  return readU32(buf, pos) + readU32(buf, pos + 4) * 0x100000000;
+}
+
 function writeU16At(buf: number[], pos: number, v: number): void {
   buf[pos] = v & 0xff;
   buf[pos + 1] = (v >> 8) & 0xff;
@@ -460,6 +479,11 @@ function writeU32At(buf: number[] | Uint8Array, pos: number, v: number): void {
   buf[pos + 1] = b[1];
   buf[pos + 2] = b[2];
   buf[pos + 3] = b[3];
+}
+
+function writeU64At(buf: number[] | Uint8Array, pos: number, v: number): void {
+  writeU32At(buf, pos, v >>> 0);
+  writeU32At(buf, pos + 4, Math.floor(v / 0x100000000) >>> 0);
 }
 
 /** Renumber the u16 archive slot-reference at `pos` by `shift`,
@@ -494,6 +518,37 @@ function randomGuidBytes(): number[] {
   bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
   bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant
   return Array.from(bytes);
+}
+
+function archiveUuid(value?: string): number[] {
+  let bytes: number[];
+  if (!value) {
+    bytes = randomGuidBytes();
+  } else {
+    let hex: string;
+    if (value.length === 32) {
+      hex = value;
+    } else if (
+      value.length === 36 &&
+      value[8] === '-' &&
+      value[13] === '-' &&
+      value[18] === '-' &&
+      value[23] === '-'
+    ) {
+      hex = value.slice(0, 8) + value.slice(9, 13) + value.slice(14, 18) + value.slice(19, 23) + value.slice(24);
+    } else {
+      throw new SkpWriteError('GUID must contain 32 hex digits or use 8-4-4-4-12 notation');
+    }
+    if (!/^[0-9a-fA-F]{32}$/.test(hex)) {
+      throw new SkpWriteError('GUID contains a non-hex digit');
+    }
+    bytes = [];
+    for (let i = 0; i < 16; i++) {
+      bytes.push(parseInt(hex.slice(2 * i, 2 * i + 2), 16));
+    }
+  }
+  const order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+  return order.map((idx) => bytes[idx]);
 }
 
 /** CDib's format tag for the two image formats this project has
@@ -687,11 +742,11 @@ class ArchiveWriter {
     this.pushU16(0x8000 | ATTR_CONTAINER_SLOT);
     this.alloc();
     this.pushZeros(3);
-    if (frontMatrix !== undefined || backMatrix !== undefined) {
-      this.writeFaceTextureCoords(frontMatrix, backMatrix);
-    }
     for (const [dictName, entries] of attributeDicts) {
       this.writeAttributeDict(dictName, entries);
+    }
+    if (frontMatrix !== undefined || backMatrix !== undefined) {
+      this.writeFaceTextureCoords(frontMatrix, backMatrix);
     }
     this.writeNull(); // children-list terminator
     const realPid = pid === undefined ? this.allocPid() : pid;
@@ -814,9 +869,20 @@ class ArchiveWriter {
   }
 
   private writeStr(s: string): void {
-    if (s.length >= 0xff) throw new SkpWriteError('string too long to encode (255 char limit)');
-    this.bytes.push(0xff, 0xfe, 0xff, s.length);
-    for (let i = 0; i < s.length; i++) {
+    const n = s.length;
+    if (n >= 0xffffffff) throw new SkpWriteError('string too long to encode');
+    this.bytes.push(0xff, 0xfe, 0xff);
+    if (n < 0xff) {
+      this.bytes.push(n);
+    } else if (n < 0xfffe) {
+      this.bytes.push(0xff);
+      this.pushU16(n);
+    } else {
+      this.bytes.push(0xff);
+      this.pushU16(0xffff);
+      this.pushU32(n);
+    }
+    for (let i = 0; i < n; i++) {
       const c = s.charCodeAt(i);
       this.bytes.push(c & 0xff, (c >> 8) & 0xff);
     }
@@ -844,13 +910,63 @@ class ArchiveWriter {
    * stored inline in each connection block and null object refs. Free
    * dimensions render in any orientation; anchored (type 2) dimensions are
    * a future refinement. */
-  writeDimension(p1: Point3, p2: Point3, offset = 10.0): void {
-    if (p1[0] === p2[0] && p1[1] === p2[1] && p1[2] === p2[2]) {
-      throw new SkpWriteError('addDimension endpoints coincide');
+  writeDimension(
+    p1: Point3,
+    p2: Point3,
+    offset = 10.0,
+    offsetVector?: Point3,
+    options: DimensionOptions = {}
+  ): void {
+    let normal: Point3 = [0.0, 0.0, 1.0];
+    let xaxis: Point3 = [1.0, 0.0, 0.0];
+    let resolvedOffset = offset;
+    if (offsetVector !== undefined) {
+      for (let i = 0; i < 3; i++) {
+        if (!Number.isFinite(p1[i]) || !Number.isFinite(p2[i]) || !Number.isFinite(offsetVector[i])) {
+          throw new SkpWriteError('addDimension coordinates must be finite');
+        }
+      }
+      if (p1[0] === p2[0] && p1[1] === p2[1] && p1[2] === p2[2]) {
+        throw new SkpWriteError('addDimension endpoints coincide');
+      }
+      const dx = p2[0] - p1[0];
+      const dy = p2[1] - p1[1];
+      const dz = p2[2] - p1[2];
+      const length = Math.hypot(dx, dy, dz);
+      if (!Number.isFinite(length) || length === 0) {
+        throw new SkpWriteError('addDimension segment length must be finite and nonzero');
+      }
+      xaxis = [dx / length, dy / length, dz / length];
+      const nx = xaxis[1] * offsetVector[2] - xaxis[2] * offsetVector[1];
+      const ny = xaxis[2] * offsetVector[0] - xaxis[0] * offsetVector[2];
+      const nz = xaxis[0] * offsetVector[1] - xaxis[1] * offsetVector[0];
+      resolvedOffset = Math.hypot(nx, ny, nz);
+      if (!Number.isFinite(resolvedOffset)) {
+        throw new SkpWriteError('addDimension offset must be finite');
+      }
+      if (resolvedOffset > 0) {
+        normal = [nx / resolvedOffset, ny / resolvedOffset, nz / resolvedOffset];
+      } else {
+        const seed: Point3 = Math.abs(xaxis[2]) < 0.9 ? [0.0, 0.0, 1.0] : [0.0, 1.0, 0.0];
+        const cx = xaxis[1] * seed[2] - xaxis[2] * seed[1];
+        const cy = xaxis[2] * seed[0] - xaxis[0] * seed[2];
+        const cz = xaxis[0] * seed[1] - xaxis[1] * seed[0];
+        const clen = Math.hypot(cx, cy, cz);
+        normal = [cx / clen, cy / clen, cz / clen];
+      }
+    } else {
+      if (!Number.isFinite(p1[0]) || !Number.isFinite(p1[1]) || !Number.isFinite(p1[2]) ||
+          !Number.isFinite(p2[0]) || !Number.isFinite(p2[1]) || !Number.isFinite(p2[2]) ||
+          !Number.isFinite(resolvedOffset)) {
+        throw new SkpWriteError('addDimension coordinates must be finite');
+      }
+      if (p1[0] === p2[0] && p1[1] === p2[1] && p1[2] === p2[2]) {
+        throw new SkpWriteError('addDimension endpoints coincide');
+      }
     }
     this.newOfKnownClass('CDimensionLinear', DIMENSIONLINEAR_SCHEMA);
     this.preamble();
-    this.drawbase();
+    this.drawbase(0, options.layer ?? 0, options.hidden ?? false);
     this.writeStr(''); // auto-computed measurement text
     this.writeDimFontRef();
     // connection 1: [u8 0][u32 0][u32 type=1][u32 4][point A], null ref
@@ -869,46 +985,53 @@ class ArchiveWriter {
     this.pushF64(p2[1]);
     this.pushF64(p2[2]);
     this.pushU16(0);
-    // placement block: SDK free-dimension defaults + our offset
+    // placement block: SDK free-dimension defaults or constrained plane + offset
     this.pushZeros(2);
-    for (const v of [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]) this.pushF64(v);
-    this.pushU32(0);
-    this.pushF64(offset);
+    this.pushF64(0.0);
+    for (const v of normal) this.pushF64(v);
+    for (const v of xaxis) this.pushF64(v);
+    this.pushU32(offsetVector !== undefined ? 1 : 0);
+    this.pushF64(resolvedOffset);
     this.pushF64(0.0);
     this.pushU32(1);
   }
 
-  /** Add a leader text (SketchUp's Text tool) anchored at `point` (inches,
-   * world space), with the label floating at `point + leader` and a
-   * leader line joining them.
-   *
-   * The record mirrors human-drawn leader texts harvested from real files
-   * (the SDK's own create only produces SCREEN texts - its two 0.5
-   * doubles are screen fractions): screen slot zeroed, the free-connection
-   * block dimensions use ([u32 1][u32 4][point3d]), the label's world
-   * position in the placement tail, and leader type 2 (pushpin) before the
-   * arrow delimiter. */
-  writeText(text: string, point: Point3, leader: Point3 = [15.0, 15.0, 15.0]): void {
-    const lb: Point3 = [point[0] + leader[0], point[1] + leader[1], point[2] + leader[2]];
+  /** Add a leader or screen text anchored at `point` (inches, owner-local),
+   * with the label floating at `point + leader` and a leader line joining them. */
+  writeText(
+    text: string,
+    point: Point3,
+    leader: Point3 = [15.0, 15.0, 15.0],
+    options: TextOptions = {}
+  ): void {
+    const [p, lb, screen, effLeaderType, arrowType, effDisplayLeader] = prepareText(
+      text,
+      point,
+      leader,
+      options
+    );
     this.newOfKnownClass('CText', TEXT_SCHEMA);
     this.preamble();
-    this.drawbase();
+    this.drawbase(0, options.layer ?? 0, options.hidden ?? false);
     this.writeDimFontRef();
-    this.pushF64(0.0);
-    this.pushF64(0.0); // screen-fraction slot (unused)
+    this.pushF64(screen[0]);
+    this.pushF64(screen[1]);
     this.pushU32(1);
-    this.pushU32(4); // free connection + constant
-    this.pushF64(point[0]);
-    this.pushF64(point[1]);
-    this.pushF64(point[2]);
+    this.pushU32(4);
+    this.pushF64(p[0]);
+    this.pushF64(p[1]);
+    this.pushF64(p[2]);
     this.pushZeros(12);
     this.pushF64(lb[0]);
     this.pushF64(lb[1]);
-    this.pushF64(lb[2]); // label position
+    this.pushF64(lb[2]);
     this.pushZeros(16);
     this.pushF64(1.0);
-    this.pushU32(2); // leader type: pushpin
-    this.pushBytes(TEXT_DELIM);
+    this.pushU32(effLeaderType);
+    this.pushU32(1);
+    this.pushU16(1);
+    this.pushU32(arrowType);
+    this.pushU8(effDisplayLeader ? 1 : 0);
     this.writeStr(text);
     this.pushZeros(5);
   }
@@ -923,34 +1046,18 @@ class ArchiveWriter {
    * parameters along that direction marking the visible segment's
    * start/end. An unbounded direction is written as the real ±1e30
    * sentinel SketchUp itself uses. */
-  writeConstructionLine(point: Point3, point2?: Point3, direction?: Point3): void {
-    if ((point2 === undefined) === (direction === undefined)) {
-      throw new SkpWriteError('addConstructionLine: pass exactly one of point2 or direction');
-    }
-    let dir: Point3;
-    let startParam: number;
-    let endParam: number;
-    if (point2 !== undefined) {
-      const dx = point2[0] - point[0];
-      const dy = point2[1] - point[1];
-      const dz = point2[2] - point[2];
-      const length = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (length === 0.0) throw new SkpWriteError('addConstructionLine: point and point2 coincide');
-      dir = [dx / length, dy / length, dz / length];
-      startParam = 0.0;
-      endParam = length;
-    } else {
-      const d = direction as Point3;
-      const dlen = Math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-      if (dlen === 0.0) throw new SkpWriteError('addConstructionLine: direction must be nonzero');
-      dir = [d[0] / dlen, d[1] / dlen, d[2] / dlen];
-      startParam = -CLINE_INFINITE;
-      endParam = CLINE_INFINITE;
-    }
+  writeConstructionLine(
+    point: Point3,
+    point2?: Point3,
+    direction?: Point3,
+    layer = 0,
+    hidden = false
+  ): void {
+    const [p, dir, startParam, endParam] = resolveConstructionLineParams(point, point2, direction);
     this.newOfKnownClass('CConstructionLine', CONSTRUCTIONLINE_SCHEMA);
     this.preamble();
-    this.drawbase();
-    for (const v of [point[0], point[1], point[2], dir[0], dir[1], dir[2], startParam, endParam]) this.pushF64(v);
+    this.drawbase(0, layer, hidden);
+    for (const v of [p[0], p[1], p[2], dir[0], dir[1], dir[2], startParam, endParam]) this.pushF64(v);
     this.pushZeros(4); // trailer
   }
 
@@ -961,11 +1068,12 @@ class ArchiveWriter {
    * always-zero 3-double block and a trailing zero byte follow the
    * position - reserved/unused, written as zero to match every real-file
    * sample seen. */
-  writeConstructionPoint(position: Point3): void {
+  writeConstructionPoint(position: Point3, layer = 0, hidden = false): void {
+    const p = finitePoint3(position, 'addConstructionPoint');
     this.newOfKnownClass('CConstructionPoint', CONSTRUCTIONPOINT_SCHEMA);
     this.preamble();
-    this.drawbase();
-    for (const v of [position[0], position[1], position[2], 0.0, 0.0, 0.0]) this.pushF64(v);
+    this.drawbase(0, layer, hidden);
+    for (const v of [p[0], p[1], p[2], 0.0, 0.0, 0.0]) this.pushF64(v);
     this.pushZeros(1);
   }
 
@@ -1064,10 +1172,9 @@ class ArchiveWriter {
     this.pushF64(appliedWidth !== undefined ? appliedWidth : 1.0);
     this.pushF64(appliedHeight !== undefined ? appliedHeight : 1.0);
     this.writeStr(texturePath);
-    // avg color: neutral near-opaque white, alpha 254 not 255 - legacy.ts's
-    // own reader treats alpha=255 here as one of its two "this material is
-    // colorized" signals, so a PLAIN one's placeholder must not have it.
-    this.pushBytes([255, 255, 255, 254, 0, 255, 255, 255, 254]);
+    // avg color: neutral opaque white (alpha 255 in both color slots, matching
+    // SketchUp's C SDK; colorization is gated on the u32 material-type field below).
+    this.pushBytes([255, 255, 255, 255, 0, 255, 255, 255, 255]);
     this.writeStr(''); // second name field - empty in ground truth
     this.pushU32(1);
     this.pushU32(0); // blob (colorize-related, ground truth: 1, 0)
@@ -1141,10 +1248,10 @@ class ArchiveWriter {
 
   /** Close out a CComponentDefinition record: relationship count, GUID,
    * name, timestamp, behavior flags, and a default thumbnail. */
-  writeDefinitionTail(name: string, isGroup = false): number {
+  writeDefinitionTail(name: string, isGroup = false, guid?: number[]): number {
     this.pushU32(0); // nrel: CRelationship count - always 0, not supported
     this.pushU16(0);
-    this.pushBytes(randomGuidBytes());
+    this.pushBytes(guid ?? archiveUuid());
     this.writeStr(name);
     this.writeStr(''); // description - empty in ground truth
     this.writeStr(''); // second name field - empty in ground truth
@@ -1261,17 +1368,90 @@ class ArchiveWriter {
   ): [number[], number[], number] {
     const n = points.length;
     const pairCount = closed ? n : n - 1;
-    const pointSlots: Array<number | undefined> = points.map((p) => vertexSlots.get(vertexKey(p)));
+    type SegCurve = { kind: 'arc'; params: CurveParams; runId: number } | { kind: 'poly'; numEdges: number; runId: number };
+    const curveForSeg: Array<SegCurve | undefined> = new Array(pairCount).fill(undefined);
+    if (curveParams !== undefined || polylineNumEdges !== undefined) {
+      const tempSlots = new Map<string, number>();
+      let nextTemp = -1;
+      const simEdges = new Set<string>(edgeRegistry.keys());
+      const segIsNew = new Array<boolean>(pairCount).fill(false);
+      for (let i = 0; i < pairCount; i++) {
+        const k1 = vertexKey(points[i]);
+        const k2 = vertexKey(points[(i + 1) % n]);
+        if (k1 === k2) continue;
+        let s1 = vertexSlots.get(k1);
+        if (s1 === undefined) {
+          s1 = tempSlots.get(k1);
+          if (s1 === undefined) {
+            s1 = nextTemp--;
+            tempSlots.set(k1, s1);
+          }
+        }
+        let s2 = vertexSlots.get(k2);
+        if (s2 === undefined) {
+          s2 = tempSlots.get(k2);
+          if (s2 === undefined) {
+            s2 = nextTemp--;
+            tempSlots.set(k2, s2);
+          }
+        }
+        const ek = edgeKey(s1, s2);
+        if (!simEdges.has(ek)) {
+          segIsNew[i] = true;
+          simEdges.add(ek);
+        }
+      }
+      let runs: number[][] = [];
+      let curRun: number[] = [];
+      for (let i = 0; i < pairCount; i++) {
+        if (segIsNew[i]) {
+          curRun.push(i);
+        } else if (curRun.length > 0) {
+          runs.push(curRun);
+          curRun = [];
+        }
+      }
+      if (curRun.length > 0) runs.push(curRun);
+      if (closed && runs.length >= 2 && runs[0][0] === 0 && runs[runs.length - 1][runs[runs.length - 1].length - 1] === pairCount - 1) {
+        runs = [[...runs[runs.length - 1], ...runs[0]], ...runs.slice(1, -1)];
+      }
+      for (let runId = 0; runId < runs.length; runId++) {
+        const run = runs[runId];
+        const runLen = run.length;
+        if (runLen < 2) continue;
+        if (curveParams !== undefined) {
+          let subParams = curveParams;
+          if (runLen !== curveParams.numSegments) {
+            const s0 = run[0];
+            const sweep = curveParams.endAngle - curveParams.startAngle;
+            let a0 = curveParams.startAngle + sweep * (s0 / curveParams.numSegments);
+            let a1 = curveParams.startAngle + sweep * ((s0 + runLen) / curveParams.numSegments);
+            if (closed && s0 + runLen > curveParams.numSegments) {
+              a0 -= 2 * Math.PI;
+              a1 -= 2 * Math.PI;
+            }
+            subParams = { ...curveParams, startAngle: a0, endAngle: a1, numSegments: runLen };
+          }
+          for (const segIdx of run) curveForSeg[segIdx] = { kind: 'arc', params: subParams, runId };
+        } else {
+          for (const segIdx of run) curveForSeg[segIdx] = { kind: 'poly', numEdges: runLen, runId };
+        }
+      }
+    }
+
     const edgeSlots: number[] = [];
     const edgeSenses: number[] = [];
     let newEntities = 0;
-    let curveSlot: number | undefined;
+    const runCurveSlots = new Map<number, number>();
 
     for (let i = 0; i < pairCount; i++) {
-      const v1Idx = i;
-      const v2Idx = (i + 1) % n;
-      const v1Known = pointSlots[v1Idx];
-      const v2Known = pointSlots[v2Idx];
+      const p1 = points[i];
+      const p2 = points[(i + 1) % n];
+      const k1 = vertexKey(p1);
+      const k2 = vertexKey(p2);
+      if (k1 === k2) continue;
+      const v1Known = vertexSlots.get(k1);
+      const v2Known = vertexSlots.get(k2);
       const key = v1Known !== undefined && v2Known !== undefined ? edgeKey(v1Known, v2Known) : undefined;
       if (key !== undefined && edgeRegistry.has(key)) {
         const [edgeSlot, fwdV1] = edgeRegistry.get(key)!;
@@ -1283,31 +1463,34 @@ class ArchiveWriter {
       const edgeSlot = this.newOfKnownClass('CEdge', 2);
       this.preamble();
       this.drawbase(0, 0, hiddenEdges, softEdges, smoothEdges);
-      for (const idx of [v1Idx, v2Idx]) {
-        if (pointSlots[idx] === undefined) {
-          const s = this.writeVertex(points[idx]);
-          pointSlots[idx] = s;
-          vertexSlots.set(vertexKey(points[idx]), s);
+      for (const [pt, vk] of [[p1, k1], [p2, k2]] as const) {
+        const known = vertexSlots.get(vk);
+        if (known === undefined) {
+          const s = this.writeVertex(pt);
+          vertexSlots.set(vk, s);
         } else {
-          this.writeBackref(pointSlots[idx] as number);
+          this.writeBackref(known);
         }
       }
-      if (curveSlot !== undefined) {
-        this.writeBackref(curveSlot);
-      } else if (curveParams !== undefined) {
-        curveSlot = this.writeArcCurve(curveParams);
-      } else if (polylineNumEdges !== undefined) {
-        curveSlot = this.writeCurve(polylineNumEdges);
-      } else {
+      const spec = curveForSeg[i];
+      if (spec === undefined) {
         this.writeNull(); // curve = None
+      } else {
+        const existingCurveSlot = runCurveSlots.get(spec.runId);
+        if (existingCurveSlot !== undefined) {
+          this.writeBackref(existingCurveSlot);
+        } else if (spec.kind === 'arc') {
+          runCurveSlots.set(spec.runId, this.writeArcCurve(spec.params));
+        } else {
+          runCurveSlots.set(spec.runId, this.writeCurve(spec.numEdges));
+        }
       }
       edgeSlots.push(edgeSlot);
       edgeSenses.push(0);
       newEntities += 1;
-      edgeRegistry.set(edgeKey(pointSlots[v1Idx] as number, pointSlots[v2Idx] as number), [
-        edgeSlot,
-        pointSlots[v1Idx] as number,
-      ]);
+      const s1Final = vertexSlots.get(k1) as number;
+      const s2Final = vertexSlots.get(k2) as number;
+      edgeRegistry.set(edgeKey(s1Final, s2Final), [edgeSlot, s1Final]);
     }
 
     return [edgeSlots, edgeSenses, newEntities];
@@ -1363,8 +1546,8 @@ class ArchiveWriter {
     // this writer's own buffer AND those caller-owned, shared-across-calls
     // maps as it goes, with no rollback if something later here throws.
     const [nx, ny, nz, d] = planeFromPolygon(points);
-    const frontMatrix = frontUv !== undefined ? uvMatrixForFace(points, frontUv, [nx, ny, nz]) : undefined;
-    const backMatrix = backUv !== undefined ? uvMatrixForFace(points, backUv, [nx, ny, nz]) : undefined;
+    const frontMatrix = frontUv !== undefined ? uvMatrixForFace(frontUv, [nx, ny, nz]) : undefined;
+    const backMatrix = backUv !== undefined ? uvMatrixForFace(backUv, [nx, ny, nz]) : undefined;
     for (const [, entries] of attributeDicts) this.validateAttributeEntries(entries);
     const span = Math.max(
       ...[0, 1, 2].map((i) => Math.max(...points.map((p) => p[i])) - Math.min(...points.map((p) => p[i])))
@@ -1550,15 +1733,103 @@ function writeFaceOrTriangulate(args: WriteFaceOrTriangulateArgs): number {
   if (frontUv !== undefined || backUv !== undefined) {
     throw new SkpWriteError('autoTriangulate cannot be combined with frontUv/backUv positioning');
   }
-  let total = 0;
+  for (const p of points) {
+    for (const c of p) {
+      if (!Number.isFinite(c)) throw new SkpWriteError('face contains non-finite coordinates');
+    }
+  }
+  const triangles: Point3[][] = [];
   for (let i = 1; i < points.length - 1; i++) {
+    const tri: Point3[] = [points[0], points[i], points[i + 1]];
+    try {
+      planeFromPolygon(tri);
+    } catch (e) {
+      if (e instanceof SkpWriteError) continue;
+      throw e;
+    }
+    triangles.push(tri);
+  }
+  if (triangles.length === 0) {
+    throw new SkpWriteError('triangulation has no non-degenerate faces');
+  }
+  let total = 0;
+  for (const tri of triangles) {
     total += writer.writeFace(
-      [points[0], points[i], points[i + 1]], vertexSlots, edgeRegistry,
+      tri, vertexSlots, edgeRegistry,
       material, layer, backMaterial, hidden, softEdges, smoothEdges, hiddenEdges,
       undefined, undefined, attributeDicts
     );
   }
   return total;
+}
+
+export interface DocumentOptions {
+  /** Native UnitsOptions values: inches=0, feet=1, mm=2, cm=3, metres=4, yards=5. */
+  lengthUnit?: number;
+  lengthPrecision?: number;
+  /** Native style item IDs and scalar values (colors are packed ABGR uint32 values). */
+  styleItems?: Record<number, number> | Map<number, number>;
+}
+
+interface NormalizedDocumentOptions {
+  lengthUnit: number;
+  lengthPrecision: number;
+  styleItems: Map<number, number>;
+}
+
+function readU32At(buf: readonly number[], pos: number): number {
+  return (buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16) | (buf[pos + 3] << 24)) >>> 0;
+}
+
+function styleU32(v: number): number {
+  return Math.trunc(v) >>> 0;
+}
+
+function patchDocumentPrefix(prefix: number[], options: NormalizedDocumentOptions): void {
+  const u = BLANK_DOC.unitOptionOffsets;
+  writeU32At(prefix, u.LengthPrecision, options.lengthPrecision);
+  writeU32At(prefix, u.LengthFormat, 0); // LengthFormat: decimal
+  writeU32At(prefix, u.LengthUnit, options.lengthUnit);
+  writeU32At(prefix, u.AreaUnit, options.lengthUnit);
+  writeU32At(prefix, u.VolumeUnit, options.lengthUnit);
+  for (const [id, offset, isBool] of BLANK_DOC.renderingOptionFields) {
+    const v = options.styleItems.get(id);
+    if (v === undefined) continue;
+    if (isBool) {
+      prefix[offset] = v !== 0.0 ? 1 : 0;
+    } else {
+      writeU32At(prefix, offset, styleU32(v));
+    }
+  }
+}
+
+function patchStyleItems(tail: number[], startPos: number, options: NormalizedDocumentOptions): void {
+  let pos = startPos;
+  const dv = new DataView(new ArrayBuffer(8));
+  for (let i = 0; i < BLANK_DOC.styleItemCount; i++) {
+    const id = readU32At(tail, pos) | 0;
+    const valid = readU32At(tail, pos + 4) !== 0;
+    pos += 8;
+    if (!valid) continue;
+    const kind = readU32At(tail, pos);
+    pos += 4;
+    const size = kind === 1 ? 1 : kind === 7 ? 8 : 4;
+    const v = options.styleItems.get(id);
+    if (v !== undefined) {
+      if (kind === 1) {
+        tail[pos] = v !== 0.0 ? 1 : 0;
+      } else if (kind === 4) {
+        writeU32At(tail, pos, styleU32(v));
+      } else if (kind === 6) {
+        dv.setFloat32(0, v, true);
+        for (let b = 0; b < 4; b++) tail[pos + b] = dv.getUint8(b);
+      } else if (kind === 7) {
+        dv.setFloat64(0, v, true);
+        for (let b = 0; b < 8; b++) tail[pos + b] = dv.getUint8(b);
+      }
+    }
+    pos += size;
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -1579,6 +1850,7 @@ export interface AddFaceOptions {
   backUv?: UvPair[];
   attributes?: AttributeDict;
   attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
   /** Fan-triangulate a non-coplanar polygon instead of throwing. */
   autoTriangulate?: boolean;
   holes?: Point3[][];
@@ -1594,6 +1866,7 @@ export interface AddCircleOptions {
   backUv?: UvPair[];
   attributes?: AttributeDict;
   attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
 }
 
 export interface AddArcOptions {
@@ -1610,6 +1883,16 @@ export interface AddPolylineOptions {
   smoothEdges?: boolean;
 }
 
+export interface GuideOptions {
+  layer?: number;
+  hidden?: boolean;
+}
+
+export interface AddConstructionLineOptions extends GuideOptions {
+  point2?: Point3;
+  direction?: Point3;
+}
+
 export interface AddInstanceOptions {
   name?: string;
   translation?: Point3;
@@ -1619,6 +1902,7 @@ export interface AddInstanceOptions {
   layer?: number;
   attributes?: AttributeDict;
   attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
   hidden?: boolean;
 }
 
@@ -1643,12 +1927,16 @@ export interface AddGroupInstanceOptions {
   layer?: number;
   attributes?: AttributeDict;
   attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
   hidden?: boolean;
 }
 
 export interface AddComponentDefinitionOptions {
   attributes?: AttributeDict;
   attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
+  /** Canonical UUID: 32 hex digits or 8-4-4-4-12, case-insensitive. Empty/omitted creates a new identity. */
+  guid?: string;
 }
 
 export interface AddGroupOptions {
@@ -1660,16 +1948,138 @@ export interface AddGroupOptions {
   layer?: number;
   attributes?: AttributeDict;
   attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
   hidden?: boolean;
 }
 
 type GroupPlacement = [Point3, Matrix3x3 | undefined, number, number, ReadonlyArray<[string, AttributeDict]>, boolean];
 
 function toPoint3(p: readonly [number, number, number]): Point3 {
+  if (
+    p == null ||
+    typeof p !== 'object' ||
+    typeof (p as ArrayLike<number>).length !== 'number' ||
+    (p as ArrayLike<number>).length !== 3
+  ) {
+    throw new SkpWriteError('expected a 3-element point or vector');
+  }
   return [Number(p[0]), Number(p[1]), Number(p[2])];
 }
 
-function attributeDictsFrom(attributes: AttributeDict | undefined, name: string): Array<[string, AttributeDict]> {
+function finitePoint3(p: readonly [number, number, number], caller: string): Point3 {
+  const pt = toPoint3(p);
+  if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1]) || !Number.isFinite(pt[2])) {
+    throw new SkpWriteError(`${caller}: coordinates must be finite`);
+  }
+  return pt;
+}
+
+function prepareText(
+  text: string,
+  point: Point3,
+  leader: Point3,
+  options: TextOptions
+): [Point3, Point3, [number, number], number, number, boolean] {
+  if (typeof text !== 'string') {
+    throw new SkpWriteError('addText: text must be a string');
+  }
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= text.length || text.charCodeAt(i + 1) < 0xdc00 || text.charCodeAt(i + 1) > 0xdfff) {
+        throw new SkpWriteError('addText: text contains an unpaired UTF-16 surrogate');
+      }
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new SkpWriteError('addText: text contains an unpaired UTF-16 surrogate');
+    }
+  }
+  if (text.length >= 0xffffffff) {
+    throw new SkpWriteError('string too long to encode');
+  }
+  const p = finitePoint3(point, 'addText');
+  const ld = finitePoint3(leader, 'addText');
+  const lb: Point3 = [p[0] + ld[0], p[1] + ld[1], p[2] + ld[2]];
+  if (!Number.isFinite(lb[0]) || !Number.isFinite(lb[1]) || !Number.isFinite(lb[2])) {
+    throw new SkpWriteError('addText coordinates must be finite');
+  }
+  const rawLeaderType = options.leaderType ?? 2;
+  const arrowType = options.arrowType ?? 3;
+  if (
+    typeof rawLeaderType !== 'number' || !Number.isInteger(rawLeaderType) || rawLeaderType < 0 || rawLeaderType > 2 ||
+    typeof arrowType !== 'number' || !Number.isInteger(arrowType) || arrowType < 0 || arrowType > 4
+  ) {
+    throw new SkpWriteError('addText invalid leader or arrow type');
+  }
+  let screen: [number, number] = [0.0, 0.0];
+  if (options.screenPosition !== undefined) {
+    const sp = options.screenPosition as unknown;
+    if (
+      sp == null ||
+      typeof sp !== 'object' ||
+      typeof (sp as ArrayLike<number>).length !== 'number' ||
+      (sp as ArrayLike<number>).length !== 2
+    ) {
+      throw new SkpWriteError('addText screenPosition must have 2 elements');
+    }
+    const sx = Number((sp as ArrayLike<number>)[0]);
+    const sy = Number((sp as ArrayLike<number>)[1]);
+    if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx < 0 || sx > 1 || sy < 0 || sy > 1) {
+      throw new SkpWriteError('addText screen position must be between zero and one');
+    }
+    screen = [sx, sy];
+  }
+  const effLeaderType =
+    options.screenPosition !== undefined ? 0 : rawLeaderType === 0 ? 2 : rawLeaderType;
+  const effDisplayLeader =
+    Boolean(options.displayLeader ?? true) && (options.screenPosition !== undefined || rawLeaderType !== 0);
+  return [p, lb, screen, effLeaderType, arrowType, effDisplayLeader];
+}
+
+function resolveConstructionLineParams(
+  point: Point3,
+  point2?: Point3,
+  direction?: Point3
+): [Point3, Point3, number, number] {
+  const p = finitePoint3(point, 'addConstructionLine');
+  if ((point2 === undefined) === (direction === undefined)) {
+    throw new SkpWriteError('addConstructionLine: pass exactly one of point2 or direction');
+  }
+  if (point2 !== undefined) {
+    const p2 = finitePoint3(point2, 'addConstructionLine');
+    const dx = p2[0] - p[0];
+    const dy = p2[1] - p[1];
+    const dz = p2[2] - p[2];
+    const length = Math.hypot(dx, dy, dz);
+    if (!Number.isFinite(length) || length === 0.0) {
+      throw new SkpWriteError('addConstructionLine: point and point2 coincide');
+    }
+    return [p, [dx / length, dy / length, dz / length], 0.0, length];
+  }
+  const d = finitePoint3(direction as Point3, 'addConstructionLine');
+  const dlen = Math.hypot(d[0], d[1], d[2]);
+  if (!Number.isFinite(dlen) || dlen === 0.0) {
+    throw new SkpWriteError('addConstructionLine: direction must be finite and nonzero');
+  }
+  return [p, [d[0] / dlen, d[1] / dlen, d[2] / dlen], -CLINE_INFINITE, CLINE_INFINITE];
+}
+
+function attributeDictsFrom(
+  attributes: AttributeDict | undefined,
+  name: string,
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>
+): Array<[string, AttributeDict]> {
+  const hasAttributes = attributes !== undefined && Object.keys(attributes).length > 0;
+  const hasAttributeDicts = attributeDicts !== undefined && attributeDicts.length > 0;
+  if (hasAttributes && hasAttributeDicts) {
+    throw new SkpWriteError('pass either attributes/attributeDictName or attributeDicts, not both');
+  }
+  if (hasAttributes) {
+    return [[name, attributes]];
+  }
+  if (attributeDicts !== undefined) {
+    return attributeDicts.map(([dictName, entries]) => [dictName, entries]);
+  }
   return attributes ? [[name, attributes]] : [];
 }
 
@@ -1698,14 +2108,23 @@ export class ComponentDefinitionBuilder {
   private closed = false;
   private groupPlacement?: GroupPlacement;
   private groupFlagPos?: number;
+  private guidBytes: number[];
 
   /** @internal */
-  constructor(skp: SkpBuilder, slot: number, name: string, countPatchPos: number, groupPlacement?: GroupPlacement) {
+  constructor(
+    skp: SkpBuilder,
+    slot: number,
+    name: string,
+    countPatchPos: number,
+    groupPlacement?: GroupPlacement,
+    guidBytes?: number[]
+  ) {
     this._skp = skp;
     this.slot = slot;
     this.name = name;
     this.countPatchPos = countPatchPos;
     this.groupPlacement = groupPlacement;
+    this.guidBytes = guidBytes ?? archiveUuid();
   }
 
   private checkWritable(action: string): void {
@@ -1724,13 +2143,15 @@ export class ComponentDefinitionBuilder {
     const pts = points.map(toPoint3);
     if (pts.length < 3) throw new SkpWriteError('a face needs at least 3 points');
     const holes = (options.holes ?? []).map((h) => h.map(toPoint3));
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
+    const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._skp._appliedSizes.get(options.material) : undefined);
+    const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._skp._appliedSizes.get(options.backMaterial) : undefined);
     this.newEntityCount += writeFaceOrTriangulate({
       writer: this._skp._definitionWriter(),
       points: pts, vertexSlots: this.vertexSlots, edgeRegistry: this.edgeRegistry,
       material: options.material ?? 0, layer: options.layer ?? 0, backMaterial: options.backMaterial ?? 0,
       hidden: options.hidden ?? false, softEdges: options.softEdges ?? false, smoothEdges: options.smoothEdges ?? false,
-      hiddenEdges: options.hiddenEdges ?? false, frontUv: options.frontUv, backUv: options.backUv,
+      hiddenEdges: options.hiddenEdges ?? false, frontUv, backUv,
       attributeDicts, autoTriangulate: options.autoTriangulate ?? false, holes,
     });
   }
@@ -1750,12 +2171,14 @@ export class ComponentDefinitionBuilder {
     const xaxis: Point3 = [radius * u[0], radius * u[1], radius * u[2]];
     const curveParams: CurveParams = { center: c, normal: n, xaxis, startAngle: 0, endAngle: 2 * Math.PI, radius, numSegments };
     const points = circlePoints(c, radius, numSegments, u, w);
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
+    const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._skp._appliedSizes.get(options.material) : undefined);
+    const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._skp._appliedSizes.get(options.backMaterial) : undefined);
     this.newEntityCount += this._skp._definitionWriter().writeFace(
       points, this.vertexSlots, this.edgeRegistry,
       options.material ?? 0, options.layer ?? 0, options.backMaterial ?? 0,
       options.hidden ?? false, false, false, false,
-      options.frontUv, options.backUv, attributeDicts, curveParams
+      frontUv, backUv, attributeDicts, curveParams
     );
   }
 
@@ -1790,6 +2213,30 @@ export class ComponentDefinitionBuilder {
     );
   }
 
+  addConstructionLine(point: Point3, options: AddConstructionLineOptions = {}): void {
+    this.checkWritable('construction lines');
+    this._skp._checkLayerHandle(options.layer);
+    this._skp._definitionWriter().writeConstructionLine(
+      toPoint3(point),
+      options.point2 !== undefined ? toPoint3(options.point2) : undefined,
+      options.direction !== undefined ? toPoint3(options.direction) : undefined,
+      options.layer ?? 0,
+      options.hidden ?? false
+    );
+    this.newEntityCount += 1;
+  }
+
+  addConstructionPoint(position: Point3, options: GuideOptions = {}): void {
+    this.checkWritable('construction points');
+    this._skp._checkLayerHandle(options.layer);
+    this._skp._definitionWriter().writeConstructionPoint(
+      toPoint3(position),
+      options.layer ?? 0,
+      options.hidden ?? false
+    );
+    this.newEntityCount += 1;
+  }
+
   /** Place one instance of another, already-closed component definition
    * inside this one - the same nesting real SketchUp supports.
    * `definition` must come from this same builder, and be a different,
@@ -1807,7 +2254,7 @@ export class ComponentDefinitionBuilder {
       throw new SkpWriteError(`component definition ${JSON.stringify(this.name)} cannot nest an instance of itself`);
     }
     const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     this.newEntityCount += this._skp._definitionWriter().writeInstance(
       definition.slot, options.name ?? definition.name, options.translation ?? [0, 0, 0], matrix3x3,
       options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false
@@ -1831,13 +2278,48 @@ export class ComponentDefinitionBuilder {
       throw new SkpWriteError(`component definition ${JSON.stringify(this.name)} cannot nest a group instance of itself`);
     }
     const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     this.newEntityCount += this._skp._definitionWriter().writeGroup(
       definition.slot, options.name ?? definition.name, options.translation ?? [0, 0, 0], matrix3x3,
       options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false
     );
     // the definition behind a group is a group's definition to SketchUp: flag it (it closed earlier in the same definition buffer, which is only copied out on save). A definition placed both as a group and as a component instance reads as a group.
     if (definition.groupFlagPos !== undefined) this._skp._patchDefinitionCount(definition.groupFlagPos, 1);
+  }
+
+  /** Add a FREE linear dimension between two explicit points (inches,
+   * definition-local space). Pass a signed scalar `offset` or a 3D
+   * `offsetVector` whose component perpendicular to `p1 -> p2` determines
+   * the plane and side of the dimension line. */
+  addDimension(p1: Point3, p2: Point3, offset?: number, options?: DimensionOptions): void;
+  addDimension(p1: Point3, p2: Point3, offsetVector: Point3, options?: DimensionOptions): void;
+  addDimension(
+    p1: Point3,
+    p2: Point3,
+    offsetOrVector: number | Point3 = 10.0,
+    options: DimensionOptions = {}
+  ): void {
+    this.checkWritable('dimensions');
+    this._skp._checkLayerHandle(options.layer);
+    if (typeof offsetOrVector === 'number') {
+      this._skp._definitionWriter().writeDimension(toPoint3(p1), toPoint3(p2), offsetOrVector, undefined, options);
+    } else {
+      this._skp._definitionWriter().writeDimension(toPoint3(p1), toPoint3(p2), 0.0, toPoint3(offsetOrVector), options);
+    }
+    this.newEntityCount += 1;
+  }
+
+  /** Add owner-local leader or screen text, with optional tag and hidden state. */
+  addText(
+    text: string,
+    point: Point3,
+    leader: Point3 = [15.0, 15.0, 15.0],
+    options: TextOptions = {}
+  ): void {
+    this.checkWritable('text');
+    this._skp._checkLayerHandle(options.layer);
+    this._skp._definitionWriter().writeText(text, toPoint3(point), toPoint3(leader), options);
+    this.newEntityCount += 1;
   }
 
   /** @internal called automatically once the defining callback (passed
@@ -1848,7 +2330,7 @@ export class ComponentDefinitionBuilder {
     }
     const writer = this._skp._definitionWriter();
     this._skp._patchDefinitionCount(this.countPatchPos, this.newEntityCount);
-    this.groupFlagPos = writer.writeDefinitionTail(this.name, this.groupPlacement !== undefined);
+    this.groupFlagPos = writer.writeDefinitionTail(this.name, this.groupPlacement !== undefined, this.guidBytes);
     this.closed = true;
     this._skp._clearOpenDefinition();
     if (this.groupPlacement !== undefined) {
@@ -1864,26 +2346,28 @@ export class ComponentDefinitionBuilder {
  */
 export class SkpBuilder {
   private data: Uint8Array;
-  private materialInsertPos = MATERIAL_INSERT_POS;
-  private base = BASE;
-  private layerCountPos = LAYER_COUNT_POS;
-  private origLayerCount = ORIG_LAYER_COUNT;
-  private layerInsertPos = LAYER_INSERT_POS;
-  private defCountPos = DEF_COUNT_POS;
-  private origDefCount = ORIG_DEF_COUNT;
-  private rootCountPos = ROOT_COUNT_POS;
-  private origRootCount = ORIG_ROOT_COUNT;
-  private tailPos = TAIL_POS;
-  private scaffoldNextSlot = SCAFFOLD_NEXT_SLOT;
-  private scaffoldClassSlot: Record<string, number> = { ...SCAFFOLD_CLASS_SLOT };
+  private materialInsertPos = BLANK_DOC.materialInsertPos;
+  private base = BLANK_DOC.materialBaseSlot;
+  private layerCountPos = BLANK_DOC.layerCountPos;
+  private origLayerCount = BLANK_DOC.origLayerCount;
+  private layerInsertPos = BLANK_DOC.layerInsertPos;
+  private defCountPos = BLANK_DOC.defCountPos;
+  private origDefCount = BLANK_DOC.origDefCount;
+  private rootCountPos = BLANK_DOC.rootCountPos;
+  private origRootCount = BLANK_DOC.origRootCount;
+  private tailPos = BLANK_DOC.tailPos;
+  private scaffoldNextSlot = BLANK_DOC.scaffoldNextSlot;
+  private scaffoldClassSlot: Record<string, number> = { ...BLANK_DOC.scaffoldClassSlot };
 
   private materialWriter: ArchiveWriter;
   /** Every material registered so far, by name - populated by
    * addMaterial/addTextureMaterial as a side effect. */
   readonly materialsByName = new Map<string, number>();
+  /** @internal */
+  readonly _appliedSizes = new Map<number, [number, number]>();
   private materialCount = 0;
 
-  private layerWriterBase = LAYER_WRITER_BASE;
+  private layerWriterBase = BLANK_DOC.layerWriterBaseSlot;
   private layerWriter: ArchiveWriter | null = null;
   private layerWriterStart: number | null = null;
   /** Every layer registered so far, by name - populated by addLayer. */
@@ -1901,22 +2385,21 @@ export class SkpBuilder {
   private edgeRegistry = new Map<string, [number, number]>();
   private newEntityCount = 0;
   private faceCount = 0;
+  private documentOptions: NormalizedDocumentOptions | null = null;
+  private modelGuid: number[] | null = null;
 
-  /** First persistent id this builder hands out: one past the scaffold's own counter. */
+  /** First persistent id this builder hands out: the blank document's initial counter. */
   private pidStart: number;
 
   constructor() {
-    this.data = loadScaffold();
+    this.data = BLANK_DOC.data;
     // Materials always start allocating at `base`, the same slot the
     // (possibly absent) material section would have occupied.
     //
     // Persistent IDs run in ONE sequence across every section of the file,
-    // continuing from the scaffold's own counter (a u32 at PID_COUNTER_POS).
-    // Each section's writer used to start at 1 again, so a definition, a root
-    // instance and a material could all carry pid 1: SketchUp loads such a
-    // file, renumbers the duplicates, and then cannot SAVE it (SketchUp for
-    // Web: "Save Failed") once ids above the header counter are in use.
-    this.pidStart = readU32(this.data, PID_COUNTER_POS) + 1;
+    // continuing from the blank document's initial counter (a u64 at
+    // PID_COUNTER_POS).
+    this.pidStart = readU64(this.data, PID_COUNTER_POS);
     this.materialWriter = new ArchiveWriter(this.base, {}, this.pidStart);
   }
 
@@ -1925,6 +2408,39 @@ export class SkpBuilder {
    * one stopped. */
   private nextPid(): number {
     return (this.geometryWriter ?? this.definitionWriterInstance ?? this.layerWriter ?? this.materialWriter).nextPid;
+  }
+
+  /** Set decimal display units and working/saved style values without scaling geometry. */
+  setDocumentOptions(options: DocumentOptions): void {
+    const lengthUnit = options.lengthUnit ?? 0;
+    const lengthPrecision = options.lengthPrecision ?? 3;
+    if (
+      !Number.isInteger(lengthUnit) ||
+      lengthUnit < 0 ||
+      lengthUnit > 5 ||
+      !Number.isInteger(lengthPrecision) ||
+      lengthPrecision < 0 ||
+      lengthPrecision > 6
+    ) {
+      throw new SkpWriteError('invalid decimal display units or precision');
+    }
+    const styleItems = new Map<number, number>();
+    if (options.styleItems instanceof Map) {
+      for (const [k, v] of options.styleItems.entries()) {
+        if (!Number.isFinite(v) || v < -2147483648.0 || v > 4294967295.0) {
+          throw new SkpWriteError('style scalar is out of range');
+        }
+        styleItems.set(Math.trunc(k), v);
+      }
+    } else if (options.styleItems !== undefined) {
+      for (const [k, v] of Object.entries(options.styleItems)) {
+        if (!Number.isFinite(v) || v < -2147483648.0 || v > 4294967295.0) {
+          throw new SkpWriteError('style scalar is out of range');
+        }
+        styleItems.set(Number(k), v);
+      }
+    }
+    this.documentOptions = { lengthUnit, lengthPrecision, styleItems };
   }
 
   addMaterial(name: string, rgba: readonly number[], opacity?: number): number {
@@ -1983,6 +2499,7 @@ export class SkpBuilder {
       name, imageBytes, texturePath, subtype, appliedHeight, appliedWidth, opacity
     );
     this.materialsByName.set(name, slot);
+    this._appliedSizes.set(slot, [appliedWidth ?? 1.0, appliedHeight ?? 1.0]);
     this.materialCount += 1;
     return slot;
   }
@@ -2060,9 +2577,17 @@ export class SkpBuilder {
     return this.materialShiftedClassSlot();
   }
 
+  /** Set the file/model UUID (also its identity when imported as a component).
+   * Accepts 32 hex digits or 8-4-4-4-12, case-insensitive; invalid values throw
+   * SkpWriteError; empty generates a new UUID. */
+  setGuid(guid: string): void {
+    this.modelGuid = archiveUuid(guid);
+  }
+
   private startDefinition(
     name: string, caller: string, groupPlacement?: GroupPlacement,
-    attributeDicts: ReadonlyArray<[string, AttributeDict]> = []
+    attributeDicts: ReadonlyArray<[string, AttributeDict]> = [],
+    guidBytes?: number[]
   ): ComponentDefinitionBuilder {
     if (this.geometryWriter !== null) {
       throw new SkpWriteError(`${caller} must be called before any addFace/addInstance calls`);
@@ -2083,7 +2608,7 @@ export class SkpBuilder {
     }
     const [slot, countPatchPos] = this.definitionWriterInstance.writeDefinitionHeader(attributeDicts);
     this.definitionCount += 1;
-    const comp = new ComponentDefinitionBuilder(this, slot, name, countPatchPos, groupPlacement);
+    const comp = new ComponentDefinitionBuilder(this, slot, name, countPatchPos, groupPlacement, guidBytes);
     this.openDefinition = comp;
     return comp;
   }
@@ -2106,8 +2631,9 @@ export class SkpBuilder {
   addComponentDefinition(
     name: string, build: (def: ComponentDefinitionBuilder) => void, options: AddComponentDefinitionOptions = {}
   ): ComponentDefinitionBuilder {
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
-    const def = this.startDefinition(name, 'addComponentDefinition', undefined, attributeDicts);
+    const guidBytes = archiveUuid(options.guid);
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
+    const def = this.startDefinition(name, 'addComponentDefinition', undefined, attributeDicts, guidBytes);
     build(def);
     def._close();
     return def;
@@ -2127,7 +2653,7 @@ export class SkpBuilder {
     this._checkMaterialHandle(options.material, 'material');
     this._checkLayerHandle(options.layer);
     const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     const placement: GroupPlacement = [
       options.translation ?? [0, 0, 0], matrix3x3, options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false,
     ];
@@ -2159,8 +2685,8 @@ export class SkpBuilder {
       );
     }
     const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     this.ensureGeometryWriter();
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
     this.newEntityCount += (this.geometryWriter as ArchiveWriter).writeInstance(
       definition.slot, options.name ?? definition.name, options.translation ?? [0, 0, 0], matrix3x3,
       options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false
@@ -2274,14 +2800,16 @@ export class SkpBuilder {
     const pts = points.map(toPoint3);
     if (pts.length < 3) throw new SkpWriteError('a face needs at least 3 points');
     const holes = (options.holes ?? []).map((h) => h.map(toPoint3));
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
+    const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._appliedSizes.get(options.material) : undefined);
+    const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._appliedSizes.get(options.backMaterial) : undefined);
     this.ensureGeometryWriter();
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
     this.newEntityCount += writeFaceOrTriangulate({
       writer: this.geometryWriter as ArchiveWriter,
       points: pts, vertexSlots: this.vertexSlots, edgeRegistry: this.edgeRegistry,
       material: options.material ?? 0, layer: options.layer ?? 0, backMaterial: options.backMaterial ?? 0,
       hidden: options.hidden ?? false, softEdges: options.softEdges ?? false, smoothEdges: options.smoothEdges ?? false,
-      hiddenEdges: options.hiddenEdges ?? false, frontUv: options.frontUv, backUv: options.backUv,
+      hiddenEdges: options.hiddenEdges ?? false, frontUv, backUv,
       attributeDicts, autoTriangulate: options.autoTriangulate ?? false, holes,
     });
     this.faceCount += 1;
@@ -2299,17 +2827,19 @@ export class SkpBuilder {
     }
     const c = toPoint3(center);
     const n = normalize3(toPoint3(normal));
+    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
+    const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._appliedSizes.get(options.material) : undefined);
+    const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._appliedSizes.get(options.backMaterial) : undefined);
     this.ensureGeometryWriter();
     const [u, w] = circleBasis(n);
     const xaxis: Point3 = [radius * u[0], radius * u[1], radius * u[2]];
     const curveParams: CurveParams = { center: c, normal: n, xaxis, startAngle: 0, endAngle: 2 * Math.PI, radius, numSegments };
     const points = circlePoints(c, radius, numSegments, u, w);
-    const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes');
     this.newEntityCount += (this.geometryWriter as ArchiveWriter).writeFace(
       points, this.vertexSlots, this.edgeRegistry,
       options.material ?? 0, options.layer ?? 0, options.backMaterial ?? 0,
       options.hidden ?? false, false, false, false,
-      options.frontUv, options.backUv, attributeDicts, curveParams
+      frontUv, backUv, attributeDicts, curveParams
     );
     this.faceCount += 1;
   }
@@ -2353,23 +2883,65 @@ export class SkpBuilder {
   }
 
   /** Add a FREE linear dimension between two explicit points (inches,
-   * world space). `offset` is the dimension line's offset from the
-   * measured segment, in inches (signed). See ArchiveWriter.writeDimension
-   * for the record's ground truth. */
-  addDimension(p1: Point3, p2: Point3, offset = 10.0): void {
-    this.ensureGeometryWriter();
-    (this.geometryWriter as ArchiveWriter).writeDimension(toPoint3(p1), toPoint3(p2), offset);
+   * world space). `offset` is either a signed scalar distance in inches or
+   * a 3D offset vector whose component perpendicular to `p1 -> p2`
+   * determines the plane and side of the dimension line. See
+   * ArchiveWriter.writeDimension for the record's ground truth. */
+  addDimension(p1: Point3, p2: Point3, offset?: number, options?: DimensionOptions): void;
+  addDimension(p1: Point3, p2: Point3, offsetVector: Point3, options?: DimensionOptions): void;
+  addDimension(
+    p1: Point3,
+    p2: Point3,
+    offsetOrVector: number | Point3 = 10.0,
+    options: DimensionOptions = {}
+  ): void {
+    this._checkLayerHandle(options.layer);
+    const a = toPoint3(p1);
+    const b = toPoint3(p2);
+    if (typeof offsetOrVector === 'number') {
+      for (let i = 0; i < 3; i++) {
+        if (!Number.isFinite(a[i]) || !Number.isFinite(b[i]) || !Number.isFinite(offsetOrVector)) {
+          throw new SkpWriteError('addDimension coordinates must be finite');
+        }
+      }
+      if (a[0] === b[0] && a[1] === b[1] && a[2] === b[2]) {
+        throw new SkpWriteError('addDimension endpoints coincide');
+      }
+      this.ensureGeometryWriter();
+      (this.geometryWriter as ArchiveWriter).writeDimension(a, b, offsetOrVector, undefined, options);
+    } else {
+      const ov = toPoint3(offsetOrVector);
+      for (let i = 0; i < 3; i++) {
+        if (!Number.isFinite(a[i]) || !Number.isFinite(b[i]) || !Number.isFinite(ov[i])) {
+          throw new SkpWriteError('addDimension coordinates must be finite');
+        }
+      }
+      if (a[0] === b[0] && a[1] === b[1] && a[2] === b[2]) {
+        throw new SkpWriteError('addDimension endpoints coincide');
+      }
+      const length = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      if (!Number.isFinite(length) || length === 0) {
+        throw new SkpWriteError('addDimension segment length must be finite and nonzero');
+      }
+      this.ensureGeometryWriter();
+      (this.geometryWriter as ArchiveWriter).writeDimension(a, b, 0.0, ov, options);
+    }
     this.newEntityCount += 1;
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
   }
 
-  /** Add a leader text (SketchUp's Text tool) anchored at `point` (inches,
-   * world space), with the label floating at `point + leader` and a
-   * leader line joining them. See ArchiveWriter.writeText for the
-   * record's ground truth. */
-  addText(text: string, point: Point3, leader: Point3 = [15.0, 15.0, 15.0]): void {
+  /** Add a leader or screen text anchored at `point` (inches, world space),
+   * with the label floating at `point + leader` and a leader line joining them. */
+  addText(
+    text: string,
+    point: Point3,
+    leader: Point3 = [15.0, 15.0, 15.0],
+    options: TextOptions = {}
+  ): void {
+    this._checkLayerHandle(options.layer);
+    prepareText(text, point, leader, options);
     this.ensureGeometryWriter();
-    (this.geometryWriter as ArchiveWriter).writeText(text, toPoint3(point), toPoint3(leader));
+    (this.geometryWriter as ArchiveWriter).writeText(text, point, leader, options);
     this.newEntityCount += 1;
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
   }
@@ -2380,12 +2952,19 @@ export class SkpBuilder {
    * unbounded guide line through `point`, matching
    * `Entities#add_cline(point, vector)`). See
    * ArchiveWriter.writeConstructionLine for the record's ground truth. */
-  addConstructionLine(point: Point3, options: { point2?: Point3; direction?: Point3 } = {}): void {
+  addConstructionLine(point: Point3, options: AddConstructionLineOptions = {}): void {
+    this._checkLayerHandle(options.layer);
+    const p = toPoint3(point);
+    const p2 = options.point2 !== undefined ? toPoint3(options.point2) : undefined;
+    const dir = options.direction !== undefined ? toPoint3(options.direction) : undefined;
+    resolveConstructionLineParams(p, p2, dir);
     this.ensureGeometryWriter();
     (this.geometryWriter as ArchiveWriter).writeConstructionLine(
-      toPoint3(point),
-      options.point2 !== undefined ? toPoint3(options.point2) : undefined,
-      options.direction !== undefined ? toPoint3(options.direction) : undefined
+      p,
+      p2,
+      dir,
+      options.layer ?? 0,
+      options.hidden ?? false
     );
     this.newEntityCount += 1;
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
@@ -2394,9 +2973,15 @@ export class SkpBuilder {
   /** Add a construction/guide point (SketchUp's Construction Point tool)
    * at `position` (inches, world space). See
    * ArchiveWriter.writeConstructionPoint for the record's ground truth. */
-  addConstructionPoint(position: Point3): void {
+  addConstructionPoint(position: Point3, options: GuideOptions = {}): void {
+    this._checkLayerHandle(options.layer);
+    const pos = finitePoint3(position, 'addConstructionPoint');
     this.ensureGeometryWriter();
-    (this.geometryWriter as ArchiveWriter).writeConstructionPoint(toPoint3(position));
+    (this.geometryWriter as ArchiveWriter).writeConstructionPoint(
+      pos,
+      options.layer ?? 0,
+      options.hidden ?? false
+    );
     this.newEntityCount += 1;
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
   }
@@ -2443,10 +3028,15 @@ export class SkpBuilder {
     // Real SketchUp overwrites them in place rather than growing the
     // file by 4 extra bytes here.
     const prefix = Array.from(this.data.subarray(0, this.materialInsertPos - 4));
-    // The model's pid counter: the last pid handed out, in every section. A
-    // 32-bit field, so a model with more than 65 535 entities keeps a truthful
-    // counter.
-    writeU32At(prefix, PID_COUNTER_POS, this.nextPid() - 1);
+    if (this.modelGuid !== null) {
+      for (let i = 0; i < 16; i++) prefix[BLANK_DOC.modelGuidOffset + i] = this.modelGuid[i];
+    }
+    if (this.documentOptions !== null) {
+      patchDocumentPrefix(prefix, this.documentOptions);
+    }
+    // The model's 64-bit next-persistent-ID counter: the next unused pid
+    // after every section has allocated its entities.
+    writeU64At(prefix, PID_COUNTER_POS, this.nextPid());
     for (let i = 0; i < ISO_CAMERA_PREFIX_PATCH.length; i++) {
       prefix[ISO_CAMERA_PREFIX_OFFSET + i] = ISO_CAMERA_PREFIX_PATCH[i];
     }
@@ -2482,6 +3072,10 @@ export class SkpBuilder {
     out.push((this.geometryWriter as ArchiveWriter).bytes.view());
 
     const tail = Array.from(this.data.subarray(this.tailPos));
+    if (this.documentOptions !== null) {
+      patchStyleItems(tail, BLANK_DOC.savedStyleItemsTailRel, this.documentOptions);
+      patchStyleItems(tail, BLANK_DOC.workingStyleItemsTailRel, this.documentOptions);
+    }
     const totalTailShift = materialShift + layerShift + definitionShift + geometryShift;
     // TAIL_REF_POSITIONS and ISO_CAMERA_TAIL_PATCHES's positions both
     // index into this same tail buffer. A ref-shift that widens to the
@@ -2520,7 +3114,7 @@ export class SkpBuilder {
     if (typeof process === 'undefined' || !process.versions || !process.versions.node) {
       throw new Error('SkpBuilder.save is only supported in Node.js environments - use toBytes() elsewhere');
     }
-    const fs = require('fs');
+    const fs = nodeFs();
     fs.writeFileSync(path, Buffer.from(this.toBytes()));
   }
 

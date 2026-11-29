@@ -17,11 +17,24 @@ namespace OpenSkp
     /// scale placements correct without a per-instance normal copy.</summary>
     public sealed class LocalPrimitive
     {
+        /// <summary>Flat <c>[x, y, z, ...]</c> vertex positions in definition-local metres (glTF Y-up).</summary>
         public float[] Positions { get; set; } = Array.Empty<float>();
+        /// <summary>Flat <c>[nx, ny, nz, ...]</c> local vertex normals matching <see cref="Positions"/> 1:1.</summary>
         public float[] Normals { get; set; } = Array.Empty<float>();
+        /// <summary>Flat <c>[u, v, ...]</c> texture coordinates matching <see cref="Positions"/> 1:1.</summary>
         public float[] Uvs { get; set; } = Array.Empty<float>();
+        /// <summary>Triangle vertex indices into <see cref="Positions"/>/<see cref="Normals"/>/<see cref="Uvs"/> (3 per triangle).</summary>
         public uint[] Indices { get; set; } = Array.Empty<uint>();
+
+        /// <summary>Triangle offsets for separately emitted back sides.</summary>
+        public uint[] BackTriangles { get; set; } = Array.Empty<uint>();
+
+        /// <summary>Index into <see cref="InstancedScene.GltfMaterials"/> for this primitive's resolved material.</summary>
         public int MaterialIndex { get; set; }
+
+        /// <summary>The back copies of faces with no paint on either side; see
+        /// <see cref="GlbPrimitive.UnpaintedBack"/>.</summary>
+        public bool UnpaintedBack { get; set; }
     }
 
     /// <summary>A definition's geometry, resolved for one specific
@@ -33,11 +46,44 @@ namespace OpenSkp
     /// therefore needs a separate variant - see <see cref="VariantKey"/>.</summary>
     public sealed class InstancedMeshResource
     {
+        /// <summary>Stable resource identifier (for example <c>"mesh_0"</c>) referenced by <see cref="InstancedNode.MeshResourceId"/>.</summary>
         public string Id { get; set; } = "";
+        /// <summary>Source SketchUp definition entity ID, or <c>null</c> for root-level geometry.</summary>
         public long? DefinitionId { get; set; }
+        /// <summary>Name of the source component or group definition.</summary>
         public string DefinitionName { get; set; } = "";
+        /// <summary>Key describing the inherited material/layer/style context that produced this variant.</summary>
         public string VariantKey { get; set; } = "";
+        /// <summary>Definition-local triangulated primitives grouped by resolved material.</summary>
         public List<LocalPrimitive> Primitives { get; set; } = new List<LocalPrimitive>();
+    }
+
+    /// <summary>One loose-edge run in definition-local space (metres, glTF Y-up).</summary>
+    public sealed class LocalCurve
+    {
+        /// <summary>Ordered definition-local polyline vertices in metres on glTF's Y-up axes.</summary>
+        public List<(double X, double Y, double Z)> PointsM { get; set; } = new List<(double X, double Y, double Z)>();
+        /// <summary>Whether the curve run forms a closed loop.</summary>
+        public bool Closed { get; set; }
+        /// <summary>Explicit layer/tag name assigned to the curve's edges, or <c>""</c> to inherit the placement's layer.</summary>
+        public string Layer { get; set; } = "";
+        /// <summary>Analytic circular arc segmentation when the run is a whole circular arc, or <c>null</c>.</summary>
+        public CurveArc? Arc { get; set; }
+    }
+
+    /// <summary>A definition's loose edges, ready to be referenced by any
+    /// number of <see cref="InstancedNode"/>s - the loose-edge counterpart of
+    /// <see cref="InstancedMeshResource"/>.</summary>
+    public sealed class InstancedCurveResource
+    {
+        /// <summary>Stable curve-resource identifier referenced by <see cref="InstancedNode.CurveResourceId"/>.</summary>
+        public string Id { get; set; } = "";
+        /// <summary>Source SketchUp definition entity ID, or <c>null</c> for root-level loose edges.</summary>
+        public long? DefinitionId { get; set; }
+        /// <summary>Name of the source component or group definition.</summary>
+        public string DefinitionName { get; set; } = "";
+        /// <summary>Definition-local loose-edge runs belonging to this resource.</summary>
+        public List<LocalCurve> Curves { get; set; } = new List<LocalCurve>();
     }
 
     /// <summary>One placed node in the instanced scene graph.
@@ -47,6 +93,7 @@ namespace OpenSkp
     /// having been baked into vertex data.</summary>
     public sealed class InstancedNode
     {
+        /// <summary>Resolved display name for this placed node.</summary>
         public string Name { get; set; } = "";
 
         /// <summary>Whether <see cref="Name"/> is a synthetic fallback
@@ -58,7 +105,9 @@ namespace OpenSkp
         /// real data. Mirrors Python's/C++'s own field of the same name.</summary>
         public bool NameIsGenerated { get; set; }
 
+        /// <summary>Name of the source component or group definition.</summary>
         public string DefinitionName { get; set; } = "";
+        /// <summary>Effective SketchUp layer/tag name resolved down the placement chain.</summary>
         public string Layer { get; set; } = "";
 
         /// <summary>This node's transform RELATIVE TO ITS PARENT, as a
@@ -67,7 +116,9 @@ namespace OpenSkp
         /// identity.</summary>
         public double[] Matrix { get; set; } = InstancedSceneBuilder.IdentityGltf;
 
+        /// <summary>Absolute world-space origin in millimetres on SketchUp's Z-up axes, matching <see cref="InstanceNode.PositionMm"/>.</summary>
         public (double X, double Y, double Z) PositionMm { get; set; }
+        /// <summary>Dynamic Component key/value properties (<c>dynamic_attributes</c>) on this placement.</summary>
         public Dictionary<string, string> Properties { get; set; } = new Dictionary<string, string>();
 
         /// <summary>See Scene.cs's InstanceNode.AttributeDictionaries -
@@ -84,7 +135,19 @@ namespace OpenSkp
         /// same synthetic-fallback treatment as a missing one.</summary>
         public string Guid { get; set; } = "";
 
+        /// <summary>Whether the instance itself is hidden (SketchUp's "Hide"
+        /// on this placement, not a layer/tag visibility toggle) - the same
+        /// flag <see cref="Instance.Hidden"/> reports. <c>false</c> for the
+        /// root; <c>null</c> when unset or on a scene read back with
+        /// <c>FromFragments</c>, whose format carries no per-instance
+        /// visibility.</summary>
+        public bool? Hidden { get; set; }
+
+        /// <summary>ID of the <see cref="InstancedMeshResource"/> placed by this node, or <c>null</c> when it places no faces.</summary>
         public string? MeshResourceId { get; set; }
+        /// <summary>ID of the <see cref="InstancedCurveResource"/> placed by this node, or <c>null</c> when it places no loose edges.</summary>
+        public string? CurveResourceId { get; set; }
+        /// <summary>Child nodes nested inside this placement.</summary>
         public List<InstancedNode> Children { get; set; } = new List<InstancedNode>();
     }
 
@@ -92,18 +155,28 @@ namespace OpenSkp
     /// Y-up.</summary>
     public sealed class SceneBounds
     {
+        /// <summary>Minimum corner <c>(X, Y, Z)</c> in metres (glTF Y-up).</summary>
         public (double X, double Y, double Z) Min { get; set; }
+        /// <summary>Maximum corner <c>(X, Y, Z)</c> in metres (glTF Y-up).</summary>
         public (double X, double Y, double Z) Max { get; set; }
+        /// <summary>Extent <c>Max - Min</c> in metres along each axis.</summary>
         public (double X, double Y, double Z) Size { get; set; }
+        /// <summary>Midpoint <c>(Min + Max) / 2</c> in metres.</summary>
         public (double X, double Y, double Z) Center { get; set; }
     }
 
     /// <summary>The result of <see cref="InstancedSceneBuilder.Build"/>.</summary>
     public sealed class InstancedScene
     {
+        /// <summary>Placed axis-aligned scene bounds in metres (Y-up), or <c>null</c> when the scene has no geometry.</summary>
         public SceneBounds? Bounds { get; set; }
+        /// <summary>Root node of the instanced scene graph.</summary>
         public InstancedNode SceneHierarchy { get; set; } = new InstancedNode();
+        /// <summary>Deduplicated definition-local triangulated mesh resources.</summary>
         public List<InstancedMeshResource> MeshResources { get; set; } = new List<InstancedMeshResource>();
+        /// <summary>Deduplicated definition-local loose-edge curve resources.</summary>
+        public List<InstancedCurveResource> CurveResources { get; set; } = new List<InstancedCurveResource>();
+        /// <summary>glTF PBR material definitions indexed by <see cref="LocalPrimitive.MaterialIndex"/>.</summary>
         public List<object> GltfMaterials { get; set; } = new List<object>();
 
         /// <summary>Distinct texture images the placed materials use,
@@ -116,6 +189,18 @@ namespace OpenSkp
         /// the raw parse. Mirrors Python's/C++'s own field of the same
         /// name.</summary>
         public Dictionary<string, bool> LayerHidden { get; set; } = new Dictionary<string, bool>();
+
+        /// <summary>Number of top-level entities dropped when a classic
+        /// (pre-2021) root entity walk stopped early (0 for complete classic
+        /// files, VFF files, and scenes read back from .frag).</summary>
+        public int UnreadRootEntities { get; set; }
+
+        /// <summary>Saved scenes (SketchUp's "Scenes" tabs), identical to
+        /// <see cref="SkpModel.Pages"/>. Camera Eye/Target/Up and OrthoHeight
+        /// stay in SketchUp's native Z-up frame and inches (unlike
+        /// MeshResources and node matrices, which are Y-up metres). Empty on
+        /// scenes read back from .frag.</summary>
+        public List<Page> Pages { get; set; } = new List<Page>();
     }
 
     /// <summary>Builds the placed scene graph with SketchUp's
@@ -220,29 +305,27 @@ namespace OpenSkp
             (int R, int G, int B) GetLayerColor(string name) =>
                 layerColors.TryGetValue(name, out var c) ? c : (136, 136, 136);
 
+            var styleColors = FaceGroups.UnpaintedStyleColors(parsed, options?.UnpaintedFaces);
+
             var textures = new List<SceneTexture>();
-            var textureIndexByKey = new Dictionary<string, int>();
+            var textureIndexFor = FaceGroups.CreateTextureIndexFor(textures, options);
 
-            int? TextureIndexFor(Geometry.RawTexture? tex)
-            {
-                if (tex?.Data == null || tex.Data.Length == 0) return null;
-                var mimeType = SniffImageMime(tex.Data);
-                if (mimeType == null) return null;
-                var head = BitConverter.ToString(tex.Data, 0, Math.Min(16, tex.Data.Length));
-                var key = $"{tex.Data.Length}:{head}";
-                if (textureIndexByKey.TryGetValue(key, out var hit)) return hit;
-                var idx = textures.Count;
-                textures.Add(new SceneTexture { Data = tex.Data, MimeType = mimeType, Filename = tex.Filename });
-                textureIndexByKey[key] = idx;
-                return idx;
-            }
-
-            var colorToMaterialIndex = new Dictionary<((int, int, int) Color, bool DoubleSided, int? TextureIndex, double Transparency), int>();
+            var colorToMaterialIndex = new Dictionary<((int, int, int) Color, bool DoubleSided, int? TextureIndex, double Transparency, bool Colorized, int ColorizeType, string MaterialName), int>();
             var gltfMaterials = new List<object>();
 
-            int GetMaterialIndex((int R, int G, int B) color, bool doubleSided, int? textureIndex, double transparency = 1.0)
+            int GetMaterialIndex(
+                (int R, int G, int B) color,
+                bool doubleSided,
+                int? textureIndex,
+                double transparency = 1.0,
+                bool colorized = false,
+                int colorizeType = 0,
+                string? materialName = null)
             {
-                var key = (color, doubleSided, textureIndex, transparency);
+                bool effectiveColorized = colorized && textureIndex.HasValue;
+                int effectiveColorizeType = effectiveColorized ? colorizeType : 0;
+                string matNameKey = !string.IsNullOrEmpty(materialName) ? materialName! : "";
+                var key = (color, doubleSided, textureIndex, transparency, effectiveColorized, effectiveColorizeType, matNameKey);
                 if (colorToMaterialIndex.TryGetValue(key, out var existing)) return existing;
                 int idx = gltfMaterials.Count;
                 var pbr = new Dictionary<string, object>
@@ -256,6 +339,21 @@ namespace OpenSkp
                     pbr["baseColorTexture"] = new Dictionary<string, object> { ["index"] = textureIndex.Value };
                 }
                 var material = new Dictionary<string, object> { ["pbrMetallicRoughness"] = pbr };
+                if (matNameKey.Length > 0)
+                {
+                    material["name"] = matNameKey;
+                }
+                if (effectiveColorized)
+                {
+                    material["extras"] = new Dictionary<string, object>
+                    {
+                        ["sketchup"] = new Dictionary<string, object>
+                        {
+                            ["colorized"] = true,
+                            ["colorize_type"] = effectiveColorizeType,
+                        },
+                    };
+                }
                 if (doubleSided) material["doubleSided"] = true;
                 // See Scene.cs's GetMaterialIndex for why: BLEND for
                 // genuinely translucent materials, MASK (safe no-op on an
@@ -287,33 +385,194 @@ namespace OpenSkp
 
             var meshResources = new List<InstancedMeshResource>();
             var resourceIdByKey = new Dictionary<string, string>();
+            var byteContentKey = FaceGroups.CreateByteContentKeyer();
+            var curveResources = new List<InstancedCurveResource>();
+            var curveResourceIdByKey = new Dictionary<string, string?>();
+            var preparedCurvesCache = new Dictionary<long, PreparedDefCurves>();
+            bool includeCurveSets = options?.IncludeCurveSets ?? true;
+            (int R, int G, int B)? ResolveFaceTagColor(long? layerId)
+            {
+                if (layerId is long lid && lid != 0 && layerIdToName.TryGetValue(lid, out var fname) &&
+                    !string.IsNullOrEmpty(fname) && fname != "Layer0")
+                {
+                    return GetLayerColor(fname);
+                }
+                return null;
+            }
+
+            var faceLayerCache = new Dictionary<long, (string? UniformLayer, bool HasUntaggedFace)>();
+            (string? UniformLayer, bool HasUntaggedFace) GetFaceLayerSummary(long? defId, GeometryBuilder builder)
+            {
+                long key = defId ?? -1L;
+                if (faceLayerCache.TryGetValue(key, out var hit)) return hit;
+                hit = Geometry.SummarizeFaceLayers(builder, layerIdToName);
+                faceLayerCache[key] = hit;
+                return hit;
+            }
+
+            string? CurveResourceForBuilder(GeometryBuilder builder, string defName, long? defId, string layer)
+            {
+                if (!includeCurveSets)
+                {
+                    return null;
+                }
+                string effectiveLayer = layer == "Layer0"
+                    ? (GetFaceLayerSummary(defId, builder).UniformLayer ?? layer)
+                    : layer;
+                string key = $"{(defId.HasValue ? defId.Value.ToString() : "ROOT")}|{effectiveLayer}";
+                if (curveResourceIdByKey.TryGetValue(key, out var hit))
+                {
+                    return hit;
+                }
+
+                long prepKey = defId ?? -1L;
+                if (!preparedCurvesCache.TryGetValue(prepKey, out var prepared))
+                {
+                    prepared = Curves.PrepareDefinitionCurves(builder, layerIdToName);
+                    preparedCurvesCache[prepKey] = prepared;
+                }
+                if (prepared.Runs.Count == 0)
+                {
+                    curveResourceIdByKey[key] = null;
+                    return null;
+                }
+
+                var localCurves = new List<LocalCurve>(prepared.Runs.Count);
+                foreach (var run in prepared.Runs)
+                {
+                    var pts = new List<(double X, double Y, double Z)>(run.LocalVerts.Count);
+                    foreach (var v in run.LocalVerts)
+                    {
+                        pts.Add((
+                            Curves.Round6(v.X * Curves.InchesToM),
+                            Curves.Round6(v.Z * Curves.InchesToM),
+                            Curves.Round6(-v.Y * Curves.InchesToM)));
+                    }
+
+                    string runLayer = run.ExplicitLayer ?? effectiveLayer;
+                    localCurves.Add(new LocalCurve
+                    {
+                        PointsM = pts,
+                        Closed = run.Closed,
+                        Layer = runLayer,
+                        Arc = Curves.SolveRunArc(builder, run.EdgeIds, null, pts, run.Closed, prepared.CurveEdgeCounts),
+                    });
+                }
+                if (localCurves.Count == 0)
+                {
+                    curveResourceIdByKey[key] = null;
+                    return null;
+                }
+
+                string id = $"curve_{curveResources.Count}";
+                curveResources.Add(new InstancedCurveResource
+                {
+                    Id = id,
+                    DefinitionId = defId,
+                    DefinitionName = defName ?? "",
+                    Curves = localCurves,
+                });
+                curveResourceIdByKey[key] = id;
+                return id;
+            }
+
+            string? CurveResourceFor(long defId, string layer)
+            {
+                if (!defsDict.TryGetValue(defId, out var d))
+                {
+                    return null;
+                }
+                return CurveResourceForBuilder(d.Builder, d.Name ?? "", defId, layer);
+            }
 
             // Identity of a mesh resource: (definition, effective fallback
-            // color) - the ONLY inputs that can change what
-            // FaceGroups.BuildLocalFaceGroups produces for this definition,
-            // since (faithfully to the baked path this was extracted from -
-            // see FaceGroups.cs's own docs) it resolves each face's
-            // material from the face's OWN material id only, never from an
-            // instance's painted material. Caching on the definition id
-            // alone would still be wrong: the same definition renders a
-            // different fallback color depending on the layer/paint
-            // context it's placed in, and merging those would silently
-            // repaint geometry.
+            // color, inherited material name/opacity/colorize/texture+tile) -
+            // every input that can change what FaceGroups.BuildLocalFaceGroups
+            // produces for this definition, including inherited texture image
+            // content and tile scale on unpainted faces.
             string? MeshResourceForBuilder(
                 GeometryBuilder builder, string defName, long? defId,
-                (int R, int G, int B)? inheritedColor, string layer)
+                (int R, int G, int B)? inheritedColor, string layer,
+                Geometry.RawMaterial? inheritedMaterial = null)
             {
                 if (builder.Faces.Count == 0) return null;
 
-                var fallbackColor = inheritedColor ?? GetLayerColor(layer);
-                var key = $"{(defId.HasValue ? defId.Value.ToString() : "ROOT")}|{fallbackColor.R},{fallbackColor.G},{fallbackColor.B}";
+                (int R, int G, int B) fallbackColor, fallbackBackColor;
+                Func<long?, (int R, int G, int B)?>? faceTagColor = null;
+                string colorPart;
+                if (inheritedColor.HasValue)
+                {
+                    fallbackColor = fallbackBackColor = inheritedColor.Value;
+                    colorPart = $"{fallbackColor.R},{fallbackColor.G},{fallbackColor.B}";
+                }
+                else if (styleColors.HasValue)
+                {
+                    (fallbackColor, fallbackBackColor) = styleColors.Value;
+                    colorPart = $"{fallbackColor.R},{fallbackColor.G},{fallbackColor.B}";
+                }
+                else
+                {
+                    var summary = GetFaceLayerSummary(defId, builder);
+                    string colorLayer = summary.UniformLayer ?? layer;
+                    fallbackColor = fallbackBackColor = GetLayerColor(colorLayer);
+                    if (inheritedMaterial == null)
+                    {
+                        faceTagColor = ResolveFaceTagColor;
+                    }
+                    colorPart = (summary.HasUntaggedFace || summary.UniformLayer != null || inheritedMaterial != null)
+                        ? $"{fallbackColor.R},{fallbackColor.G},{fallbackColor.B}"
+                        : "tags";
+                }
+                string matPart = "";
+                if (inheritedMaterial != null)
+                {
+                    var tex = inheritedMaterial.Texture;
+                    string texPart;
+                    if (tex != null)
+                    {
+                        string dataKey = tex.Data != null && tex.Data.Length > 0
+                            ? byteContentKey(tex.Data).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            : "-";
+                        double tileW = tex.XScale > 1e-9 ? tex.XScale : 1.0;
+                        double tileH = tex.YScale > 1e-9 ? tex.YScale : 1.0;
+                        texPart = string.Format(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            "{0}:{1:R}x{2:R}",
+                            dataKey, tileW, tileH);
+                    }
+                    else
+                    {
+                        texPart = "-";
+                    }
+                    matPart = string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "|{0}:{1:R}:{2}:{3}:{4}",
+                        inheritedMaterial.Name,
+                        FaceGroups.ResolveTransparency(inheritedMaterial),
+                        inheritedMaterial.Colorized ? 1 : 0,
+                        inheritedMaterial.ColorizeType,
+                        texPart);
+                }
+                var key = $"{(defId.HasValue ? defId.Value.ToString() : "ROOT")}|{colorPart}{matPart}";
+                if (fallbackBackColor != fallbackColor)
+                {
+                    key += $"/{fallbackBackColor.R},{fallbackBackColor.G},{fallbackBackColor.B}";
+                }
                 if (resourceIdByKey.TryGetValue(key, out var hit)) return hit;
 
                 var faceGroups = FaceGroups.BuildLocalFaceGroups(builder, new FaceGroups.Context
                 {
-                    ResolveMaterial = ResolveMaterial,
-                    TextureIndexFor = TextureIndexFor,
+                    ResolveMaterial = matId =>
+                    {
+                        var resolved = ResolveMaterial(matId);
+                        return resolved.Mat != null || inheritedMaterial == null
+                            ? resolved
+                            : (inheritedMaterial, (inheritedMaterial.R, inheritedMaterial.G, inheritedMaterial.B));
+                    },
+                    TextureIndexFor = textureIndexFor,
                     FallbackColor = fallbackColor,
+                    FallbackBackColor = fallbackBackColor,
+                    FaceTagColor = faceTagColor,
                     DefinitionId = defId,
                 });
 
@@ -380,7 +639,16 @@ namespace OpenSkp
                         Normals = normals,
                         Uvs = uvs,
                         Indices = indices,
-                        MaterialIndex = GetMaterialIndex(color, group.DoubleSided, texIndex, group.Transparency),
+                        BackTriangles = group.BackTriangles.Count == 0 ? Array.Empty<uint>() : group.BackTriangles.ToArray(),
+                        MaterialIndex = GetMaterialIndex(
+                            color,
+                            group.DoubleSided,
+                            texIndex,
+                            group.Transparency,
+                            group.Colorized,
+                            group.ColorizeType,
+                            group.MaterialName),
+                        UnpaintedBack = group.UnpaintedBack,
                     });
                 }
 
@@ -399,14 +667,15 @@ namespace OpenSkp
                 return resourceId;
             }
 
-            string? MeshResourceFor(long defId, (int R, int G, int B)? inheritedColor, string layer)
+            string? MeshResourceFor(long defId, (int R, int G, int B)? inheritedColor, string layer, Geometry.RawMaterial? inheritedMaterial = null)
             {
                 if (!defsDict.TryGetValue(defId, out var d)) return null;
-                return MeshResourceForBuilder(d.Builder, d.Name ?? "", defId, inheritedColor, layer);
+                return MeshResourceForBuilder(d.Builder, d.Name ?? "", defId, inheritedColor, layer, inheritedMaterial);
             }
 
             List<InstancedNode> Walk(
-                long defId, List<double> currentMatrix, string parentLayer, (int R, int G, int B)? inheritedColor)
+                long defId, List<double> currentMatrix, string parentLayer, (int R, int G, int B)? inheritedColor,
+                Geometry.RawMaterial? inheritedMaterial = null)
             {
                 if (!defsDict.TryGetValue(defId, out var d))
                 {
@@ -420,7 +689,7 @@ namespace OpenSkp
                 }
                 try
                 {
-                    return WalkBuilder(d.Builder, currentMatrix, parentLayer, inheritedColor);
+                    return WalkBuilder(d.Builder, currentMatrix, parentLayer, inheritedColor, inheritedMaterial);
                 }
                 finally
                 {
@@ -429,7 +698,8 @@ namespace OpenSkp
             }
 
             List<InstancedNode> WalkBuilder(
-                GeometryBuilder builder, List<double> currentMatrix, string parentLayer, (int R, int G, int B)? inheritedColor)
+                GeometryBuilder builder, List<double> currentMatrix, string parentLayer, (int R, int G, int B)? inheritedColor,
+                Geometry.RawMaterial? inheritedMaterial = null)
             {
                 var nodes = new List<InstancedNode>();
                 foreach (var inst in builder.Instances)
@@ -439,11 +709,26 @@ namespace OpenSkp
 
                     string lName = parentLayer;
                     (int R, int G, int B)? instColor = inheritedColor;
+                    Geometry.RawMaterial? instMaterial = inheritedMaterial;
                     var properties = inst.Properties != null
                         ? new Dictionary<string, string>(inst.Properties)
                         : new Dictionary<string, string>();
 
+                    // A classic (pre-2021) instance has no D007: its own tag
+                    // and paint were read with it.
+                    if (inst.LayerId is long ownLayerId && layerIdToName.TryGetValue(ownLayerId, out var ownLayerName))
+                    {
+                        lName = ownLayerName;
+                    }
+                    var (paintedMat, paintedColor) = ResolveMaterial(inst.MaterialId);
+                    if (paintedMat != null)
+                    {
+                        instColor = paintedColor;
+                        instMaterial = paintedMat;
+                    }
+
                     var d007 = inst.Children.FirstOrDefault(c => c.Tag == "D007");
+                    var rawAttrDicts = inst.AttributeDicts;
                     if (d007 != null)
                     {
                         var d207 = d007.Children.FirstOrDefault(c => c.Tag == "D207");
@@ -461,15 +746,29 @@ namespace OpenSkp
                             {
                                 var mat = materials.TryGetValue(matName, out var m1) ? m1
                                     : materialsByFolder.TryGetValue(matName, out var m2) ? m2 : null;
-                                if (mat != null) instColor = (mat.R, mat.G, mat.B);
+                                if (mat != null)
+                                {
+                                    instColor = (mat.R, mat.G, mat.B);
+                                    instMaterial = mat;
+                                }
                             }
                         }
                         try
                         {
-                            properties = Geometry.ExtractDynamicProperties(d007);
+                            rawAttrDicts ??= Geometry.ExtractAttributeDictionaries(d007);
+                            properties = new Dictionary<string, string>();
+                            if (rawAttrDicts.TryGetValue("dynamic_attributes", out var dynamicAttrs))
+                            {
+                                foreach (var entry in dynamicAttrs)
+                                {
+                                    properties[entry.Key] = Geometry.StringifyVffAttrValue(entry.Value);
+                                }
+                            }
                         }
                         catch (Exception e)
                         {
+                            properties = new Dictionary<string, string>();
+                            rawAttrDicts = null;
                             Observability.Log(
                                 options, SkpLogLevel.Debug,
                                 $"Failed to extract dynamic properties for instance {inst.Name} (refIdx={refIdx}): {e.Message}");
@@ -484,7 +783,7 @@ namespace OpenSkp
                     }
 
                     var children = refIdx.HasValue
-                        ? Walk(refIdx.Value, newMatrix, lName, instColor)
+                        ? Walk(refIdx.Value, newMatrix, lName, instColor, instMaterial)
                         : new List<InstancedNode>();
 
                     double itx = newMatrix.Count > 9 ? newMatrix[9] * InchesToMm : 0.0;
@@ -503,7 +802,7 @@ namespace OpenSkp
                     // file. Mirrors Python's/C++'s own instanced_scene name
                     // resolution exactly.
                     bool defNameIsReal = !string.IsNullOrEmpty(childDefName) && !Geometry.IsGenericDefinitionName(childDefName);
-                    string? nameOverride = Geometry.FindNameOverride(inst.AttributeDicts);
+                    string? nameOverride = Geometry.FindNameOverride(rawAttrDicts);
                     bool instNameNonEmpty = !string.IsNullOrEmpty(inst.Name);
                     string instName = instNameNonEmpty ? inst.Name! : (defNameIsReal ? childDefName : $"Component_{refIdx ?? 0}");
                     string displayName = nameOverride ?? instName;
@@ -517,9 +816,9 @@ namespace OpenSkp
                     // (and Python's own attribute_dictionaries) exactly
                     // (openskp#285).
                     var attributeDictionaries = new Dictionary<string, Dictionary<string, string>>();
-                    if (inst.AttributeDicts != null)
+                    if (rawAttrDicts != null)
                     {
-                        foreach (var kv in inst.AttributeDicts)
+                        foreach (var kv in rawAttrDicts)
                         {
                             if (kv.Key == "dynamic_attributes" || kv.Key == "SU_InstanceSet") continue;
                             var stringified = new Dictionary<string, string>();
@@ -528,18 +827,26 @@ namespace OpenSkp
                         }
                     }
 
+                    string nodeLayer = lName;
+                    if (lName == "Layer0" && children.Count == 0 && refIdx.HasValue && defsDict.TryGetValue(refIdx.Value, out var leafDef))
+                    {
+                        nodeLayer = GetFaceLayerSummary(refIdx.Value, leafDef.Builder).UniformLayer ?? lName;
+                    }
+
                     nodes.Add(new InstancedNode
                     {
                         Name = displayName,
                         NameIsGenerated = nameIsGenerated,
                         DefinitionName = childDefName,
-                        Layer = lName,
+                        Layer = nodeLayer,
                         Matrix = ToGltfMatrix(inst.Matrix),
                         PositionMm = (Math.Round(itx, 2), Math.Round(ity, 2), Math.Round(itz, 2)),
                         Properties = properties,
                         AttributeDictionaries = attributeDictionaries,
                         Guid = inst.RefGuid ?? "",
-                        MeshResourceId = refIdx.HasValue ? MeshResourceFor(refIdx.Value, instColor, lName) : null,
+                        Hidden = inst.Hidden,
+                        MeshResourceId = refIdx.HasValue ? MeshResourceFor(refIdx.Value, instColor, lName, instMaterial) : null,
+                        CurveResourceId = refIdx.HasValue ? CurveResourceFor(refIdx.Value, lName) : null,
                         Children = children,
                     });
                 }
@@ -553,6 +860,7 @@ namespace OpenSkp
             // component/group) is kept, as the baked path keeps it: it
             // becomes the root node's own mesh resource.
             var rootMeshResourceId = MeshResourceForBuilder(parsed.Root.Builder, "ROOT_MODEL", null, null, "Layer0");
+            var rootCurveResourceId = CurveResourceForBuilder(parsed.Root.Builder, "ROOT_MODEL", null, "Layer0");
 
             var sceneHierarchy = new InstancedNode
             {
@@ -562,7 +870,9 @@ namespace OpenSkp
                 Matrix = (double[])IdentityGltf.Clone(),
                 PositionMm = (0, 0, 0),
                 Properties = new Dictionary<string, string>(),
+                Hidden = false,
                 MeshResourceId = rootMeshResourceId,
+                CurveResourceId = rootCurveResourceId,
                 Children = rootChildren,
             };
 
@@ -656,25 +966,13 @@ namespace OpenSkp
                 Bounds = bounds,
                 SceneHierarchy = sceneHierarchy,
                 MeshResources = meshResources,
+                CurveResources = curveResources,
                 GltfMaterials = gltfMaterials,
                 Textures = textures,
                 LayerHidden = new Dictionary<string, bool>(parsed.LayerHidden),
+                UnreadRootEntities = parsed.UnreadRootEntities,
+                Pages = SkpFile.BuildPages(parsed),
             };
-        }
-
-        private static string? SniffImageMime(byte[] data)
-        {
-            if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
-            {
-                return "image/jpeg";
-            }
-            if (data.Length >= 8 &&
-                data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
-                data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
-            {
-                return "image/png";
-            }
-            return null;
         }
     }
 }

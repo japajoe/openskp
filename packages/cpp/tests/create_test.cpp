@@ -648,9 +648,14 @@ TEST(Create, EachNestedLevelKeepsItsOwnInstanceNameInMeshIndex) {
 
   Scene scene = SkpFile::from_buffer(builder->to_bytes()).build_scene();
   std::vector<std::string> names;
-  for (const auto& [geom_name, meta] : scene.mesh_index) names.push_back(meta.name);
+  for (const auto& prim : scene.surface_primitives()) {
+    names.push_back(scene.mesh_index.at(prim.geom_name).name);
+  }
   std::sort(names.begin(), names.end());
   EXPECT_EQ(names, (std::vector<std::string>{"LeafInstance", "MiddleInstance", "OuterInstance"}));
+  std::set<std::string> all_names;
+  for (const auto& [geom_name, meta] : scene.mesh_index) all_names.insert(meta.name);
+  EXPECT_EQ(all_names, (std::set<std::string>(names.begin(), names.end())));
 }
 
 TEST(Create, DefinitionCannotNestAnInstanceOfItself) {
@@ -1482,6 +1487,338 @@ TEST(Create, MalformedUtf16AttributeStringsUseReplacementCharacters) {
   EXPECT_EQ(
       trailing.root().instances.front().attribute_dictionaries.at("RoundTrip").at("damaged").text,
       u8"\uFFFD\uFFFDY\uFFFD\uFFFD");
+}
+
+TEST(Create, MultipleAttributeDictsPreserveOrderAndRoundTripAcrossEntities) {
+  auto utf16_offset = [](const ByteBuffer& haystack, const std::string& ascii) -> std::size_t {
+    ByteBuffer needle;
+    needle.reserve(ascii.size() * 2);
+    for (char c : ascii) {
+      needle.push_back(static_cast<std::uint8_t>(c));
+      needle.push_back(0);
+    }
+    auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end());
+    return it == haystack.end() ? std::string::npos
+                                : static_cast<std::size_t>(std::distance(haystack.begin(), it));
+  };
+
+  auto builder = create();
+  DefinitionOptions def_opts;
+  def_opts.attribute_dicts = {
+      {"z_def_first", {{"part", std::string{"Stud"}}}},
+      {"a_def_second", {{"rev", std::int32_t{2}}}},
+  };
+  auto& stud = builder->add_component_definition("Stud", def_opts);
+
+  FaceOptions face_opts;
+  face_opts.attribute_dicts = {
+      {"z_face_first", {{"area", 12.5}}},
+      {"a_face_second", {{"tag", std::string{"panel"}}}},
+  };
+  stud.add_face({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}}, face_opts);
+
+  CircleOptions circle_opts;
+  circle_opts.attribute_dicts = {
+      {"z_circ_first", {{"r", 5.0}}},
+      {"a_circ_second", {{"seg", std::int32_t{24}}}},
+  };
+  stud.add_circle({0, 0, 5}, {0, 0, 1}, 5.0, circle_opts);
+  stud.close();
+
+  auto& assembly = builder->add_component_definition("Assembly");
+  InstanceOptions nested_inst;
+  nested_inst.attribute_dicts = {
+      {"z_nest_inst", {{"idx", std::int32_t{1}}}},
+      {"a_nest_inst", {{"code", std::string{"N1"}}}},
+  };
+  assembly.add_instance(stud, nested_inst);
+
+  GroupInstanceOptions nested_grp;
+  nested_grp.name = "NestedGroup";
+  nested_grp.attribute_dicts = {
+      {"z_nest_grp", {{"g", std::int32_t{1}}}},
+      {"a_nest_grp", {{"h", std::int32_t{2}}}},
+  };
+  assembly.add_group_instance(stud, nested_grp);
+  assembly.close();
+
+  GroupOptions grp_opts;
+  grp_opts.name = "W-1";
+  grp_opts.attribute_dicts = {
+      {"z_grp_first", {{"depth", 15.5}}},
+      {"m_grp_second", {{"sku", std::string{"GRP-1"}}}},
+      {"a_grp_third", {{"guide", std::int32_t{1}}}},
+  };
+  auto& grp = builder->add_group(grp_opts);
+  grp.add_face({{0, 0, 0}, {5, 0, 0}, {5, 5, 0}});
+  grp.close();
+
+  InstanceOptions inst_opts;
+  inst_opts.attribute_dicts = {
+      {"z_inst_first", {{"part", std::string{"Stud"}}, {"depth", 94.92}}},
+      {"dynamic_attributes", {{"count", std::int32_t{4}}}},
+      {"a_inst_third", {{"guide", std::int32_t{1}}}},
+  };
+  builder->add_instance(assembly, inst_opts);
+
+  const ByteBuffer bytes = builder->to_bytes();
+  // Exact caller-supplied list order (non-alphabetical) is preserved in the written archive.
+  EXPECT_LT(utf16_offset(bytes, "z_def_first"), utf16_offset(bytes, "a_def_second"));
+  EXPECT_LT(utf16_offset(bytes, "z_face_first"), utf16_offset(bytes, "a_face_second"));
+  EXPECT_LT(utf16_offset(bytes, "z_circ_first"), utf16_offset(bytes, "a_circ_second"));
+  EXPECT_LT(utf16_offset(bytes, "z_nest_inst"), utf16_offset(bytes, "a_nest_inst"));
+  EXPECT_LT(utf16_offset(bytes, "z_nest_grp"), utf16_offset(bytes, "a_nest_grp"));
+  EXPECT_LT(utf16_offset(bytes, "z_grp_first"), utf16_offset(bytes, "m_grp_second"));
+  EXPECT_LT(utf16_offset(bytes, "m_grp_second"), utf16_offset(bytes, "a_grp_third"));
+  EXPECT_LT(utf16_offset(bytes, "z_inst_first"), utf16_offset(bytes, "dynamic_attributes"));
+  EXPECT_LT(utf16_offset(bytes, "dynamic_attributes"), utf16_offset(bytes, "a_inst_third"));
+
+  const SkpModel model = SkpFile::from_buffer(bytes).parse();
+  ASSERT_EQ(model.root().instances.size(), 2u);
+  const auto& grp_inst = model.root().instances[0];
+  EXPECT_EQ(grp_inst.attribute_dictionaries.at("m_grp_second").at("sku").text, "GRP-1");
+  EXPECT_DOUBLE_EQ(grp_inst.attribute_dictionaries.at("z_grp_first").at("depth").number, 15.5);
+  EXPECT_EQ(grp_inst.attribute_dictionaries.at("a_grp_third").at("guide").integer, 1);
+
+  const auto& root_inst = model.root().instances[1];
+  EXPECT_EQ(root_inst.properties.at("count"), "4");
+  EXPECT_EQ(root_inst.attribute_dictionaries.at("z_inst_first").at("part").text, "Stud");
+  EXPECT_EQ(root_inst.attribute_dictionaries.at("a_inst_third").at("guide").integer, 1);
+}
+
+TEST(Create, PassingBothAttributesAndAttributeDictsThrows) {
+  auto builder = create();
+  auto& chair = builder->add_component_definition("Chair");
+  chair.add_face({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}});
+  chair.close();
+
+  InstanceOptions bad_inst;
+  bad_inst.attributes["a"] = std::int32_t{1};
+  bad_inst.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_instance(chair, bad_inst), SkpWriteError);
+
+  GroupOptions bad_grp;
+  bad_grp.attributes["a"] = std::int32_t{1};
+  bad_grp.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_group(bad_grp), SkpWriteError);
+
+  GroupInstanceOptions bad_grp_inst;
+  bad_grp_inst.attributes["a"] = std::int32_t{1};
+  bad_grp_inst.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_group_instance(chair, bad_grp_inst), SkpWriteError);
+
+  FaceOptions bad_face;
+  bad_face.attributes["a"] = std::int32_t{1};
+  bad_face.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_face({{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, bad_face), SkpWriteError);
+
+  CircleOptions bad_circle;
+  bad_circle.attributes["a"] = std::int32_t{1};
+  bad_circle.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_circle({0, 0, 0}, {0, 0, 1}, 5.0, bad_circle), SkpWriteError);
+
+  DefinitionOptions bad_def;
+  bad_def.attributes["a"] = std::int32_t{1};
+  bad_def.attribute_dicts = {{"b", {{"c", std::int32_t{2}}}}};
+  EXPECT_THROW(builder->add_component_definition("Bad", bad_def), SkpWriteError);
+}
+
+TEST(Create, OpaqueTexturedMaterialUsesAlpha255AndSingleQuadCounter27) {
+  auto single = create();
+  single->add_face(square_pts());
+  const auto single_bytes = single->to_bytes();
+  ASSERT_GE(single_bytes.size(), 1995u);
+  std::uint64_t next_pid = 0;
+  for (int i = 0; i < 8; ++i)
+    next_pid |= static_cast<std::uint64_t>(single_bytes[1987 + i]) << (8 * i);
+  EXPECT_EQ(next_pid, 27u);
+
+  auto tmp_path = std::filesystem::temp_directory_path() / "openskp_create_test_alpha255.png";
+  {
+    std::ofstream f(tmp_path, std::ios::binary);
+    ByteBuffer png = fake_png_bytes();
+    f.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+  }
+  auto builder = create();
+  int brick = builder->add_texture_material("Brick", tmp_path);
+  FaceOptions opts;
+  opts.material = brick;
+  builder->add_face(square_pts(), opts);
+  const auto model = round_trip(*builder);
+  std::filesystem::remove(tmp_path);
+  ASSERT_EQ(model.materials.size(), 1u);
+  EXPECT_EQ(model.materials[0].color, (Color4{255, 255, 255, 255}));
+  EXPECT_FALSE(model.materials[0].colorized);
+}
+
+TEST(Create, InvalidAnnotationInputsLeaveLayerAndDefinitionUsable) {
+  auto builder = create();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {0, 0, 0}, 10.0), SkpWriteError);
+  EXPECT_THROW(builder->add_dimension({nan, 0, 0}, {10, 0, 0}, 10.0), SkpWriteError);
+  EXPECT_THROW(builder->add_dimension({0, 0, 0}, {10, 0, 0}, Point3{nan, 0, 0}), SkpWriteError);
+
+  TextOptions bad_screen;
+  bad_screen.screen_position = std::array<double, 2>{-0.1, 0.5};
+  EXPECT_THROW(builder->add_text("Bad screen", {0, 0, 0}, {1, 0, 0}, bad_screen), SkpWriteError);
+  EXPECT_THROW(builder->add_text("\xFF", {0, 0, 0}, {1, 0, 0}), SkpWriteError);
+  EXPECT_THROW(builder->add_text("\xED\xA0\x80", {0, 0, 0}, {1, 0, 0}), SkpWriteError);
+  EXPECT_THROW(builder->add_text("NaN", {nan, 0, 0}, {1, 0, 0}), SkpWriteError);
+  EXPECT_THROW(builder->add_text("Inf", {0, 0, 0}, {inf, 0, 0}), SkpWriteError);
+
+  const int after_layer = builder->add_layer("AfterReject");
+  auto& def = builder->add_component_definition("DefAfterReject");
+  EXPECT_THROW(def.add_text("\xFF", {0, 0, 0}, {1, 0, 0}), SkpWriteError);
+  TextOptions valid_opts;
+  valid_opts.layer = after_layer;
+  def.add_text("Nested valid", {0, 0, 0}, {1, 0, 0}, valid_opts);
+  def.close();
+  builder->add_instance(def);
+  builder->add_text("Valid", {0, 0, 0}, {1, 0, 0}, valid_opts);
+
+  const auto model = round_trip(*builder);
+  ASSERT_EQ(model.root().texts.size(), 1u);
+  EXPECT_EQ(model.root().texts[0].text, "Valid");
+  EXPECT_EQ(model.root().texts[0].layer, "AfterReject");
+  ASSERT_EQ(model.definitions.size(), 1u);
+  ASSERT_EQ(model.definitions.begin()->second.texts.size(), 1u);
+  EXPECT_EQ(model.definitions.begin()->second.texts[0].text, "Nested valid");
+}
+
+TEST(Create, FaceWithUvAndAttributesWritesDictionariesBeforeTextureCoords) {
+  auto png = write_fake_png("openskp_uv_and_attrs.png");
+  auto builder = create();
+  int tex = builder->add_texture_material("Brick", png);
+  FaceOptions opts;
+  opts.material = tex;
+  opts.front_uv = UvCorrespondence{
+      {Point3{0, 0, 0}, {0.0, 0.0}},
+      {Point3{50, 0, 0}, {1.0, 0.0}},
+      {Point3{0, 50, 0}, {0.0, 1.0}},
+  };
+  opts.attribute_dicts = {
+      {"attributes", {{"d", std::int32_t{1}}}},
+      {"second", {{"k", std::string{"v"}}}},
+  };
+  builder->add_face(square_pts(), opts);
+  ByteBuffer raw = builder->to_bytes();
+  std::filesystem::remove(png);
+
+  const std::uint8_t second_utf16[] = {'s', 0, 'e', 0, 'c', 0, 'o', 0, 'n', 0, 'd', 0};
+  const std::string ftc_ascii = "CFaceTextureCoords";
+  auto dict_it =
+      std::search(raw.begin(), raw.end(), std::begin(second_utf16), std::end(second_utf16));
+  auto ftc_it = std::search(raw.begin(), raw.end(), ftc_ascii.begin(), ftc_ascii.end());
+  ASSERT_NE(dict_it, raw.end());
+  ASSERT_NE(ftc_it, raw.end());
+  EXPECT_LT(dict_it, ftc_it);
+
+  const auto model = parse_skp(raw);
+  ASSERT_EQ(model.root().faces.size(), 1u);
+  const Face& f = model.root().faces.begin()->second;
+  EXPECT_TRUE(f.uv_transform.has_value());
+  EXPECT_EQ(f.attribute_dictionaries.at("attributes").at("d"), ParsedAttribute::from_integer(1));
+  EXPECT_EQ(f.attribute_dictionaries.at("second").at("k").text, "v");
+}
+
+TEST(Create, CirclePinsScaleByAppliedSizeMatchingFace) {
+  auto png = write_fake_png("openskp_circle_uv_scale.png");
+  auto builder = create();
+  int tex = builder->add_texture_material("Brick", png, 20.0, 10.0);
+  int back_tex = builder->add_texture_material("BackBrick", png, 8.0, 4.0);
+  const UvCorrespondence front_pins{
+      {Point3{0, 0, 0}, {0.0, 0.0}},
+      {Point3{50, 0, 0}, {1.0, 0.0}},
+      {Point3{0, 40, 0}, {0.0, 1.0}},
+  };
+  const UvCorrespondence back_pins{
+      {Point3{0, 0, 0}, {0.0, 0.0}},
+      {Point3{20, 0, 0}, {1.0, 0.0}},
+      {Point3{0, 16, 0}, {0.0, 1.0}},
+  };
+
+  auto& def = builder->add_component_definition("DiscDef");
+  FaceOptions fopts;
+  fopts.material = tex;
+  fopts.back_material = back_tex;
+  fopts.front_uv = front_pins;
+  fopts.back_uv = back_pins;
+  def.add_face(square_pts(), fopts);
+  CircleOptions copts;
+  copts.material = tex;
+  copts.back_material = back_tex;
+  copts.front_uv = front_pins;
+  copts.back_uv = back_pins;
+  def.add_circle({200, 0, 0}, {0, 0, 1}, 30.0, copts);
+  def.close();
+  builder->add_instance(def);
+
+  builder->add_face(square_pts(), fopts);
+  builder->add_circle({200, 0, 0}, {0, 0, 1}, 30.0, copts);
+
+  const SkpModel model = round_trip(*builder);
+  std::filesystem::remove(png);
+
+  auto check_owner = [](const Definition& owner) {
+    ASSERT_EQ(owner.faces.size(), 2u);
+    auto it = owner.faces.begin();
+    const Face& quad = it->second;
+    ++it;
+    const Face& disc = it->second;
+    ASSERT_TRUE(quad.uv_transform.has_value());
+    ASSERT_TRUE(disc.uv_transform.has_value());
+    expect_matrix(*disc.uv_transform, *quad.uv_transform);
+    ASSERT_TRUE(quad.uv_transform_back.has_value());
+    ASSERT_TRUE(disc.uv_transform_back.has_value());
+    expect_matrix(*disc.uv_transform_back, *quad.uv_transform_back);
+  };
+  check_owner(model.root());
+  ASSERT_EQ(model.definitions.size(), 1u);
+  check_owner(model.definitions.begin()->second);
+}
+
+TEST(Create, CurvesOverExistingAndRetracingEdgesOmitSharedEdges) {
+  const std::vector<Point3> sq = {{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+
+  auto b1 = create();
+  b1->add_face(sq);
+  PolylineOptions closed_opts;
+  closed_opts.closed = true;
+  b1->add_polyline(sq, closed_opts);
+  const ByteBuffer raw1 = b1->to_bytes();
+  const std::string ccurve_ascii = "CCurve";
+  EXPECT_EQ(std::search(raw1.begin(), raw1.end(), ccurve_ascii.begin(), ccurve_ascii.end()),
+            raw1.end());
+  EXPECT_EQ(parse_skp(raw1).root().edges.size(), 4u);
+
+  auto b2 = create();
+  b2->add_face(sq);
+  b2->add_polyline({{20, -10, 0}, {20, 0, 0}, {10, 0, 0}, {10, 10, 0}, {20, 10, 0}, {20, 20, 0}});
+  b2->add_polyline({{0, 30, 0}, {10, 30, 0}, {0, 30, 0}, {10, 30, 0}});
+  const SkpModel m2 = round_trip(*b2);
+  EXPECT_EQ(m2.root().edges.size(), 9u);
+  std::set<EntityId> unique_curves;
+  std::size_t curved_edge_count = 0;
+  for (const auto& [id, edge] : m2.root().edges) {
+    (void)id;
+    if (edge.curve_id.has_value()) {
+      ++curved_edge_count;
+      unique_curves.insert(*edge.curve_id);
+    }
+  }
+  EXPECT_EQ(curved_edge_count, 4u);
+  EXPECT_EQ(unique_curves.size(), 2u);
+
+  auto b3 = create();
+  CircleOptions c8;
+  c8.num_segments = 8;
+  b3->add_circle({0, 0, 0}, {0, 0, 1}, 10.0, c8);
+  b3->add_circle({0, 0, 0}, {0, 0, 1}, 10.0, c8);
+  const SkpModel m3 = round_trip(*b3);
+  EXPECT_EQ(m3.root().edges.size(), 8u);
+  EXPECT_EQ(m3.root().arcs.size(), 1u);
 }
 
 }  // namespace

@@ -18,19 +18,19 @@ mod archive;
 mod pages;
 mod reader;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::errors::SkpParseError;
 use crate::internal::{
-    extract_version, read_u16, read_u32, Error, GeometryBuilder, RawArcFrame, RawDefinition,
-    RawFace, RawInstance, RawMaterial, RawParsed, RawTexture, Result,
+    extract_version, read_u16, read_u32, transform_point, Error, GeometryBuilder, RawArcFrame,
+    RawDefinition, RawFace, RawInstance, RawMaterial, RawParsed, RawTexture, Result,
 };
 use crate::model::{
-    stringify_attr_dict, stringify_attr_dictionaries, CoEdge, ConstructionLine, ConstructionPoint,
-    Dimension, EntityId, ParsedAttrDict, ParsedAttrDictionaries, ParsedAttribute, SectionPlane,
-    TextEntity, Vec3,
+    stringify_attr_dict, stringify_attr_dictionaries, CoEdge, Color3, ConstructionLine,
+    ConstructionPoint, Dimension, EntityId, ParsedAttrDict, ParsedAttrDictionaries,
+    ParsedAttribute, SectionPlane, TextEntity, Vec3,
 };
 use crate::observability::{emit_log, emit_progress, LogLevel, ParseOptions, ParseStage};
 
@@ -75,6 +75,10 @@ pub(crate) const FIRST_DIB_OBJECT: i32 = 6;
 // and 4 files have none; where the name is optional the reader checks for
 // one).
 pub(crate) const FIRST_NAMED_INSTANCE: i32 = 5;
+
+// CCustomLineStyle was added with tag line styles in SketchUp 2019, which
+// writes its entity preamble twice; SketchUp 2020 and later write it once.
+pub(crate) const FIRST_SINGLE_PREAMBLE_LINE_STYLE: i32 = 20;
 
 // ── decoded objects ──────────────────────────────────────────────────────
 
@@ -121,14 +125,33 @@ pub struct LegacyDimension {
     pub connect2: Option<u64>,
 }
 
+/// Raw face-UV anchor carried by a `conn_kind == 7` legacy `CText`, resolved
+/// once the whole archive is read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LegacyFaceAnchor {
+    pub face: u64,
+    pub path: Vec<u64>,
+    pub params: Vec3,
+}
+
+/// A legacy text annotation's decoded geometry and optional vertex/face ref.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LegacyText {
+    pub geometry: TextEntity,
+    pub vertex: Option<u64>,
+    pub face_anchor: Option<LegacyFaceAnchor>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegacyValue {
     pub k: LegacyKind,
     pub name: String,
     pub label: String,
+    pub line_style: String,
     pub text: String,
     /// Dimension only (boxed, so mesh vertices do not carry it).
     pub dimension: Option<Box<LegacyDimension>>,
+    pub annotation_text: Option<Box<LegacyText>>,
     pub guid: String,
     pub xyz: Vec3,
     /// Construction line only: its normalized direction, and its bounded
@@ -165,6 +188,7 @@ pub struct LegacyValue {
     pub sense: bool,
     pub faces_camera: bool,
     pub shadows_face_sun: bool,
+    pub no_scale_mask: u32,
     pub is_group: bool,
     pub colorized: bool,
     pub colorize_type: i32,
@@ -194,8 +218,10 @@ impl Default for LegacyValue {
             k: LegacyKind::None,
             name: String::new(),
             label: String::new(),
+            line_style: String::new(),
             text: String::new(),
             dimension: None,
+            annotation_text: None,
             guid: String::new(),
             xyz: [0.0; 3],
             direction: [0.0; 3],
@@ -221,6 +247,7 @@ impl Default for LegacyValue {
             sense: false,
             faces_camera: false,
             shadows_face_sun: false,
+            no_scale_mask: 0,
             is_group: false,
             colorized: false,
             colorize_type: 0,
@@ -590,20 +617,34 @@ fn add_edge(
     s: u64,
     e: &LegacyValue,
     slots: &HashMap<u64, LegacySlotEntry>,
-) {
+    pids: &HashMap<u64, u64>,
+) -> Result<()> {
     let id = s as EntityId;
     if b.edges.contains_key(&id) {
-        return;
+        return Ok(());
     }
     for vid in [e.v1, e.v2] {
-        if let Some(LegacySlotEntry { v: Some(v), .. }) = slots.get(&vid) {
-            if v.k == LegacyKind::Vertex {
+        match slots.get(&vid) {
+            Some(LegacySlotEntry { v: Some(v), .. }) if v.k == LegacyKind::Vertex => {
                 b.vertices.insert(vid as EntityId, v.xyz);
+            }
+            other => {
+                let got = other.map(|ent| &*ent.name).unwrap_or("missing");
+                return Err(Error::runtime(format!(
+                    "edge {s} vertex pointer {vid} resolved to {got}"
+                )));
             }
         }
     }
     b.edges
         .insert(id, (Some(e.v1 as EntityId), Some(e.v2 as EntityId)));
+    if let Some(edge_pids) = b.edge_pids.as_mut() {
+        if let Some(&pid) = pids.get(&s) {
+            if pid != 0 {
+                edge_pids.insert(id, pid);
+            }
+        }
+    }
     let f = (if e.soft != 0 { 8 } else { 0 })
         | (if e.smooth != 0 { 16 } else { 0 })
         | i32::from(e.hidden != 0);
@@ -627,6 +668,7 @@ fn add_edge(
             }
         }
     }
+    Ok(())
 }
 
 // SketchUp's Dynamic Components extension stores its data in an attribute
@@ -646,7 +688,7 @@ fn extract_legacy_attribute_dictionaries(
     };
     for ent in &container.ents {
         let Some(ev) = &ent.v else { continue };
-        if ev.k != LegacyKind::Dict || ev.name.is_empty() {
+        if ev.k != LegacyKind::Dict {
             continue;
         }
         out.insert(ev.name.clone(), ev.entries.clone());
@@ -664,12 +706,126 @@ fn guide_layer(layer: i32) -> String {
     }
 }
 
-fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, LegacySlotEntry>) {
+fn resolve_legacy_face_anchor(
+    anchor: &LegacyFaceAnchor,
+    slots: &HashMap<u64, LegacySlotEntry>,
+) -> Option<Vec3> {
+    let [c0, c1, c2] = anchor.params;
+    if !c0.is_finite() || !c1.is_finite() || !c2.is_finite() {
+        return None;
+    }
+    let LegacySlotEntry { v: Some(fval), .. } = slots.get(&anchor.face)? else {
+        return None;
+    };
+    if fval.k != LegacyKind::Face || fval.plane.len() < 3 || fval.loops.is_empty() {
+        return None;
+    }
+    let outer = &fval.loops[0];
+    if outer.uses.len() < 3 {
+        return None;
+    }
+    let (nx, ny, nz) = (fval.plane[0], fval.plane[1], fval.plane[2]);
+    if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+        return None;
+    }
+    let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
+    if !n_len.is_finite() || n_len < 1e-12 {
+        return None;
+    }
+    let (nhx, nhy, nhz) = (nx / n_len, ny / n_len, nz / n_len);
+    let mut pts = Vec::with_capacity(outer.uses.len());
+    for u in &outer.uses {
+        let LegacySlotEntry { v: Some(eval), .. } = slots.get(&u.edge)? else {
+            return None;
+        };
+        if eval.k != LegacyKind::Edge {
+            return None;
+        }
+        let vs = if u.sense { eval.v2 } else { eval.v1 };
+        let LegacySlotEntry { v: Some(vval), .. } = slots.get(&vs)? else {
+            return None;
+        };
+        if vval.k != LegacyKind::Vertex {
+            return None;
+        }
+        let [px, py, pz] = vval.xyz;
+        if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+            return None;
+        }
+        pts.push([px, py, pz]);
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let [p0x, p0y, p0z] = pts[0];
+    let mut uh = None;
+    for p in &pts[1..] {
+        let (dx, dy, dz) = (p[0] - p0x, p[1] - p0y, p[2] - p0z);
+        let u_len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if u_len.is_finite() && u_len >= 1e-12 {
+            uh = Some([dx / u_len, dy / u_len, dz / u_len]);
+            break;
+        }
+    }
+    let [uhx, uhy, uhz] = uh?;
+    let vhx = nhy * uhz - nhz * uhy;
+    let vhy = nhz * uhx - nhx * uhz;
+    let vhz = nhx * uhy - nhy * uhx;
+    let (mut u_min, mut u_max) = (0.0_f64, 0.0_f64);
+    let (mut v_min, mut v_max) = (0.0_f64, 0.0_f64);
+    for p in &pts[1..] {
+        let (dx, dy, dz) = (p[0] - p0x, p[1] - p0y, p[2] - p0z);
+        let du = dx * uhx + dy * uhy + dz * uhz;
+        let dv = dx * vhx + dy * vhy + dz * vhz;
+        if du < u_min {
+            u_min = du;
+        }
+        if du > u_max {
+            u_max = du;
+        }
+        if dv < v_min {
+            v_min = dv;
+        }
+        if dv > v_max {
+            v_max = dv;
+        }
+    }
+    let su = c0 * (u_max - u_min);
+    let sv = c1 * (v_max - v_min);
+    let mut pt = [
+        p0x + su * uhx + sv * vhx + c2 * nhx,
+        p0y + su * uhy + sv * vhy + c2 * nhy,
+        p0z + su * uhz + sv * vhz + c2 * nhz,
+    ];
+    if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
+        return None;
+    }
+    for &inst_slot in anchor.path.iter().rev() {
+        let LegacySlotEntry { v: Some(ival), .. } = slots.get(&inst_slot)? else {
+            return None;
+        };
+        if ival.k != LegacyKind::Instance || ival.xf.len() < 13 {
+            return None;
+        }
+        pt = transform_point(&ival.xf, pt);
+        if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
+            return None;
+        }
+    }
+    Some(pt)
+}
+
+fn fill(
+    b: &mut GeometryBuilder,
+    ents: &[LegacyObject],
+    slots: &HashMap<u64, LegacySlotEntry>,
+    pids: &HashMap<u64, u64>,
+) -> Result<()> {
     for x in ents {
         let s = x.slot;
         let Some(v) = &x.v else { continue };
         match v.k {
-            LegacyKind::Edge => add_edge(b, s, v, slots),
+            LegacyKind::Edge => add_edge(b, s, v, slots, pids)?,
             LegacyKind::ArcCurve => {
                 b.arc_curves.insert(s as EntityId, v.arc);
             }
@@ -682,13 +838,14 @@ fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, Leg
                     // The drawbase's own layer id (Python's `face['layer']`):
                     // always present in a classic record, 0 for the default.
                     layer_id: Some(EntityId::from(v.layer)),
+                    persistent_id: pids.get(&s).copied().unwrap_or(0),
                     ..Default::default()
                 };
                 for lp in &v.loops {
                     let mut co = Vec::new();
                     for u in &lp.uses {
                         if let Some(LegacySlotEntry { v: Some(ev), .. }) = slots.get(&u.edge) {
-                            add_edge(b, u.edge, ev, slots);
+                            add_edge(b, u.edge, ev, slots, pids)?;
                             co.push(CoEdge {
                                 edge_id: u.edge as EntityId,
                                 orientation: if u.sense { -1 } else { 1 },
@@ -729,6 +886,7 @@ fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, Leg
                     .map(stringify_attr_dict)
                     .unwrap_or_default();
                 b.instances.push(RawInstance {
+                    id: pids.get(&s).map(|&p| p as EntityId),
                     name: v.name.clone(),
                     ref_idx: Some(v.def as EntityId),
                     matrix: v.xf.clone(),
@@ -748,6 +906,7 @@ fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, Leg
                 // Placed exactly like an ordinary component instance; the
                 // definition it points at is flagged is_image.
                 b.instances.push(RawInstance {
+                    id: pids.get(&s).map(|&p| p as EntityId),
                     ref_idx: Some(v.def as EntityId),
                     ref_guid: v.guid.clone(),
                     matrix: v.xf.clone(),
@@ -772,11 +931,35 @@ fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, Leg
                 b.section_planes.push(sp);
             }
             LegacyKind::Text => {
-                b.texts.push(TextEntity {
-                    text: v.text.clone(),
-                    hidden: v.hidden != 0,
-                    ..Default::default()
-                });
+                let mut te = v
+                    .annotation_text
+                    .as_ref()
+                    .map(|t| t.geometry.clone())
+                    .unwrap_or_default();
+                if te.point.is_none() {
+                    if let Some(vid) = v.annotation_text.as_ref().and_then(|t| t.vertex) {
+                        if let Some(LegacySlotEntry { v: Some(pv), .. }) = slots.get(&vid) {
+                            if pv.k == LegacyKind::Vertex {
+                                te.point = Some(pv.xyz);
+                            }
+                        }
+                    }
+                }
+                if te.point.is_none() {
+                    if let Some(fa) = v
+                        .annotation_text
+                        .as_ref()
+                        .and_then(|t| t.face_anchor.as_ref())
+                    {
+                        te.point = resolve_legacy_face_anchor(fa, slots);
+                    }
+                }
+                if v.layer != 0 {
+                    te.layer = v.layer.to_string();
+                }
+                te.text = v.text.clone();
+                te.hidden = v.hidden != 0;
+                b.texts.push(te);
             }
             LegacyKind::Dimension => {
                 let decoded = v.dimension.as_deref().cloned().unwrap_or_default();
@@ -796,6 +979,9 @@ fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, Leg
                 };
                 resolve(&mut dim.a, decoded.connect1);
                 resolve(&mut dim.b, decoded.connect2);
+                if v.layer != 0 {
+                    dim.layer = v.layer.to_string();
+                }
                 dim.text = v.text.clone();
                 dim.hidden = v.hidden != 0;
                 b.dimensions.push(dim);
@@ -820,6 +1006,7 @@ fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], slots: &HashMap<u64, Leg
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn material(v: &LegacyValue, slots: &HashMap<u64, LegacySlotEntry>) -> RawMaterial {
@@ -895,7 +1082,13 @@ fn walk(data: &[u8]) -> Result<WalkResult<'_>> {
             // C++ size_t arithmetic wraps here, and the first read from the
             // wrapped offset throws out_of_range; fail the same way up front.
             let start = lh
-                .checked_sub(if ver >= 17 { 9 } else { 8 })
+                .checked_sub(if ver >= 17 {
+                    9
+                } else if ver < FIRST_V4 {
+                    4
+                } else {
+                    8
+                })
                 .ok_or_else(|| Error::out_of_range("legacy archive truncated"))?;
             (start, 0)
         }
@@ -926,9 +1119,22 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
     let mut walked = walk(data).map_err(|e| {
         SkpParseError::at_stage("legacy .skp parse failed", ParseStage::LegacyWalk).with_cause(e)
     })?;
+    out.unread_root_entities = walked.ar.unread_root_entities;
+    if out.unread_root_entities != 0 {
+        emit_log(
+            o,
+            LogLevel::Warning,
+            &format!(
+                "Classic .skp root entity list stopped early after {} entities ({} unread): this file was read only in part",
+                walked.root.len(),
+                out.unread_root_entities
+            ),
+        );
+    }
 
     {
         let slots = &walked.ar.slots;
+        let pids = &walked.ar.pids;
         for (slot, v) in &walked.materials {
             // C++ dereferences the value unconditionally; a material slot read
             // as a back-ref (never seen in a real file) is skipped here.
@@ -947,6 +1153,10 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
             out.layer_colors
                 .insert(l.name.clone(), [l.r as u8, l.g as u8, l.b as u8]);
             out.layer_hidden.insert(l.name.clone(), l.hidden != 0);
+            if !l.line_style.is_empty() {
+                out.layer_line_styles
+                    .insert(l.name.clone(), l.line_style.clone());
+            }
             let dicts = extract_legacy_attribute_dictionaries(l.attrs, slots);
             // Layer::attribute_dictionaries stays string-typed by design.
             if !dicts.is_empty() {
@@ -977,15 +1187,40 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
                 guid: v.guid.clone(),
                 always_faces_camera: v.faces_camera,
                 shadows_face_sun: v.shadows_face_sun,
+                no_scale_mask: v.no_scale_mask,
                 is_image: image_def_ids.contains(&slot),
                 is_group: v.is_group,
+                // the definition's own dictionaries (where SketchUp keeps a
+                // dynamic component's formulas and options)
+                parsed_dictionaries: extract_legacy_attribute_dictionaries(v.attrs, slots),
                 ..Default::default()
             };
-            fill(&mut d.builder, &v.ents, slots);
+            d.builder.edge_pids = Some(BTreeMap::new());
+            fill(&mut d.builder, &v.ents, slots, pids).map_err(|e| {
+                SkpParseError::at_stage(
+                    "Failed while building component definitions",
+                    ParseStage::LegacyDefs,
+                )
+                .with_definition_id(slot as i64)
+                .with_cause(e)
+            })?;
             out.definitions.insert(slot as EntityId, d);
         }
-        fill(&mut out.root.builder, &walked.root, slots);
+        out.root.builder.edge_pids = Some(BTreeMap::new());
+        fill(&mut out.root.builder, &walked.root, slots, pids).map_err(|e| {
+            SkpParseError::at_stage(
+                "Failed while building root entities",
+                ParseStage::LegacyDefs,
+            )
+            .with_cause(e)
+        })?;
     }
+    out.face_colors = model_face_colors(data, walked.ar.ver);
+    out.color_by_tag = model_color_by_tag(data, walked.ar.ver);
+    // The model's own dictionaries, which the root definition shares.
+    out.model_attribute_dicts = premodel_attribute_dictionaries(data, walked.ar.ver);
+    out.root.no_scale_mask = root_no_scale_mask(data, walked.ar.ver);
+    out.root.parsed_dictionaries = out.model_attribute_dicts.clone();
 
     // whole scene records first; the narrow scan only when the full reader
     // gives up on one
@@ -1010,4 +1245,272 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
         &format!("Parse complete: {n} defs"),
     );
     Ok(out)
+}
+
+/// The root's scale-grip mask in a classic file (C++ #519): the u32 right
+/// before the first UTF-16 string header (`FF FE FF`) after the version-map
+/// terminator. A file saved by SketchUp itself puts a CDib thumbnail (PNG) in
+/// between, so the distance from the terminator is not fixed: the thumbnail
+/// is skipped first, then the string header anchors the field. SketchUp 3 to
+/// 6 files predate scale-handle masks.
+fn root_no_scale_mask(data: &[u8], ver: i32) -> u32 {
+    if ver < 7 {
+        return 0;
+    }
+    let marker: Vec<u8> = "End-Of-Version-Map".bytes().flat_map(|b| [b, 0]).collect();
+    let Some(found) = find_bytes(data, &marker, 0, data.len()) else {
+        return 0;
+    };
+    let start = found + marker.len();
+    let mut scan = start;
+    if find_bytes(data, b"CDib", start, start + 64).is_some() {
+        // Skip the PNG: IEND plus its four-byte CRC.
+        if let Some(iend) = find_bytes(data, b"IEND", start, data.len()) {
+            scan = (iend + 8).min(data.len());
+        }
+    }
+    match find_bytes(data, &[0xFF, 0xFE, 0xFF], scan, scan + 96) {
+        Some(at) if at >= start + 4 => {
+            u32::from_le_bytes([data[at - 4], data[at - 3], data[at - 2], data[at - 1]])
+        }
+        _ => 0,
+    }
+}
+
+/// Finds `needle` in `hay[from..to]`, as an absolute offset.
+fn find_bytes(hay: &[u8], needle: &[u8], from: usize, to: usize) -> Option<usize> {
+    let to = to.min(hay.len());
+    if from >= to || needle.len() > to - from {
+        return None;
+    }
+    hay[from..to]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
+}
+
+/// The MODEL's own attribute dictionaries of a classic file (Python's
+/// `_premodel_attribute_dictionaries`, #532).
+///
+/// They sit in the region before the material manager that the object walk
+/// never visits (the model header: thumbnail, attribute containers, camera,
+/// rendering options ...). A component saved as its own file keeps there what
+/// SketchUp's Dynamic Components extension stored on the component's
+/// definition (`dynamic_attributes` with the formulas and options the parts
+/// refer to as `Name!Attr`), so a file of a dynamic component read without
+/// them loses its top level.
+///
+/// The region is not walked, so the store-map numbering is learned from the
+/// bytes: the first CAttributeContainer is a new-class record, followed by
+/// its first CAttributeNamed new-class record (slots b, b+1, b+2); every later
+/// dictionary is a class-ref to b+2, which gives b. Later containers are the
+/// class-refs to b that read as one. Returns the dictionaries of every
+/// container found, empty when there is none or the bytes do not read.
+fn premodel_attribute_dictionaries(data: &[u8], ver: i32) -> ParsedAttrDictionaries {
+    let mut out = ParsedAttrDictionaries::new();
+
+    // The region ends at the first record of the material manager, the
+    // layers or the definitions, whichever comes first.
+    let mut end = data.len();
+    for name in [&b"CMaterial"[..], b"CLayer", b"CComponentDefinition"] {
+        let mut tail = (name.len() as u16).to_le_bytes().to_vec();
+        tail.extend_from_slice(name);
+        let mut from = 0;
+        while let Some(at) = find_bytes(data, &tail, from + 4, end) {
+            if data[at - 4] == 0xFF && data[at - 3] == 0xFF {
+                end = end.min(at - 4);
+                break;
+            }
+            from = at - 3;
+        }
+    }
+
+    const CONTAINER: &[u8] = b"\x13\x00CAttributeContainer";
+    let mut cls = find_bytes(data, &[0xFF, 0xFF], 0, end);
+    while let Some(c) = cls {
+        if data.get(c + 4..c + 4 + CONTAINER.len()) == Some(CONTAINER) {
+            break;
+        }
+        cls = find_bytes(data, &[0xFF, 0xFF], c + 1, end);
+    }
+    let Some(cls) = cls else { return out };
+
+    // A CAttributeNamed class-ref: <tag u16, high bit set> 00 00 [00 from
+    // v17] <4 bytes> FF FE FF (the dictionary name's string marker). The most
+    // frequent tag is b+2.
+    let gap = if ver >= 17 { 5 } else { 4 };
+    let mut counts: Vec<(u16, usize)> = Vec::new();
+    let mut i = cls;
+    while i + 2 + 2 + gap + 3 <= end {
+        let ok = data[i] != 0
+            && data[i + 1] & 0x80 != 0
+            && data[i + 2] == 0
+            && data[i + 3] == 0
+            && (ver < 17 || data[i + 4] == 0)
+            && data[i + 4 + gap..i + 4 + gap + 3] == [0xFF, 0xFE, 0xFF];
+        if ok {
+            let tag = u16::from_le_bytes([data[i], data[i + 1]]) & 0x7FFF;
+            match counts.iter_mut().find(|(t, _)| *t == tag) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((tag, 1)),
+            }
+        }
+        i += 1;
+    }
+    // The first tag seen wins a tie, as Python's `max` over a dict does.
+    let named = counts
+        .iter()
+        .fold(None::<(u16, usize)>, |best, &(t, n)| match best {
+            Some((_, bn)) if bn >= n => best,
+            _ => Some((t, n)),
+        })
+        .map_or(3, |(t, _)| u64::from(t));
+    let base = named.saturating_sub(2).max(1);
+
+    let mut ar = Archive::new(data, ver);
+    ar.next = base;
+    ar.base = base;
+    let mut containers: Vec<u64> = Vec::new();
+    ar.r.p = cls;
+    match ar.object(None) {
+        Ok(obj) if &*obj.name == "CAttributeContainer" && obj.v.is_some() => {
+            containers.push(obj.slot)
+        }
+        Ok(_) => {}
+        Err(_) => return out,
+    }
+    if let Some(&cslot) = ar.class_slot.get("CAttributeContainer") {
+        let Ok(tag) = u16::try_from(0x8000 | cslot) else {
+            return out;
+        };
+        let tag = tag.to_le_bytes();
+        let mut pos = ar.r.p;
+        while let Some(at) = find_bytes(data, &tag, pos, end) {
+            let saved = ar.next;
+            ar.r.p = at;
+            match ar.object(None) {
+                Ok(obj) => {
+                    if &*obj.name == "CAttributeContainer" && obj.v.is_some() {
+                        containers.push(obj.slot);
+                    }
+                    pos = ar.r.p.max(at + 1);
+                }
+                Err(_) => {
+                    ar.next = saved;
+                    pos = at + 1;
+                }
+            }
+        }
+    }
+    for slot in containers {
+        for (name, entries) in extract_legacy_attribute_dictionaries(Some(slot), &ar.slots) {
+            out.entry(name).or_default().extend(entries);
+        }
+    }
+    // `ModelProperties` (Name, Description, IsDynamic, ...) is SketchUp's own
+    // model-info record. It is stored in a container, but SketchUp's API does
+    // not list it among the model's attribute dictionaries, so it is not one
+    // here either.
+    out.remove("ModelProperties");
+    out
+}
+
+fn face_colors_distance_after_camera(ver: i32) -> Option<usize> {
+    match ver {
+        4 => Some(50),
+        5 => Some(61),
+        6..=16 => Some(63),
+        17 | 18 => Some(64),
+        19 => Some(65),
+        20 => Some(66),
+        _ => None,
+    }
+}
+
+fn color_by_tag_distance_after_camera(ver: i32) -> Option<usize> {
+    match ver {
+        4 | 5 => Some(29),
+        6..=16 => Some(31),
+        17 | 18 => Some(32),
+        19 | 20 => Some(33),
+        _ => None,
+    }
+}
+
+fn camera_end_offset(data: &[u8], ver: i32) -> Option<usize> {
+    let cam_end = (0..data.len().saturating_sub(12)).find_map(|i| {
+        if data[i] == 0xFF
+            && data[i + 1] == 0xFF
+            && data[i + 4] == 0x07
+            && data[i + 5] == 0x00
+            && &data[i + 6..i + 13] == b"CCamera"
+        {
+            Some(i + 13)
+        } else {
+            None
+        }
+    })?;
+    let mut p = cam_end;
+    if p + 139 > data.len() {
+        return None;
+    }
+    p += 139;
+    if p + 4 > data.len() || data[p..p + 3] != [0xFF, 0xFE, 0xFF] {
+        return None;
+    }
+    let mut n = usize::from(data[p + 3]);
+    p += 4;
+    if n == 0xFF {
+        if p + 2 > data.len() {
+            return None;
+        }
+        n = usize::from(u16::from_le_bytes([data[p], data[p + 1]]));
+        p += 2;
+        if n == 0xFFFF {
+            if p + 4 > data.len() {
+                return None;
+            }
+            n = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as usize;
+            p += 4;
+        }
+    }
+    if n > (data.len() - p) / 2 {
+        return None;
+    }
+    p += 2 * n;
+    let tail = if ver >= 6 { 33 } else { 10 };
+    if tail > data.len() - p {
+        return None;
+    }
+    Some(p + tail)
+}
+
+fn model_face_colors(data: &[u8], ver: i32) -> Option<(Color3, Color3)> {
+    let distance = face_colors_distance_after_camera(ver)?;
+    let cam_end = camera_end_offset(data, ver)?;
+    if distance > data.len() - cam_end {
+        return None;
+    }
+    let at = cam_end + distance;
+    if 8 > data.len() - at || data[at + 3] != 0xFF || data[at + 7] != 0xFF {
+        return None;
+    }
+    Some((
+        [data[at], data[at + 1], data[at + 2]],
+        [data[at + 4], data[at + 5], data[at + 6]],
+    ))
+}
+
+fn model_color_by_tag(data: &[u8], ver: i32) -> bool {
+    let Some(distance) = color_by_tag_distance_after_camera(ver) else {
+        return false;
+    };
+    let Some(cam_end) = camera_end_offset(data, ver) else {
+        return false;
+    };
+    if distance >= data.len() - cam_end {
+        return false;
+    }
+    let val = data[cam_end + distance];
+    val <= 1 && val == 1
 }

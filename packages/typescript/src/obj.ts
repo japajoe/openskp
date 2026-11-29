@@ -1,7 +1,7 @@
-import { SkpScene } from './model';
+import { SkpScene, getSurfacePrimitives } from './model';
+import { nodeFs, nodePath } from './node-builtins';
 
 declare const process: any;
-declare const require: any;
 
 function sanitizeMaterialName(name: string): string {
   const clean = name.trim().replace(/[^\w.-]/g, '_');
@@ -88,9 +88,10 @@ export function toMTL(scene: SkpScene): string {
  * @returns The formatted OBJ text string.
  */
 export function toOBJ(scene: SkpScene, mtlFilename?: string): string {
+  const prims = getSurfacePrimitives(scene);
   const lines: string[] = [
     '# OpenSKP OBJ Export',
-    `# Primitives: ${scene.glbPrimitives.length}`,
+    `# Primitives: ${prims.length}`,
   ];
 
   if (mtlFilename) {
@@ -104,7 +105,7 @@ export function toOBJ(scene: SkpScene, mtlFilename?: string): string {
   let uvOffset = 1;
   let normOffset = 1;
 
-  for (const prim of scene.glbPrimitives) {
+  for (const prim of prims) {
     lines.push(`o ${prim.geomName}`);
 
     const vertCount = Math.floor(prim.positions.length / 3);
@@ -191,8 +192,8 @@ export function toOBJ(scene: SkpScene, mtlFilename?: string): string {
  */
 export function exportOBJ(scene: SkpScene, outputPath: string, exportMtl: boolean = true): void {
   if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-    const fs = require('fs');
-    const path = require('path');
+    const fs = nodeFs();
+    const path = nodePath();
 
     const mtlName = exportMtl ? `${path.basename(outputPath, path.extname(outputPath))}.mtl` : undefined;
     const text = toOBJ(scene, mtlName);

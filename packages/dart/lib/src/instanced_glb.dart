@@ -2,8 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'glb_textures.dart' show SkpImageCodec, resolveGltfTextures;
 import 'instanced_scene.dart';
-import 'scene.dart' show SceneTexture;
+import 'observability.dart' show SkpLogLevel;
 
 /// glTF's chunk-length fields are uint32 - a GLB file's total size (and
 /// each individual chunk) is hard-capped at 4GB by the format itself, not
@@ -15,7 +16,7 @@ const int _glbSizeLimit = 0xFFFFFFFF;
 /// buffer exactly once, and every placement is a glTF node whose `mesh`
 /// points at it.
 ///
-/// This is what [toGlb] cannot do from a baked Scene, whose primitives
+/// This is what `toGlb` cannot do from a baked Scene, whose primitives
 /// already have the world transform folded into their vertex data - there
 /// is nothing left to share. Here, a component placed 1,000 times
 /// contributes one copy of its vertex/index buffers plus 1,000 node
@@ -24,17 +25,35 @@ const int _glbSizeLimit = 0xFFFFFFFF;
 /// A definition that resolves to several materials becomes ONE glTF mesh
 /// with several primitives (the normal glTF representation), not several
 /// nodes - matching the TypeScript reference implementation
-/// (instanced-glb.ts, openskp#200). [toGlb] is untouched and still
+/// (instanced-glb.ts, openskp#200). `toGlb` is untouched and still
 /// produces exactly what it always has.
 ///
 /// [textures]: embed the scene's texture images in the GLB and point each
 /// textured material's `baseColorTexture` at them. Off by default,
-/// matching [toGlb]'s own `textures` parameter.
-Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
+/// matching `toGlb`'s own `textures` parameter.
+///
+/// [imageCodec]: optional synchronous [SkpImageCodec] used to decode and
+/// re-encode colorized JPEG textures at quality 95 when [textures] is `true`
+/// (colorized PNG textures are baked natively via `package:archive`).
+///
+/// [onLog]: optional callback receiving warnings (for example, when a
+/// non-PNG/JPEG texture kept via `ParseOptions(originalTextures: true)` is
+/// omitted from the GLB).
+Uint8List toInstancedGlb(
+  InstancedScene scene, {
+  bool textures = false,
+  SkpImageCodec? imageCodec,
+  void Function(SkpLogLevel level, String message)? onLog,
+}) {
   final resources = scene.meshResources;
   final rawMaterials = scene.gltfMaterials;
-  final sceneTextures = textures ? scene.textures : <SceneTexture>[];
-  final materials = textures ? rawMaterials : _stripTextureRefs(rawMaterials);
+  final (sceneTextures, materials) = resolveGltfTextures(
+    scene.textures,
+    rawMaterials,
+    textures,
+    onLog,
+    imageCodec,
+  );
 
   var totalBinaryLength = 0;
   for (final res in resources) {
@@ -246,29 +265,22 @@ Uint8List toInstancedGlb(InstancedScene scene, {bool textures = false}) {
   return _createGlb(gltfJson, bufferBytes);
 }
 
-/// Materials with every `baseColorTexture` reference removed - a copy,
-/// never mutating the input. Mirrors glb.dart's own `_stripTextureRefs`
-/// exactly (duplicated rather than shared, matching the TypeScript
-/// reference's own instanced-glb.ts, which duplicates this from index.ts
-/// too).
-List<Map<String, dynamic>> _stripTextureRefs(List<Map<String, dynamic>> materials) {
-  final needsCopy = materials.any((m) {
-    final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>?;
-    return pbr != null && pbr.containsKey('baseColorTexture');
-  });
-  if (!needsCopy) return materials;
-
-  return materials.map((m) {
-    final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>?;
-    if (pbr == null || !pbr.containsKey('baseColorTexture')) return m;
-    final newPbr = Map<String, dynamic>.from(pbr)..remove('baseColorTexture');
-    return Map<String, dynamic>.from(m)..['pbrMetallicRoughness'] = newPbr;
-  }).toList();
-}
-
 /// Serializes an [InstancedScene] to GLB and writes it to [path].
-void exportInstancedGlb(InstancedScene scene, String path, {bool textures = false}) {
-  File(path).writeAsBytesSync(toInstancedGlb(scene, textures: textures));
+void exportInstancedGlb(
+  InstancedScene scene,
+  String path, {
+  bool textures = false,
+  SkpImageCodec? imageCodec,
+  void Function(SkpLogLevel level, String message)? onLog,
+}) {
+  File(path).writeAsBytesSync(
+    toInstancedGlb(
+      scene,
+      textures: textures,
+      imageCodec: imageCodec,
+      onLog: onLog,
+    ),
+  );
 }
 
 Uint8List _createGlb(Map<String, dynamic> json, Uint8List binaryBuffer) {

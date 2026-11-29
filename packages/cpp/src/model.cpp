@@ -44,9 +44,9 @@ std::string ParsedAttribute::to_string() const {
       return format_double(vec[0]) + "," + format_double(vec[1]) + "," + format_double(vec[2]);
     case Kind::Array: {
       std::string joined;
-      for (const auto& item : array) {
-        if (!joined.empty()) joined += ",";
-        joined += item.to_string();
+      for (std::size_t i = 0; i < array.size(); ++i) {
+        if (i > 0) joined += ",";
+        joined += array[i].to_string();
       }
       return joined;
     }
@@ -141,6 +141,7 @@ static Definition definition(EntityId id, RawDefinition r) {
   d.thumbnail_camera = r.thumbnail_camera;
   d.always_faces_camera = r.always_faces_camera;
   d.shadows_face_sun = r.shadows_face_sun;
+  d.no_scale_mask = r.no_scale_mask;
   d.is_image = r.is_image;
   d.is_group = r.is_group;
   d.type_known = r.type_known;
@@ -160,7 +161,9 @@ static Definition definition(EntityId id, RawDefinition r) {
     edge.attribute_dictionaries = std::move(r.builder.edge_dictionaries[e.first]);
     auto curve = r.builder.edge_curves.find(e.first);
     if (curve != r.builder.edge_curves.end()) edge.curve_id = curve->second;
-    d.edges.emplace(e.first, edge);
+    if (auto layer = r.builder.edge_layers.find(e.first); layer != r.builder.edge_layers.end())
+      edge.layer = std::move(layer->second);
+    d.edges.emplace(e.first, std::move(edge));
   }
   for (auto& a : r.builder.arc_curves) {
     ArcCurve arc;
@@ -206,6 +209,30 @@ static Definition definition(EntityId id, RawDefinition r) {
   return d;
 }
 
+std::vector<Page> build_pages(const RawParsed& p) {
+  std::vector<Page> out;
+  out.reserve(p.pages.size());
+  for (const auto& pg : p.pages) {
+    Page page;
+    page.name = pg.name;
+    page.eye = pg.eye;
+    page.target = pg.target;
+    page.up = pg.up;
+    page.fov = pg.fov;
+    page.parallel = pg.parallel;
+    page.ortho_height = pg.ortho_height;
+    page.selected = pg.selected;
+    for (auto id : pg.hidden_layer_ids) {
+      auto it = p.layer_id_to_name.find(id);
+      if (it != p.layer_id_to_name.end()) page.hidden_layers.push_back(it->second);
+    }
+    page.hidden_entity_ids = pg.hidden_entity_ids;
+    page.capture_flags = pg.capture_flags;
+    out.push_back(std::move(page));
+  }
+  return out;
+}
+
 SkpModel build_model(RawParsed&& p, const ParseOptions& o) {
   SkpModel m;
   m.version = std::move(p.version);
@@ -222,6 +249,7 @@ SkpModel build_model(RawParsed&& p, const ParseOptions& o) {
   auto resolve_layers = [&](RawDefinition& d) {
     for (auto& i : d.builder.instances) resolve_layer(i.layer);
     for (auto& f : d.builder.faces) resolve_layer(f.second.layer);
+    for (auto& e : d.builder.edge_layers) resolve_layer(e.second);
     for (auto& section : d.builder.section_planes) resolve_layer(section.layer);
     for (auto& cl : d.builder.construction_lines) resolve_layer(cl.layer);
     for (auto& cp : d.builder.construction_points) resolve_layer(cp.layer);
@@ -252,23 +280,9 @@ SkpModel build_model(RawParsed&& p, const ParseOptions& o) {
   }
   // Convert pages (saved scenes) - hidden layer ids resolve to names;
   // unknown ids (stale refs) are dropped.
-  for (auto& pg : p.pages) {
-    Page page;
-    page.name = pg.name;
-    page.eye = pg.eye;
-    page.target = pg.target;
-    page.up = pg.up;
-    page.fov = pg.fov;
-    page.parallel = pg.parallel;
-    page.ortho_height = pg.ortho_height;
-    page.selected = pg.selected;
-    for (auto id : pg.hidden_layer_ids) {
-      auto it = p.layer_id_to_name.find(id);
-      if (it != p.layer_id_to_name.end()) page.hidden_layers.push_back(it->second);
-    }
-    m.pages.push_back(std::move(page));
-  }
+  m.pages = build_pages(p);
   m.camera = p.camera;
+  m.unread_root_entities = p.unread_root_entities;
   // Convert model-level linear dimensions (VFF; world space).
   for (auto& dm : p.dimensions) {
     Dimension dim;
@@ -320,6 +334,11 @@ SkpModel build_model(RawParsed&& p, const ParseOptions& o) {
     m.styles.push_back({std::move(s.name), std::move(s.description), s.front_color, s.back_color,
                         std::move(s.items), std::move(s.watermarks), std::move(s.folder), s.active,
                         s.working_copy, s.modified});
+  if (p.face_colors) {
+    m.face_front_color = p.face_colors->first;
+    m.face_back_color = p.face_colors->second;
+  }
+  m.color_by_tag = p.color_by_tag;
   return m;
 }
 }  // namespace openskp

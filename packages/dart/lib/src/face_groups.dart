@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'core.dart';
 import 'errors.dart';
 import 'geometry.dart';
 import 'triangulator.dart';
@@ -17,28 +18,38 @@ import 'triangulator.dart';
 /// triangulation, UV seams, normals and front/back handling by
 /// construction rather than by parallel maintenance.
 ///
-/// Faithful to the pre-existing baked behavior it was extracted from: an
-/// unpainted face falls back to the caller-supplied fallbackColor for
-/// color, but its material (and therefore texture tile size) is resolved
-/// from the face's OWN materialId/backMaterialId only - an instance's
-/// painted material is not consulted for texture purposes here. That is an
-/// existing characteristic of this port (TypeScript's reference
-/// additionally falls back to the inherited material itself for texture
-/// tile size on unpainted faces), preserved rather than changed by this
-/// extraction.
+/// An unpainted face side inherits the enclosing painted component or
+/// group's material (texture image, tile size, opacity and colorize flags
+/// included) via the caller's `resolveMaterial` fallback; when nothing up
+/// the instance path is painted, its color falls back to `fallbackColor` /
+/// `fallbackBackColor`.
 
 class LocalFaceGroup {
   final (int, int, int) color;
   final double transparency;
   final bool doubleSided;
   final int? textureIndex;
+  final bool unpaintedBack;
+  final bool colorized;
+  final int colorizeType;
+  final String? materialName;
   final List<(double, double, double)> localVerts = [];
   final List<(double, double)> localUvs = [];
   final List<List<double>> normalsAccum = [];
   final List<List<int>> localFaces = [];
+  final List<int> backTriangles = [];
   final Map<(int, double, double), int> localVMap = {};
 
-  LocalFaceGroup(this.color, this.doubleSided, this.textureIndex, this.transparency);
+  LocalFaceGroup(
+    this.color,
+    this.doubleSided,
+    this.textureIndex,
+    this.transparency, [
+    this.unpaintedBack = false,
+    this.colorized = false,
+    this.colorizeType = 0,
+    this.materialName,
+  ]);
 }
 
 /// The resolved material's overall opacity: 1.0 fully opaque, 0.0 fully
@@ -52,19 +63,28 @@ class LocalFaceGroup {
 double resolveTransparency(RawMaterial? mat) =>
     mat == null ? 1.0 : (mat.a / 255.0) * mat.transparency;
 
-/// Key: (color, doubleSided, textureIndex, transparency).
-typedef FaceGroupKey = ((int, int, int), bool, int?, double);
+/// Key: (color, doubleSided, textureIndex, transparency, unpaintedBack, colorized, colorizeType, materialName).
+typedef FaceGroupKey = ((int, int, int), bool, int?, double, bool, bool, int, String?);
 
 /// Everything [buildLocalFaceGroups] needs from its caller that isn't the
 /// builder itself.
 class FaceGroupContext {
   final RawMaterial? Function(int?) resolveMaterial;
-  final int? Function(RawTexture?) textureIndexFor;
+  final int? Function(RawTexture?, [String?]) textureIndexFor;
 
-  /// Color an unpainted face falls back to (already resolved by the
-  /// caller: the instance's inherited paint color, or the effective
-  /// layer's color when nothing is inherited).
+  /// Color an unpainted face side falls back to (already resolved by the
+  /// caller: the instance's inherited paint color, or, when nothing is
+  /// inherited, the model's front face color or the layer's color).
   final (int, int, int) fallbackColor;
+
+  /// Same as [fallbackColor] for a face's back side when it differs (the
+  /// model's back face color). `null` means [fallbackColor].
+  final (int, int, int)? fallbackBackColor;
+
+  /// Per-face tag colour lookup (`face.layerId -> (r, g, b)?`), active when
+  /// `unpaintedFaces == 'tag'` (or the file carries no style face colours)
+  /// and no instance paint is inherited (#697).
+  final (int, int, int)? Function(int?)? faceTagColor;
 
   /// Identifies the definition in a triangulation failure.
   final int? definitionId;
@@ -73,8 +93,21 @@ class FaceGroupContext {
     required this.resolveMaterial,
     required this.textureIndexFor,
     required this.fallbackColor,
+    this.fallbackBackColor,
+    this.faceTagColor,
     this.definitionId,
   });
+}
+
+((int, int, int), (int, int, int))? unpaintedStyleColors(
+  RawParsed parsed,
+  String? unpaintedFaces,
+) {
+  final mode = unpaintedFaces ?? 'style';
+  if (mode != 'style' && mode != 'tag') {
+    throw ArgumentError.value(mode, 'unpaintedFaces', 'Must be "style" or "tag"');
+  }
+  return mode == 'style' ? parsed.faceColors : null;
 }
 
 /// Inverse of a row-major 3x3 matrix, via the cofactor/adjugate method.
@@ -94,13 +127,17 @@ List<double> _invert3x3(List<double> m) {
   ];
 }
 
+/// Below this `|Z x n|` length, SketchUp treats a face as horizontal
+/// (measured against SketchUp 2025's SDK: 9.9e-4 snaps, 1.0e-3 turns).
+const double _uvVerticalTolerance = 1e-3;
+
 /// Face-plane basis vectors (xr, yr) for UV projection, from a face normal.
 ((double, double, double), (double, double, double)) faceUvBasis((double, double, double) n) {
   final (nx, ny, nz) = n;
   final cx = -ny, cy = nx;
   final clen = sqrt(cx * cx + cy * cy);
-  if (clen < 1e-9) {
-    return ((1.0, 0.0, 0.0), (0.0, nz >= 0 ? 1.0 : -1.0, 0.0));
+  if (clen < _uvVerticalTolerance) {
+    return ((nz >= 0 ? 1.0 : -1.0, 0.0, 0.0), (0.0, 1.0, 0.0));
   }
   final xr = (cx / clen, cy / clen, 0.0);
   final yr = (ny * xr.$3 - nz * xr.$2, nz * xr.$1 - nx * xr.$3, nx * xr.$2 - ny * xr.$1);
@@ -153,12 +190,14 @@ List<int> reconstructLoopVertices(List<(int, int)> loop, Map<int, (int?, int?)> 
 /// Group a definition's faces by resolved material identity, in local
 /// space.
 ///
-/// A face whose front/back resolve to the SAME color is emitted once with
-/// doubleSided set; a face whose sides genuinely differ is emitted as two
-/// single-sided triangle sets (one normal-wound front, one reverse-wound
-/// back) so each side keeps its own color.
+/// A face whose front and back resolve to the same material, or are both
+/// unpainted with the same color, is emitted once with doubleSided set; a
+/// face whose sides differ is emitted as two single-sided triangle sets
+/// (one normal-wound front, one reverse-wound back) so each side keeps its
+/// own material and color.
 Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, FaceGroupContext ctx) {
   final faceGroups = <FaceGroupKey, LocalFaceGroup>{};
+  final fallbackBackColor = ctx.fallbackBackColor ?? ctx.fallbackColor;
 
   void addSide(
     List<List<int>> triangles,
@@ -169,16 +208,39 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
     RawMaterial? mat,
     List<double>? uvTransform,
     (double, double, double) xr,
-    (double, double, double) yr,
-  ) {
+    (double, double, double) yr, {
+    bool unpaintedBack = false,
+  }) {
     // faces are batched per emitted material, so the texture has to be
     // part of the key too - otherwise two differently-textured faces with
     // the same average color end up in one group with one image
-    final texIndex = ctx.textureIndexFor(mat?.texture);
+    final texIndex = ctx.textureIndexFor(mat?.texture, mat?.name);
+    final colorized = mat != null && texIndex != null && mat.colorized;
+    final colorizeType = colorized ? mat.colorizeType : 0;
     final transparency = resolveTransparency(mat);
-    final key = (color, doubleSided, texIndex, transparency);
+    final materialName = (mat != null && mat.name.isNotEmpty) ? mat.name : null;
+    final key = (
+      color,
+      doubleSided,
+      texIndex,
+      transparency,
+      unpaintedBack,
+      colorized,
+      colorizeType,
+      materialName,
+    );
     final group = faceGroups.putIfAbsent(
-        key, () => LocalFaceGroup(color, doubleSided, texIndex, transparency));
+        key,
+        () => LocalFaceGroup(
+              color,
+              doubleSided,
+              texIndex,
+              transparency,
+              unpaintedBack,
+              colorized,
+              colorizeType,
+              materialName,
+            ));
 
     final tex = mat?.texture;
     final tileW = (tex != null && tex.xScale > 1e-9) ? tex.xScale : 1.0;
@@ -218,6 +280,9 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
         faceIndices.add(idx);
       }
       if (faceIndices.length == 3) {
+        if (reverse) {
+          group.backTriangles.add(group.localFaces.length);
+        }
         group.localFaces.add(faceIndices);
       }
     }
@@ -228,8 +293,13 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
 
     final frontMat = ctx.resolveMaterial(fData.materialId);
     final backMat = ctx.resolveMaterial(fData.backMaterialId);
-    final frontColor = (frontMat != null) ? (frontMat.r, frontMat.g, frontMat.b) : ctx.fallbackColor;
-    final backColor = (backMat != null) ? (backMat.r, backMat.g, backMat.b) : ctx.fallbackColor;
+    final faceFallback = (ctx.faceTagColor != null && (frontMat == null || backMat == null))
+        ? ctx.faceTagColor!(fData.layerId)
+        : null;
+    final frontColor =
+        (frontMat != null) ? (frontMat.r, frontMat.g, frontMat.b) : (faceFallback ?? ctx.fallbackColor);
+    final backColor =
+        (backMat != null) ? (backMat.r, backMat.g, backMat.b) : (faceFallback ?? fallbackBackColor);
 
     final loops = <List<int>>[];
     for (final loop in fData.loops) {
@@ -253,11 +323,26 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
     final uvTransform = fData.uvTransform;
     final uvTransformBack = fData.uvTransformBack;
 
-    if (frontColor == backColor) {
-      addSide(triangles, fn, frontColor, true, false, frontMat, uvTransform, xr, yr);
+    final sameSide = (frontMat == null && backMat == null)
+        ? frontColor == backColor
+        : identical(frontMat, backMat);
+    if (sameSide) {
+      addSide(triangles, fn, frontColor, true, false, frontMat, uvTransform, xr,
+          yr);
     } else {
       addSide(triangles, fn, frontColor, false, false, frontMat, uvTransform, xr, yr);
-      addSide(triangles, fn, backColor, false, true, backMat, uvTransformBack, xr, yr);
+      addSide(
+        triangles,
+        fn,
+        backColor,
+        false,
+        true,
+        backMat,
+        uvTransformBack,
+        xr,
+        yr,
+        unpaintedBack: frontMat == null && backMat == null,
+      );
     }
   }
 

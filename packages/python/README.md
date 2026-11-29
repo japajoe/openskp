@@ -10,15 +10,19 @@ Parse, write, and convert `.skp` files without SketchUp. No SDK. No license. Jus
 
 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer](https://iamahsanmehmood.github.io/openskp/) · 📖 [Docs](https://iamahsanmehmood.github.io/openskp/docs/) · [Changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md)
 
+![A house model read from a .skp file, turning around](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
+
+Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions). If OpenSKP is useful to you, a [star on GitHub](https://github.com/iamahsanmehmood/openskp) helps others find it.
+
 > [!IMPORTANT]
 > This project was built by reverse engineering a proprietary binary format. It is not affiliated with or endorsed by Trimble Inc. or SketchUp.
 
 ## What is OpenSKP?
 
-OpenSKP is the first and only open-source, cross-platform parser for SketchUp
+OpenSKP is an open-source, cross-platform parser for SketchUp
 binary files — reverse-engineered from both the modern **VFF container**
 (SketchUp 2021+) and the classic **MFC `CArchive`** container (SketchUp
-2013–2020). It gives you full programmatic access to geometry, materials,
+4–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives you full programmatic access to geometry, materials,
 components, layers, and metadata, with no SketchUp installation and no
 proprietary SDK required. The same parser and export API also ship as
 first-class packages for TypeScript, .NET, Dart, and C++ — see the
@@ -26,17 +30,17 @@ first-class packages for TypeScript, .NET, Dart, and C++ — see the
 cross-language picture.
 
 This Python package can also *write* new `.skp` files from scratch, and
-edit existing ones, validated feature-by-feature against the real
-SketchUp SDK (see [Writing](#writing) below) — the same writer is also
-available in TypeScript, .NET, Dart, and C++.
+edit existing ones, validated against SketchUp's C library (see
+[Writing](#writing) below) — writers also ship in TypeScript, .NET, Dart,
+and C++ (see [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)).
 
 ## Features
 
 - **Full-fidelity parsing** — vertices, edges, faces, normals, UV
   coordinates, nested component hierarchies, layers/tags, materials,
   textures, styles, and dynamic-component attributes.
-- **Both SketchUp file generations** — modern VFF (2021+) and legacy MFC
-  (2013–2020) containers, transparently, behind one `parse()` call.
+- **Both SketchUp file generations** — modern VFF (2021+) and classic MFC
+  (SketchUp 4–2020) containers, transparently, behind one `parse()` call.
 - **Scene baking** — an opt-in `build_scene()` pass resolves the full placed
   scene graph to world-space, triangulated, export-ready geometry.
 - **Native multi-format conversion** — glTF (GLB), Wavefront OBJ/MTL, STL,
@@ -54,9 +58,9 @@ available in TypeScript, .NET, Dart, and C++.
   materials (solid + PNG/JPEG textures), layers, nested component
   definitions and groups, instance rotation/visibility, and custom
   attribute dictionaries — or load and extend an existing file with
-  `open_existing()`. No SDK involved; every feature validated against
-  the real SketchUp SDK. Also available in TypeScript, .NET, Dart, and
-  C++. See [Writing](#writing) below.
+  `open_existing()`. No SDK at runtime; validated against SketchUp's C
+  library. Writers also ship in TypeScript, .NET, Dart, and C++ (see
+  [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)). See [Writing](#writing) below.
 
 ## Installation
 
@@ -123,11 +127,42 @@ meta = json_export.to_dict(model, scene=scene)
 json_export.export(model, "output.json", scene=scene)
 ```
 
+STL contains only the front winding of each SketchUp face, including faces
+painted differently on each side; STL does not carry colour. GLB and the
+colour-capable OBJ, PLY, DXF, IFC and Fragments exports retain separately
+painted sides.
+
+### Colorized textures in GLB
+
+When `textures=True` (the default) is passed to `glb.export()` / `glb.to_glb()`
+or `instanced_glb.export()` / `instanced_glb.to_instanced_glb()` with
+`openskp[textures]` (`Pillow`) installed, colorized PNG and JPEG textures are
+baked with SketchUp's hue shift or tint (within 1/255 of SketchUp's own result)
+and paired with a white material factor, while JPEG EXIF `APP1` orientation
+blocks are stripped without re-encoding. Without `Pillow`, PNG and JPEG textures
+are still embedded and colorized ones keep their material tint factor, logging
+one warning.
+
+## CLI
+
+Installing `openskp` also provides an `openskp` command-line tool:
+
+```bash
+# Inspect version, units, counts, tags, and materials
+openskp info model.skp
+
+# Convert to .glb, .obj, .stl, .ply, .dxf, .ifc, or .json (inferred from extension)
+openskp convert model.skp output.glb
+openskp convert model.skp output.obj
+openskp convert model.skp output.ifc
+```
+
 ## Writing
 
 OpenSKP can also *create* new `.skp` files from scratch — a genuine,
-from-scratch binary writer for the legacy MFC `CArchive` format (SketchUp
-2013–2020), with no SketchUp SDK involved at any point. Feature-complete
+from-scratch binary writer that emits a **SketchUp 2017 (`{17.0.1}`)** classic
+MFC `CArchive` file (spliced into a bundled blank-document scaffold, readable in
+SketchUp 2017+), with no SketchUp SDK involved at any point. Feature-complete
 for common modeling needs and validated feature-by-feature against the
 real SketchUp SDK: geometry, materials
 (solid + PNG/JPEG textures), layers (with color and default visibility),
@@ -147,7 +182,7 @@ fallback for non-planar input. `openskp.open_existing()` can also load an
 *existing* legacy-format file and rebuild it as a new builder, so more
 geometry can be added to it before saving (see
 [Editing an existing file](#editing-an-existing-file) below). See
-[`openskp/create.py`](src/openskp/create.py) for the full scope notes.
+[`openskp/create.py`](https://github.com/iamahsanmehmood/openskp/blob/main/packages/python/src/openskp/create.py) for the full scope notes.
 
 The same writer is also available in TypeScript, .NET, Dart, and C++ —
 see each package's own README, or
@@ -216,6 +251,41 @@ builder.add_face(wall, holes=[window])
 builder.save("output.skp")
 ```
 
+### Writing VFF (SketchUp 2021+) files
+
+Python also has a native VFF writer, `openskp.create_vff`. It starts from a
+SketchUp-written template (the bundled empty SketchUp 2025 document by
+default) and extends that document's record tree, so the file keeps every
+engine-level section SketchUp needs and gets a recomputed ZIP/integrity
+header. Its shared methods follow `create()`'s names, argument order,
+defaults and `SkpWriteError` cases, so the same model-building code can use
+either writer:
+
+```python
+from openskp import create_vff
+
+builder = create_vff()
+red = builder.add_material("Red", (255, 0, 0))
+tag = builder.add_layer("Roof", (0, 153, 135))
+with builder.add_component_definition("Box") as box:
+    box.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+builder.add_instance(box, translation=(20, 0, 0), layer=tag)
+with builder.add_group("Base", translation=(0, 20, 0), layer=tag) as base:
+    base.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+builder.add_circle((40, 0, 0), (0, 0, 1), 10, attributes={"kind": "circle"})
+builder.save("modern.skp")
+```
+
+This version covers the container/template and integrity word, faces (holes,
+edge flags, `auto_triangulate`, `front_uv`/`back_uv`), solid and image-textured
+materials, tags, component definitions and instances, (nested) groups,
+attribute dictionaries on faces/definitions/instances/groups (plus the
+VFF-only `set_model_attributes`), and polyline/circle/arc curves. Texts,
+dimensions, guides, section planes and scenes are follow-up work;
+`open_existing()` does not yet extend VFF sources, and `add_image` is not
+implemented. `set_guid` and the default `set_document_options` are supported;
+non-default document display settings are not encoded yet.
+
 ### Editing an existing file
 
 `create()` only ever starts from a blank scaffold. To load an *existing*
@@ -242,7 +312,7 @@ builder.save("building_edited.skp")
 `warnings` lists anything the source file had that couldn't be
 faithfully reproduced (a projected/draped texture falling back to
 default projection, a colorized material's tint, and several others) —
-see [`openskp/edit.py`](src/openskp/edit.py) for the complete, itemized
+see [`openskp/edit.py`](https://github.com/iamahsanmehmood/openskp/blob/main/packages/python/src/openskp/edit.py) for the complete, itemized
 scope.
 
 ### Generating code from a file
@@ -275,20 +345,27 @@ starting code, or for a diffable, reviewable text representation of a
 | `openskp.transforms` | 3D matrix transforms and coordinate conversion |
 | `openskp.export` | GLB, OBJ/MTL, STL, PLY, DXF, IFC4, and JSON exporters |
 | `openskp.create` | Writer — build new `.skp` files from scratch |
+| `openskp.create_vff` | Writer — build new VFF (SketchUp 2021+) files from a template |
 | `openskp.edit` | Load an existing legacy `.skp` file and rebuild it as a new writer |
 
 ## Requirements
 
-- Python ≥ 3.10
-- NumPy ≥ 1.20
-- Trimesh ≥ 3.0
-- Shapely ≥ 1.8
+- Python ≥ 3.10 (tested on 3.10–3.14)
+- `numpy >= 2.2.6` (prebuilt wheel)
+- `trimesh >= 3.0`
+- `shapely >= 1.8` (prebuilt wheel)
+- `defusedxml >= 0.7.1`
+- `mapbox_earcut >= 1.0` (prebuilt wheel)
+
+Optional extras:
+- `openskp[textures]`: `pillow >= 12.3.0` (bakes colorized PNG/JPEG textures in GLB exports)
+- `openskp[fragments]`: `flatbuffers >= 24.0`
 
 ## Used in Production
 
 OpenSKP powers the SketchUp import pipeline for
-[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform with
-nearly 200 active users) and [IngeTrazo](https://ingetrazo.com/) (a
+[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform) and
+[IngeTrazo](https://ingetrazo.com/) (a
 SketchUp-alternative 3D modeler with a BIM → IFC bridge). Using OpenSKP in
 your own project? [Open an issue](https://github.com/iamahsanmehmood/openskp/issues)
 or a PR to get added here.

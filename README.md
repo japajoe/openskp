@@ -1,27 +1,57 @@
 <div align="center">
 
-<img src="assets/logo.png" width="400" Height="400" alt="OpenSKP logo"/>
+**English** · [Português (Brasil)](README.pt-BR.md)
 
-### The Open-Source SketchUp File Toolkit
+<img src="assets/logo.png" width="150" alt="OpenSKP logo"/>
 
-**Parse, write, and convert `.skp` files natively in five languages. No SDK. No license. Just code.**
+# OpenSKP
 
-### 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer (Drag-and-Drop)](https://iamahsanmehmood.github.io/openskp/) · 📖 [Browse the Docs Site](https://iamahsanmehmood.github.io/openskp/docs/)
+**Read, write and convert SketchUp `.skp` files. No SketchUp, no SDK, no license key.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+Python · TypeScript · .NET · Dart · C++ · Rust
+
 [![PyPI](https://img.shields.io/pypi/v/openskp.svg?logo=pypi&logoColor=white&label=pypi)](https://pypi.org/project/openskp/)
 [![npm](https://img.shields.io/npm/v/openskp.svg?logo=npm&logoColor=white)](https://www.npmjs.com/package/openskp)
 [![NuGet](https://img.shields.io/nuget/v/OpenSkp.svg?logo=nuget&logoColor=white)](https://www.nuget.org/packages/OpenSkp)
 [![Pub](https://img.shields.io/pub/v/openskp.svg?logo=dart&logoColor=white&label=pub.dev)](https://pub.dev/packages/openskp)
 [![C++](https://img.shields.io/github/v/release/iamahsanmehmood/openskp?filter=cpp-v*&logo=cplusplus&logoColor=white&label=cpp)](https://github.com/iamahsanmehmood/openskp/releases?q=cpp-)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+<br>
+[![PyPI downloads](https://static.pepy.tech/badge/openskp/month)](https://pepy.tech/projects/openskp)
+[![npm downloads](https://img.shields.io/npm/dm/openskp.svg?logo=npm&logoColor=white)](https://www.npmjs.com/package/openskp)
+[![Contributors](https://img.shields.io/github/contributors/iamahsanmehmood/openskp.svg)](https://github.com/iamahsanmehmood/openskp/graphs/contributors)
 [![GitHub Stars](https://img.shields.io/github/stars/iamahsanmehmood/openskp?style=social)](https://github.com/iamahsanmehmood/openskp)
-[![NEW: Fragments export](https://img.shields.io/badge/NEW-Fragments%20(.frag)%20export%2C%20Python%20%2B%20C%2B%2B-3ecf8e)](docs/DEVELOPER_GUIDE.md#fragments-export)
 
----
+### [Try it in your browser](https://iamahsanmehmood.github.io/openskp/) · [Documentation](https://iamahsanmehmood.github.io/openskp/docs/) · [openskp.com](https://openskp.com) · [Discussions](https://github.com/iamahsanmehmood/openskp/discussions)
 
-*Open-source SketchUp binary file parser, writer, and converter for Python, TypeScript, .NET, Dart, and C++*
+<img src="assets/demo.gif" width="760" alt="A house model read from a .skp file, turning around"/>
 
-[Quick Start](#-quick-start) · [Features](#-features) · [Built by AI](#-built-by-ai-too) · [Used in Production](#-used-in-production) · [Documentation](#-documentation) · [Contributing](#-contributing)
+<sub>[modern_house.skp](examples/web-viewer/samples/modern_house.skp): written with [a Python script](examples/web-viewer/samples/make_modern_house.py), read and converted to GLB by OpenSKP, without SketchUp.</sub>
+
+</div>
+
+```bash
+pip install openskp
+```
+
+```python
+from openskp import SkpFile
+from openskp.export import glb
+
+skp = SkpFile.open("house.skp")
+model = skp.parse()                  # layers, components, faces, materials, scenes ...
+glb.export(skp, "house.glb")         # ... or OBJ, STL, PLY, DXF, IFC4 and JSON
+```
+
+The same in [TypeScript](#-typescript--javascript), [.NET](#-net--c), [Dart](#-dart--flutter), [C++](#%EF%B8%8F-c17--cmake) and [Rust](packages/rust/README.md).
+
+<div align="center">
+
+**⭐ If OpenSKP is useful to you, please [give it a star](https://github.com/iamahsanmehmood/openskp). It helps others find it.**
+
+**Want to help?** Start with a [good first issue](https://github.com/iamahsanmehmood/openskp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), or ask in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions).
+
+[Quick Start](#-quick-start) · [Features](#-features) · [Built by AI](#-built-by-ai-too) · [Featured](#-featured) · [Used in Production](#-used-in-production) · [Built with OpenSKP](#-built-with-openskp) · [Documentation](#-documentation) · [Contributing](#-contributing)
 
 </div>
 
@@ -29,17 +59,14 @@
 
 ## 🌟 What is OpenSKP?
 
-OpenSKP is the **first and only** open-source, cross-platform toolkit for SketchUp (`.skp`) binary files — built entirely through reverse engineering, with no SketchUp application or proprietary SDK required at any point.
+OpenSKP is an open-source toolkit for SketchUp (`.skp`) files, built entirely through reverse engineering. Each language has its own native implementation, not a binding around a shared core.
 
-**Reading** is available in **five languages** — Python, TypeScript, .NET, Dart, and C++ — parsing both the modern **VFF container** (2021+) and the classic **MFC `CArchive`** container (2013–2020) into full programmatic access: geometry, materials, components, layers, and more.
+- **Read** SketchUp 2021+ files and the classic ones from SketchUp 4 to 2020 ([known exceptions](docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)): geometry, materials and textures, components, tags, scenes, dimensions and attributes.
+- **Write** real, editable models from scratch, or extend an existing file with `open_existing()`: `create()` and `open_existing()` save files in the SketchUp 2017 classic format in every language, and Python (on `main`) also has `create_vff()` for SketchUp 2021+ VFF files. See [Write capabilities](docs/DEVELOPER_GUIDE.md#write-capabilities) and [how each writer is checked](docs/LANGUAGE_PARITY.md#writer-validation).
+- **Convert** to GLB, OBJ, STL, PLY, DXF, IFC4 and JSON without a CAD or BIM SDK; also to and from Fragments (`.frag`). See [Export capabilities](docs/DEVELOPER_GUIDE.md#export-capabilities).
+- **Generate code** that rebuilds a model, for example as a start for an AI coding agent or to compare two models as text. See [Generating code from a file](docs/DEVELOPER_GUIDE.md#generating-code-from-a-file).
 
-**Writing** is available in **all five languages**: a from-scratch legacy-format writer (`openskp.create()` / `create()` / `SkpCreate.NewFile()` / `openskp::create()` — see the [Quick Start](#-quick-start) below for the exact call per language) that produces real, editable geometry — materials and textures, layers, nested component definitions and groups, circular/arc curves, freeform polylines, faces with holes cut out — plus an editor (`openskp.open_existing()` / `openExisting()` / `SkpEdit.OpenExisting()` / `openskp::open_existing()`) that loads a file that already exists and extends it. Every writer feature is validated against the real SketchUp SDK, not just against this project's own reader, and it holds up rebuilding complex, real architectural models — not only synthetic test fixtures. Landed in Python first; TypeScript, .NET, Dart, and C++ now match it feature-for-feature, each verified against the same SDK oracle. See [Write capabilities](docs/DEVELOPER_GUIDE.md#write-capabilities) in the Developer Guide for the full picture, including the naming convention each language follows.
-
-**Generating code** turns a parsed file into a source-code transcript instead of an opaque binary: `openskp.to_python_code()` / `toTypeScriptCode()` / `Codegen.ToCSharpCode()` / `toDartCode()` / `to_cpp_code()` walks a model and emits human-readable, re-runnable source that calls the same language's own writer API to rebuild an equivalent file — materials (including textures with explicit UV pins), layers, nested definitions in dependency order, faces with holes, and instance-level paint and names. Useful for handing a real model to an AI coding agent as editable starting code, or getting a diffable, reviewable text representation of a `.skp` file. See [Generating code from a file](docs/DEVELOPER_GUIDE.md#generating-code-from-a-file).
-
-**Converting** puts reading and writing together: OpenSKP is a genuine **SketchUp file converter**, not just a parser with an export bolt-on. Every one of the five languages natively converts a `.skp` file to **7 formats** — glTF (GLB), Wavefront OBJ/MTL, STL, PLY, DXF 3D (AutoCAD), IFC4 (BIM), and JSON — with no third-party CAD/BIM SDK involved, and the DXF converter specifically verified against real desktop AutoCAD, not just lenient readers. Converting `.skp` *into* other formats is fully shipped today; converting *other* formats into `.skp` (glTF/IFC/OBJ → SketchUp) is a planned future direction built on the now-mature writer, not yet under way.
-
-**🆕 Direct BIM export (Fragments)** — the newest capability: `openskp.export.fragments` / `openskp::to_fragments()` converts a `.skp` file straight to [ThatOpen's Fragments](https://github.com/ThatOpen/engine_fragment) (`.frag`) format, the FlatBuffers-based format real BIM web viewers (`@thatopen/fragments`) load — with **no IFC intermediate step**, eliminating the slow downstream re-parse a viewer would otherwise pay for. **Python and C++ today, neither on a package registry yet** — real, fully tested, tagged GitHub releases ([Python](https://github.com/iamahsanmehmood/openskp/releases/tag/preview-python-v1.3.2), [C++](https://github.com/iamahsanmehmood/openskp/releases/tag/preview-cpp-v1.3.1)), installable by pinning the tag directly; C++ measured roughly 5-9x faster end to end than the Python pipeline on the same real files. See [Fragments export](docs/DEVELOPER_GUIDE.md#fragments-export) for the full API and known limitations, stated plainly.
+Python, TypeScript, .NET, Dart and C++ are published packages; Rust is on `main` and not on crates.io yet. Not every feature is in every language: see the [feature table](#-feature-support-by-language).
 
 > [!IMPORTANT]
 > This project was built by reverse engineering a proprietary binary format. It is not affiliated with or endorsed by Trimble Inc. or SketchUp.
@@ -51,25 +78,52 @@ OpenSKP is the **first and only** open-source, cross-platform toolkit for Sketch
 | Feature | Status | Description |
 |:--------|:------:|:------------|
 | **Parse SKP 2021+ (VFF)** | ✅ | Full support for the modern VFF binary container |
-| **Parse SKP 2013–2020 (legacy MFC)** | ✅ | Broad support for the classic MFC `CArchive` container — same output shape as VFF. A real version-compatibility sweep found 11/15 old-format test files parse cleanly (up from 8/15 — [#310](https://github.com/iamahsanmehmood/openskp/pull/310) fixed the V7/V8/2013 cluster); the remaining 4 hit a known, tracked parsing gap — see [ROADMAP.md](ROADMAP.md#known-bugs) |
+| **Parse classic SKP 4–2020 (MFC)** | ✅ | Classic MFC `CArchive` container — same output shape as VFF. SketchUp 4–2020 are supported (SketchUp 3 too on `main` since #705, not released yet), with a known gap on one SketchUp 5 file in the wild — see [docs/LANGUAGE_PARITY.md § 4](docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support) |
 | **3D Geometry Extraction** | ✅ | Vertices, edges, faces, normals, and UV coordinates |
 | **Component Hierarchy** | ✅ | Nested component definitions and instance transforms |
 | **Scene Baking / Triangulation** | ✅ | Opt-in scene baking: full placed scene graph resolved to world-space, triangulated, GLB-ready — in all five languages |
 | **Layers / Tags** | ✅ | Layer definitions with colors and visibility (`hidden` state) — fully exposed across all five languages |
 | **Materials & Textures** | ✅ | Material properties, colors, transparency, colorized materials, and embedded texture images |
-| **Styles** | ✅ | Front/back face colors for unpainted faces |
-| **Dynamic Components** | ✅ | Extracts dynamic component attribute key-value pairs for both modern (2021+) and legacy (2013–2020) files, in all five languages |
+| **Styles** | ✅ | `styles[].front_color`/`back_color` (2021+), the model's face colours `face_front_color`/`face_back_color` ([#533](https://github.com/iamahsanmehmood/openskp/issues/533)), and `color_by_tag` (on `main`, [#697](https://github.com/iamahsanmehmood/openskp/issues/697)) across SketchUp 4–2025; scenes show unpainted faces in those colours |
+| **Dynamic Components** | 🔶 | Instance and face attribute dictionaries extracted in all five languages (2021+ and pre-2021); **definition- and model-level** attribute dictionaries (Dynamic Components formulas/options) are complete in Python only, see [the table](docs/LANGUAGE_PARITY.md#2-feature-matrix) |
 | **Observability** | ✅ | Opt-in progress reporting + structured, location-carrying parse errors — see [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) |
 | **Convert to GLB / OBJ / STL / PLY / DXF 3D / IFC4 / JSON** | ✅ | Native, from-scratch conversion to glTF (GLB), Wavefront OBJ, STL, PLY, DXF 3D (AutoCAD Polyface Mesh), IFC4 (BIM), and JSON metadata — available in all five languages, no third-party CAD/BIM SDK involved — see [Export capabilities](docs/DEVELOPER_GUIDE.md#export-capabilities) |
-| **Convert to Fragments (.frag)** | ✅ | Direct SketchUp → [ThatOpen Fragments](https://github.com/ThatOpen/engine_fragment) export for BIM web viewers, no IFC intermediate. Available in all five languages as of 1.3.0. See [Fragments export](docs/DEVELOPER_GUIDE.md#fragments-export) |
-| **Read a Fragments (.frag) file back** | ✅ | OpenSKP's 6th input format alongside `.skp` — parses any real `.frag` file (this project's own output, ThatOpen's real `IfcImporter` output, or anyone else's) into a scene that rides every other export above for free. Available in **all five languages**. See [Reading a .frag file back](docs/DEVELOPER_GUIDE.md#reading-a-frag-file-back) |
-| **Write native `.skp` files** | ✅ | Build new `.skp` files from scratch — geometry (including genuine circular/arc curves, freeform polylines, faces with holes cut out, and non-planar auto-triangulation), solid/textured materials, layers, nested component definitions and groups, instance rotation/visibility, and custom attribute dictionaries. No SDK involved — every feature validated against the real SketchUp SDK, in all five languages. See [Write capabilities](docs/DEVELOPER_GUIDE.md#write-capabilities) |
+| **Convert to Fragments (.frag)** | ✅ | Direct SketchUp → [ThatOpen Fragments](https://github.com/ThatOpen/engine_fragment) export for BIM web viewers, no IFC intermediate. Published in Python (`openskp[fragments]`), TypeScript, .NET (`OpenSkp.Fragments`), and C++; on `main` (not published to pub.dev) in Dart (`openskp_fragments`). See [docs/LANGUAGE_PARITY.md § Fragments](docs/LANGUAGE_PARITY.md#fragments-frag-support) and [Fragments export](docs/DEVELOPER_GUIDE.md#fragments-export) |
+| **Read a Fragments (.frag) file back** | ✅ | Parses `.frag` `SHELL` geometry into an `InstancedScene` (`CIRCLE_EXTRUSION` samples are skipped with a warning). Python is verified on a real ThatOpen `IfcImporter` file as well as OpenSKP output; TypeScript, .NET, Dart (on `main`, not published), and C++ are verified on OpenSKP round-trips. See [docs/LANGUAGE_PARITY.md § Fragments](docs/LANGUAGE_PARITY.md#fragments-frag-support) and [Reading a .frag file back](docs/DEVELOPER_GUIDE.md#reading-a-frag-file-back) |
+| **Write native `.skp` files** | ✅ | Build new `.skp` files from scratch — geometry (including genuine circular/arc curves, freeform polylines, faces with holes cut out, and non-planar auto-triangulation), solid/textured materials, layers, nested component definitions and groups, instance rotation/visibility, and custom attribute dictionaries. No SDK at runtime — Python and C++ are checked against SketchUp's C library, while TypeScript, .NET, and Dart are checked byte-for-byte against Python in CI. See [Writer validation](docs/LANGUAGE_PARITY.md#writer-validation) and [Write capabilities](docs/DEVELOPER_GUIDE.md#write-capabilities) |
 | **Edit existing `.skp` files** | ✅ | Load an existing legacy-format file and extend it — reuses its materials, layers, and component definitions, adds new geometry or instances, and saves a new file. All five languages. See [Editing an existing file](docs/DEVELOPER_GUIDE.md#editing-an-existing-file) |
 | **Generate rebuild code from a file** | ✅ | Turn a parsed `.skp` file into a human-readable, re-runnable source-code transcript that calls the same language's own writer API to rebuild it — materials, textures, layers, nested definitions, holes, instance-level paint and names. All five languages. See [Generating code from a file](docs/DEVELOPER_GUIDE.md#generating-code-from-a-file) |
-| **AI coding-agent ready** | ✅ | A generic, well-documented writer API (no object-specific helpers needed) that AI coding agents can compose freely — proven on real generated models (furniture, a house, an executive desk, a smartphone modeled from a photo) across two independent AI agents, each built from a natural-language prompt with no primitives library involved. See [AI-Generated Models](docs/AI_MODELING.md) |
-| **Streaming / low-memory parsing** | ✅ | Peak memory bounded by the largest single definition, not the whole file — see [Memory architecture](docs/ARCHITECTURE.md#memory-architecture) |
-| **Pure Implementation** | ✅ | No SketchUp SDK, no native dependencies, no license required |
+| **AI coding-agent ready** | ✅ | A generic, well-documented writer API (no object-specific helpers needed) that AI coding agents can compose freely — proven on five generated models across two AI coding agents (the three pictured screenshots come from one agent, Antigravity, while screenshots for the first agent's chair and house models are pending), each built from a natural-language or reference-photo prompt with no primitives library involved. See [AI-Generated Models](docs/AI_MODELING.md) |
+| **Streaming / low-memory parsing** | ✅ | Lazy top-level TLV walk bounds walk memory per definition in Python, TypeScript, and C++ (`.NET`/Dart unwrap `F401` only, and TypeScript's materialized `SkpModel` hits V8 heap limits on ~300 MB files) — see [Memory architecture](docs/ARCHITECTURE.md#memory-architecture) and [Performance](docs/DEVELOPER_GUIDE.md#performance) |
+| **No SketchUp SDK** | ✅ | No SketchUp install or license required. TypeScript, .NET, Dart, and Rust use no native dependencies; C++ builds `miniz`, `TinyGLTF`, and `FlatBuffers` headers privately via CMake; Python requires `numpy`, `shapely`, `mapbox_earcut` (prebuilt native wheels), `trimesh`, and `defusedxml` |
 | **Cross-Platform** | ✅ | Works on Linux, macOS, and Windows |
+
+---
+
+## 📺 Featured
+
+OpenSKP and its Blender and FreeCAD add-ons have been covered by [Blender 3D Architect](https://www.youtube.com/@blender3darchitect), a YouTube channel about Blender for architecture:
+
+<table>
+<tr>
+<td align="center" width="50%">
+<a href="https://www.youtube.com/watch?v=q-Gjsa4tuPU"><img src="https://img.youtube.com/vi/q-Gjsa4tuPU/mqdefault.jpg" alt="Blender and FreeCAD Can Now Read and Write SketchUp Files (video)" width="100%"></a><br>
+<b>Blender and FreeCAD Can Now Read and Write SketchUp Files</b><br>
+<sub>Blender 3D Architect · October 2026</sub>
+</td>
+<td align="center" width="50%">
+<a href="https://www.youtube.com/watch?v=M43s__dC3FM"><img src="https://img.youtube.com/vi/M43s__dC3FM/mqdefault.jpg" alt="Blender 5.3 Just Made Importing SketchUp Files Easier Than Ever (video)" width="100%"></a><br>
+<b>Blender 5.3 Just Made Importing SketchUp Files Easier Than Ever</b><br>
+<sub>Blender 3D Architect · November 2026</sub>
+</td>
+</tr>
+</table>
+
+Also mentioned in:
+
+- **Blender 3D Architect:** [BIMCraft Just Broke Revit's File Lock-In](https://www.youtube.com/watch?v=0uX-DMzZo10), which compares BIMCraft to "the same kind of breakthrough that OpenSKP brought to the SketchUp world"
+- **Hacker News:** the front-page thread on [KetchUp, an open-source SketchUp alternative](https://news.ycombinator.com/item?id=50418176), where a commenter notes it reads SketchUp files with OpenSKP
+- **Digital Production:** [IngeTrazo: A Home for the Render Farm](https://digitalproduction.com/2026/10/08/ingetrazo-open-source-architectural-modelling/), covering IngeTrazo's `.skp` import through OpenSKP
 
 ---
 
@@ -79,12 +133,62 @@ OpenSKP isn't just a library — it's the SketchUp-parsing engine behind real, a
 
 | Project | Description | How it uses OpenSKP |
 |:--------|:-------------|:---------------------|
-| <img width="82" height="69" alt="image" src="https://frame-smart.com/assets/img/logo.png" /> [FrameSmart](https://frame-smart.com/) | A 3D collaboration platform for viewing, sharing, and collaborating on 3D models together with their metadata (IFC, SketchUp, and more) — hosted on Linux, with nearly 200 active users. | Powers FrameSmart's entire SketchUp import pipeline, end to end. |
+| <img width="82" height="69" alt="image" src="https://frame-smart.com/assets/img/logo.png" /> [FrameSmart](https://frame-smart.com/) | A 3D collaboration platform for viewing, sharing, and collaborating on 3D models together with their metadata (IFC, SketchUp, and more) — hosted on Linux. | Powers FrameSmart's entire SketchUp import pipeline, end to end. |
 |<img width="82" height="69" alt="image" src="https://ingetrazo.com/images/logo.png" /> [IngeTrazo](https://ingetrazo.com/) | A free, Linux-first 3D modeler for civil engineering and architecture — a SketchUp alternative with a BIM → IFC bridge. | Replaced IngeTrazo's Wine + proprietary SketchUp DLL dependency as its native `.skp` import backend. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/users/rayscaper-dark.svg" /><img width="120" alt="Rayscaper" src="assets/users/rayscaper-light.svg" /></picture> [Rayscaper](https://rayscaper.com/) | A photorealistic render plugin for SketchUp that updates live as you model. | Reads `.skp` models through OpenSKP. |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/users/modlumi-dark.svg" /><img width="120" alt="Modlumi" src="assets/users/modlumi-light.svg" /></picture> [Modlumi](https://modlumi.com/) | A practical 3D modeling app for independent designers and craftspeople, on Windows and in the browser. | Opens and imports existing `.skp` models through OpenSKP. |
+| [Sawhorse](https://sawhorse3d.com/) | A free, local-first, SketchUp-style push/pull modeler for woodworkers and makers, in the browser and on the desktop. | Opens `.skp` files through the `openskp` npm package. |
 
 Using OpenSKP in your own project? [Open an issue](https://github.com/iamahsanmehmood/openskp/issues) or a PR to add it here.
+
+---
+
+## 🌍 Built with OpenSKP
+
+Beyond the production apps above, other developers have built OpenSKP into their own software. These are the public projects we could find on GitHub in November 2026; each one names OpenSKP in its code, notices or docs.
+
+### Apps that open or save `.skp` through OpenSKP
+
+| Project | What it is | How it uses OpenSKP |
+|:--------|:-----------|:--------------------|
+| [Rodeo](https://rodeo.build) | Free, open-source drawing and 3D modelling in the browser | Opens `.skp` files and saves the 3D model as `.skp` with the npm package (reader and writer) |
+| [Hestia BIM](https://www.hestiabim.com) | Browser-based BIM for residential architecture | Imports SketchUp furniture with the npm package |
+| [Serpentine3D](https://github.com/chisomobanzi/Serpentine3D) | Open-source NURBS surface modeller on OpenCASCADE | Imports `.skp` on Linux, Windows and Mac with the Python package |
+| [ToonStudio](https://www.toonstudio.cloud/) | Webtoon and web-novel creation platform | Imports SketchUp models as 3D backgrounds with the npm package |
+| [DeepDraw](https://github.com/lihang185/deepdraw) | Lightweight SketchUp alternative from China ([archieast.com](http://www.archieast.com)) | Its `.skp` import is the OpenSKP C++ library, built in through pybind11 |
+| [PushForm](https://github.com/PushForm/pushform-app) | 2D/3D push/pull modeller for carpenters, architects and landscapers | Depends on the npm package for `.skp` files |
+| [Arch3D](https://dsalesarchitect.github.io/arch3d/) | Lightweight BIM authoring in Rust and OpenGL | Reads `.skp` meshes through OpenSKP |
+| [SketchyUp](https://github.com/zygote55/sketchyup) | Native Linux 3D modeller (C++20, Qt 6) | Bundles a pinned copy of OpenSKP for `.skp` import |
+| [Workbench3D](https://github.com/drakeg/workbench3d) | 3D modeller | Depends on the npm package |
+| [ARCA](https://github.com/enygma-id/arca) | BIM-to-GIS converter (GeoJSON, GLB, CityJSON, CityGML) | Converts SketchUp models through an OpenSKP adapter |
+| [acoustic-spaces](https://github.com/naelolaiz/acoustic-spaces) | Room-acoustics simulation research | Reads the SketchUp room models of an acoustics dataset |
+| [sketchup-to-pdf-converter](https://helggaa.github.io/sketchup-to-pdf-converter/) | Browser `.skp` viewer and PDF exporter | Built with React, Three.js and OpenSKP |
+
+### Readers ported from OpenSKP or checked against it
+
+| Project | What it is | Link to OpenSKP |
+|:--------|:-----------|:----------------|
+| [ConstructCraft](https://constructcraft.net) | Open-source BIM authoring in Rust | Its `.skp` reader and writer are a Rust port of OpenSKP |
+| [Curiosity XRay.3D](https://github.com/curiosity-ai/x-ray-others) | 3D file reading for Curiosity's search platform | Its C# SketchUp reader follows OpenSKP's record layout, credited in its third-party notices |
+| [TeamCraft](https://warr-ev.github.io/TeamCraft/) | Open-source PDM/PLM in Rust | Vendors a Rust port of OpenSKP for SketchUp previews |
+| [Hoard](https://azazel-labs.github.io/Hoard/) | Game asset manager | Reads `.skp` with a Rust port of OpenSKP |
+| [ModelCraft](https://getcadcraft.com/apps/modelcraft) | Push/pull 3D modelling (CadCraft suite) | Its own reader, checked against OpenSKP's npm package |
+| [CivilKit CAD](https://civilkit.io/cad/) | B-rep CAD kernel in Rust and WebAssembly | Its `.skp` reader is checked against OpenSKP's output |
+| [skp2ifc](https://github.com/MTPython406/skp2ifc) | SketchUp to IFC4 converter in Python | Its reader is derived from OpenSKP |
+
+### Add-ons by other developers
+
+| Add-on | For | What it does |
+|:-------|:----|:-------------|
+| [SketchUp Imparator](https://github.com/gurkanerol/sketchup-imparator) | Blender | Native `.skp` importer with OpenSKP bundled inside |
+| [freecad_sketchup_plugin](https://github.com/djbarrow/freecad_sketchup_plugin) | FreeCAD | Opens `.skp` models with groups, components, colours and tags |
+| [ingetrazo-skp-dc-import](https://github.com/moominot/ingetrazo-skp-dc-import) | IngeTrazo | Imports SketchUp dynamic components |
+
+### Listed in
+
+[awesome-reverse-engineered](https://github.com/alexgaoth/awesome-reverse-engineered) · [3d-resources](https://github.com/devanshutak25/3d-resources) · [Awesome-AECO](https://github.com/osama-ata/Awesome-AECO) · [awesome-digital-built-environment](https://github.com/Z-Arghavan/awesome-digital-built-environment) · the [OSArch](https://osarch.org) software list
+
+Built something with OpenSKP that isn't here? [Open an issue](https://github.com/iamahsanmehmood/openskp/issues) or a PR to add it.
 
 ---
 
@@ -95,8 +199,8 @@ Trimble SDK, no SketchUp install:
 
 | Addon | Status | Repo |
 |:------|:-------|:-----|
-| **FreeCAD** | Import + export, real B-rep geometry (not a triangulated mesh). Materials/layers not yet carried over. | [freecad-openskp](https://github.com/iamahsanmehmood/freecad-openskp) |
-| **Blender** | Import + export, collection-instancing architecture (a component placed 1,000 times costs one mesh, not 1,000). Materials/layers not yet carried over. | [blender-openskp](https://github.com/iamahsanmehmood/blender-openskp) |
+| **FreeCAD** | Import + export, real B-rep geometry (not a triangulated mesh), with the component hierarchy, colours, textures and tags. | [freecad-openskp](https://github.com/iamahsanmehmood/freecad-openskp) |
+| **Blender** | Import + export, collection-instancing architecture (a component placed 1,000 times costs one mesh, not 1,000). Materials (with shared shader node groups), textures, tags, scene cameras, texts and dimensions on import; components, colours and tags on export. | [blender-openskp](https://github.com/iamahsanmehmood/blender-openskp) · [Blender Extensions](https://extensions.blender.org/add-ons/openskp-import-export/) |
 
 Both are early and under active development — real bugs get found and
 fixed by testing against real files, not by waiting until everything's
@@ -115,12 +219,10 @@ for anything specific to FreeCAD/Blender behavior.
 | 🎯 **Dart / Flutter** | [![Pub](https://img.shields.io/pub/v/openskp.svg?label=)](https://pub.dev/packages/openskp) | ✅ Available | `dart pub add openskp` |
 | ⚙️ **C++17** | [![C++](https://img.shields.io/github/v/release/iamahsanmehmood/openskp?filter=cpp-v*&label=)](https://github.com/iamahsanmehmood/openskp/releases?q=cpp-) | ✅ Source package | `find_package(OpenSkp CONFIG REQUIRED)` |
 
-All five languages are on **1.5.0** as of the 2026-11-03 synchronized
-release — same version number, not identical capability: Python carries a
-few things (writing scenes, per-edge and per-face layer ids, loose-edge
-curve scene support) the other four don't have yet, and C++ has a few
-writer options (guides, document options) the other four don't. All five parse both the modern VFF (2021+)
-and classic MFC (2013–2020) `.skp` containers, and support the same
+All five languages are on **1.7.0** as of the 2026-11-25 synchronized
+release. The version number is the same, the capability nearly so: Python alone
+writes scenes (`add_scene`) — and, on `main`, 2021+ VFF files (`create_vff`) and a CLI (`openskp info` / `convert`) — and a few smaller differences are listed below. All five parse both the modern VFF (2021+)
+and classic MFC (SketchUp 4–2020) `.skp` containers, and support the same
 opt-in scene-baking (`buildScene()`) and observability APIs. Full detail
 on what differs between languages, and which real SketchUp file versions
 actually parse today, is in the section right below.
@@ -136,40 +238,33 @@ condensed version.
 
 | Feature | Python | TypeScript | .NET | Dart | C++ |
 |:---|:---:|:---:|:---:|:---:|:---:|
-| Parse VFF (2021+) & legacy MFC (2013–2020) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Geometry, layers, materials/textures, styles, Dynamic Components | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Attribute dicts: multiple dictionaries per entity | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Attribute dicts: full 9-value-type support (`Point3d`/`Length`/nested lists) | ✅ | ❌ | ❌ | ❌ | ❌ str only |
-| Attribute dicts surfaced in GLB/JSON metadata export (not just IFC Psets) | ✅ | n/a | n/a | n/a | ✅ |
+| Parse VFF (2021+) & classic MFC (SketchUp 4–2020; [§4](docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Geometry, layers, materials/textures | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Styles, model face colours (`face_front_color`/`face_back_color`, used in scenes), and `color_by_tag` (on `main`) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Dynamic Components / attribute dicts (instance/face in all 5; definition and model dicts complete in Python) | ✅ | 🔶 | 🔶 | 🔶 | 🔶 |
+| Attribute dicts: multi-dictionary + typed values (`Point3d`/`Length`/nested lists; 9/9 classic and VFF) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Attribute dicts surfaced in GLB/JSON metadata export (not just IFC Psets) | ✅ | ❌ | ❌ | ❌ | ✅ JSON |
 | VFF pages/scenes + dimension parsing | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Legacy (pre-2021) pages/scenes reading | ✅ with cameras (2014–2020) | ✅ | ✅ | ✅ | ✅ |
-| Construction lines/points reading | ✅ legacy + VFF | ✅ | ✅ | ✅ | ✅ legacy + VFF |
+| Legacy (pre-2021) pages/scenes reading | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Construction lines/points reading | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Scene baking, instancing-preserving scene output | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Loose-edge curve support (structural framing) | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Loose-edge curve support (structural framing) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Writer: materials/layers/definitions/groups/faces/curves/images | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Writer: dimensions, section planes, construction geometry | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Writer: 2021+ VFF (`create_vff`) | 🔶 | ❌ | ❌ | ❌ | ❌ |
 | Writer: scenes (camera + hidden layers) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Editor (`open_existing()`), code generator | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Export: GLB / OBJ / STL / PLY / DXF / IFC4 / JSON | ✅ | ✅ | ✅ | ✅ | ✅ |
-| IFC export correctness fixes (units, layer visibility, Psets, classification) | ✅ | not checked | not checked | not checked | ✅ |
-| IFC curve/arc annotations (`IfcAnnotation`/`IfcArcIndex`) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **Fragments (`.frag`) export** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **Fragments (`.frag`) import** — 6th input format | ✅ | ✅ | ✅ | ✅ | ✅ |
+| IFC export correctness fixes (units, layer visibility, Psets, classification) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| IFC curve/arc annotations (`IfcAnnotation`/`IfcArcIndex`) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Fragments (`.frag`) export** ([details](docs/LANGUAGE_PARITY.md#fragments-frag-support)) | ✅ | ✅ | ✅ | 🔶 on `main`, not published | ✅ |
+| **Fragments (`.frag`) import** ([details](docs/LANGUAGE_PARITY.md#fragments-frag-support)) | ✅ | ✅ | ✅ | 🔶 on `main`, not published | ✅ |
 
 ### Real SketchUp file version support
 
-**Not every real old-format file parses today — stated plainly.** A
-14-file real-world version sweep (versions 3 through 2025, same project
-across its save history) found:
+Classic MFC files from **SketchUp 4 through 2020** and modern VFF files from **SketchUp 2021+** are read across all five languages, with one known exception (a real SketchUp 5 file in the wild fails in TypeScript); real SketchUp 3 files read in every reader on `main` since #705, not released yet. For writing, `create()` and `open_existing()` emit a **SketchUp 2017** (`{17.0.1}`) classic MFC scaffold (`blank_v17.skp`) in every language that SketchUp 2017 and newer open natively; in Python (on `main`), `create_vff()` also writes SketchUp 2021+ VFF files from a SketchUp 2025 template.
 
-| Result | Versions |
-|:---|:---|
-| ✅ Parse, build, and export cleanly — **Python reader** (TypeScript, .NET, Dart and C++ parse these saves too, since [#442](https://github.com/iamahsanmehmood/openskp/issues/442), with identical totals) | 2014, 2015, 2016, 2017, 2018, 2020, 2021, 2025, **V4**, **V6**, **V7, V8, 2013**, **2019** (fixed in [#385](https://github.com/iamahsanmehmood/openskp/pull/385), [#310](https://github.com/iamahsanmehmood/openskp/pull/310) and [#440](https://github.com/iamahsanmehmood/openskp/pull/440)) |
-| ❌ Fail — root causes tracked in [issue #284](https://github.com/iamahsanmehmood/openskp/issues/284) | V3 in every reader (synthetic V3 files parse); V5 is a corrupted, 0-byte save |
-
-That sweep was run with the Python reader. Since [#442](https://github.com/iamahsanmehmood/openskp/issues/442) the other four readers parse every legacy save of the same project as well (all but V3 and the corrupted V5), with identical vertex, edge, face and instance totals - 32,982 / 40,925 / 9,652 / 150 - on each, equal to its 2021 and 2025 saves; the build and export checks above were run with Python only.
-
-Full per-version error table and investigation notes: [docs/LANGUAGE_PARITY.md § 4](docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support).
+Full per-version, per-language status table and evidence (synthetic fixtures, SDK-written files, and the real-world multi-version sweep): **[docs/LANGUAGE_PARITY.md § 4](docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)**.
 
 ---
 
@@ -390,9 +485,11 @@ builder->save("output.skp");
 The writer above is a generic, well-documented API on purpose — no
 `add_chair()` or `add_staircase()` helpers, just materials, faces,
 components, and instances. That turns out to make it an unusually good
-target for AI coding agents: every model below was generated from a
-natural-language (or reference-photo) prompt, by two *independent* AI
-agents, using nothing but the raw API documented above.
+target for AI coding agents: five showcase models have been generated from
+natural-language (or reference-photo) prompts across two AI coding agents,
+using nothing but the raw API documented above (the three pictured below
+were generated by Antigravity; screenshots for the first agent's chair and
+house models are pending):
 
 <table>
 <tr>
@@ -429,7 +526,7 @@ editing an existing one) from nothing but the same public API.
 graph TB
     subgraph read[" Reading and converting "]
         direction LR
-        SKP1[".skp file<br/>VFF 2021+ or<br/>legacy MFC 2013-2020"] --> WALK["Streaming TLV walk<br/>one top-level record<br/>at a time"]
+        SKP1[".skp file<br/>VFF 2021+ or<br/>classic MFC 4-2020"] --> WALK["Streaming TLV walk<br/>one top-level record<br/>at a time"]
         WALK --> RAW["Raw parsed data<br/>defs · layers ·<br/>materials · styles"]
         RAW --> PARSE["parse()<br/>-> SkpModel<br/>no scene resolution"]
         RAW --> SCENE["buildScene()<br/>-> Scene<br/>triangulated, world-space"]
@@ -438,7 +535,7 @@ graph TB
 
     subgraph write[" Writing and editing "]
         direction LR
-        NEW["create()"] --> SPLICE["Splice new entities into<br/>the blank-document scaffold"]
+        NEW["create()"] --> SPLICE["Splice new entities into<br/>SketchUp 2017 scaffold"]
         SKP2[".skp file<br/>to extend"] --> EDIT["open_existing()<br/>parse -> replay -> extend"]
         EDIT --> SPLICE
         SPLICE --> OUT["New .skp file"]
@@ -457,10 +554,13 @@ graph TB
 ```
 
 **Reading** streams the TLV tree one top-level record at a time rather
-than materializing the whole thing in memory — the reason OpenSKP
-handles real production files with 100,000+ component definitions;
-peak memory is bounded by the single largest top-level record, not the
-file's total size. `parse()` (light, per-definition) and `buildScene()`
+than materializing the whole thing in memory — enabling Python, .NET, and
+Dart to handle real production files with 100,000+ component definitions
+(in Python, TypeScript, and C++, walk memory is bounded per definition via
+`F901 > 7017 > 7117` unwrapping; `.NET` and `Dart` unwrap `F401` only, and
+TypeScript's materialized `SkpModel` still hits V8's per-object heap ceiling
+on ~300 MB files — see [Performance](docs/DEVELOPER_GUIDE.md#performance)).
+`parse()` (light, per-definition) and `buildScene()`
 (opt-in, full placed scene graph) are deliberately separate so the
 common case never pays for scene-graph resolution it doesn't need.
 
@@ -496,16 +596,25 @@ openskp/
 │   ├── typescript/            # 📘 TypeScript / JavaScript implementation — parse + write
 │   │   ├── src/                # index.ts, model.ts, legacy.ts, create.ts, edit.ts, observability.ts, ...
 │   │   └── tests/
-│   ├── dotnet/                # 🚀 .NET / C# implementation — parse + write
+│   ├── dotnet/                # 🚀 .NET / C# implementation — parse + write + Fragments
 │   │   ├── OpenSkp/            # Core.cs, Legacy.cs, Model.cs, Scene.cs, Create.cs, Edit.cs, ...
-│   │   └── OpenSkp.Tests/
+│   │   ├── OpenSkp.Tests/
+│   │   ├── OpenSkp.Fragments/  # Separate NuGet package for ThatOpen Fragments (.frag) export/import
+│   │   └── OpenSkp.Fragments.Tests/
 │   ├── dart/                  # 🎯 Dart / Flutter implementation — parse + write
 │   │   ├── lib/src/            # core.dart, legacy.dart, model.dart, scene.dart, create.dart, edit.dart, ...
 │   │   └── test/
-│   └── cpp/                   # ⚙️ C++17 / CMake implementation — parse + write
-│       ├── include/openskp/    # Public API (create.hpp, edit.hpp, ...)
-│       ├── src/                # Parser, scene, and writer implementation
-│       └── tests/
+│   ├── dart_fragments/        # 🎯 Dart Fragments (.frag) export/import (on main, not published to pub.dev)
+│   │   ├── lib/
+│   │   └── test/
+│   ├── cpp/                   # ⚙️ C++17 / CMake implementation — parse + write
+│   │   ├── include/openskp/    # Public API (create.hpp, edit.hpp, fragments_export.hpp, ...)
+│   │   ├── src/                # Parser, scene, writer, and exporter implementation
+│   │   └── tests/
+│   └── rust/                  # 🦀 Pure-Rust implementation (std only; not on crates.io yet)
+│       ├── src/                # Parser, scene, writer, and exporters
+│       ├── tests/
+│       └── viewer/             # In-browser wasm32 + WebGL2 viewer
 │
 ├── examples/
 │   ├── web-viewer/             # Drag-and-drop 3D viewer (TypeScript + Three.js),
@@ -514,11 +623,12 @@ openskp/
 │
 ├── docs/                       # 📖 Documentation
 │   ├── DEVELOPER_GUIDE.md      # Start here — the detailed cross-language guide
+│   ├── LANGUAGE_PARITY.md      # Canonical feature, version-support, Fragments, and writer-validation tables
 │   ├── AI_MODELING.md          # AI coding agents as a writer target, with real examples
 │   ├── OBSERVABILITY.md        # Progress reporting + structured errors, in depth
 │   ├── ARCHITECTURE.md         # Library architecture, memory model, writer design
 │   ├── API_DESIGN.md           # Cross-platform API quick reference
-│   ├── BINARY_FORMAT.md        # Reverse-engineered SKP format spec
+│   ├── BINARY_FORMAT.md        # Reverse-engineered 2021+ VFF/TLV format spec
 │   └── assets/                 # Images referenced by the docs above
 │
 ├── research/                   # 🔬 Research notes
@@ -573,23 +683,27 @@ metadata for placement/inspection rather than renderer-facing vertex data.
 
 > 📖 The above covers the modern VFF (2021+) container. Pre-2021 files use a
 > completely different container (a classic MFC `CArchive` object-graph
-> stream, no ZIP involved) — OpenSKP detects and handles both
+> stream, no ZIP involved) — OpenSKP detects and handles SketchUp 4–2020
 > transparently behind the same `parse()` call. See
-> [the Developer Guide's legacy-format section](docs/DEVELOPER_GUIDE.md#legacy-format-support-sketchup-20132020)
+> [docs/LANGUAGE_PARITY.md § 4](docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)
+> for per-version support, [the Developer Guide's legacy-format section](docs/DEVELOPER_GUIDE.md#legacy-format-support-sketchup-42020)
 > for details, and [docs/BINARY_FORMAT.md](docs/BINARY_FORMAT.md) for the
 > full VFF/TLV specification.
 
 ### Writing
 
-Every writer only ever produces the **legacy MFC** container above, never
-VFF — real SketchUp itself still writes MFC-format files when saving as an
-older version, and it's the format this project's writer/editor logic was
-reverse-engineered against first. Rather than synthesizing a file from
-nothing, each language's writer bundles a small, disclosed
-[SDK-authored blank-document scaffold](packages/python/src/openskp/create.py)
-and splices new class-ref/back-ref object-graph entities into it — the
+`create()` and `open_existing()` produce a **SketchUp 2017 (`{17.0.1}`) classic MFC**
+container in every language — SketchUp 2017 and newer open it natively, and it is
+the format this project's classic writer and editor were reverse-engineered
+against. Rather than synthesizing a file from nothing, each language's classic
+writer bundles a small, disclosed
+[SDK-authored SketchUp 2017 blank-document scaffold](packages/python/src/openskp/create.py)
+(`blank_v17.skp`) and splices new class-ref/back-ref object-graph entities into it — the
 same encoding [docs/BINARY_FORMAT.md](docs/BINARY_FORMAT.md) documents for
-reading, just inverted. See
+reading, just inverted. Python (on `main`) also provides
+[`create_vff()`](packages/python/src/openskp/create_vff.py), which writes
+modern **SketchUp 2021+ VFF** files by extending a bundled SketchUp 2025
+template and recomputing its ZIP/integrity header. See
 [Write capabilities](docs/DEVELOPER_GUIDE.md#write-capabilities) in the
 Developer Guide for the full API and behavior.
 
@@ -662,6 +776,15 @@ dotnet test
 cd packages/dart
 dart pub get
 dart test
+
+# C++
+cmake -S packages/cpp -B build/cpp -DOPENSKP_BUILD_TESTS=ON
+cmake --build build/cpp
+ctest --test-dir build/cpp --output-on-failure
+
+# Rust
+cd packages/rust
+cargo test --release
 ```
 
 Please read our [Contributing Guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md) before submitting a pull request.
@@ -681,7 +804,7 @@ OpenSKP is released under the [MIT License](LICENSE). You are free to use, modif
 This project would not be possible without:
 
 - [Noor Ali Qureshi](https://github.com/nooraliqureshi) — SketchUp 2025 support, older SKP version fixes, materials rendering support, and the TypeScript UTF-8 decoding fix.
-- [Marco Sumari](https://github.com/tuxiasumari) — material fidelity (textures, colourized materials, instance and back-side materials, per-face UV mapping), Image entities, styles, edge display flags, and full legacy MFC (SketchUp v8–v20) format support.
+- [Marco Sumari](https://github.com/tuxiasumari) — material fidelity (textures, colourized materials, instance and back-side materials, per-face UV mapping), Image entities, styles, edge display flags, and the initial classic MFC format reader.
 - [Thomas Loockx](https://github.com/thomasloockx) — the C++17 port, including the CMake package, cross-platform CI, and test suite.
 - The open-source community for inspiration and feedback
 - [Kaitai Struct](https://kaitai.io/) for binary format analysis patterns

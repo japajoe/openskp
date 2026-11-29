@@ -26,6 +26,16 @@ ByteBuffer uv_payload(const std::vector<double>* front, const std::vector<double
   return concat({tlv("DE05", {0x2a}), tlv("DD05", tlv("B136", tlv("B236", tlv("1027", sides))))});
 }
 
+TEST(Geometry, ScaleMaskIsFixedWidthAndDefaultsToZero) {
+  std::map<EntityId, RawDefinition> definitions;
+  const auto bytes = concat(
+      {tlv("7C15", concat({tlv("DE05", {1}), tlv("581B", tlv("5A1B", {0x78, 0x56, 0x34, 0x12}))})),
+       tlv("7C15", tlv("DE05", {2}))});
+  collect_definitions(parse_tlv_recursive(bytes, 0, bytes.size()), definitions);
+  EXPECT_EQ(definitions.at(1).no_scale_mask, 0x12345678u);
+  EXPECT_EQ(definitions.at(2).no_scale_mask, 0u);
+}
+
 TEST(Geometry, ReadsInstanceMaterialAndDefault) {
   auto painted =
       geometry(tlv("6419", concat({tlv("6719", {5}), tlv("D007", tlv("D107", {0x33, 0x73}))})));
@@ -200,6 +210,20 @@ TEST(Geometry, AttributeDictionariesDecodeBooleanValue) {
   EXPECT_EQ(yes.to_string(), "1");
 }
 
+TEST(Geometry, AttributeDictionariesDecodeTimeValue) {
+  // SketchUp 2025 `set_attribute(..., Time.at(1700000000))`: A438 { AC38 u32 }.
+  auto entries = concat({entry("time", tlv("AC38", {0x00, 0xF1, 0x53, 0x65})),
+                         entry("late", tlv("AC38", {0xFF, 0xFF, 0xFF, 0xFF})),
+                         entry("short", tlv("AC38", {1, 2, 3}))});
+  auto dicts = attribute_dicts_for(named_dict("d", entries));
+  const auto& time = dicts.at("d").at("time");
+  EXPECT_EQ(time.kind, ParsedAttribute::Kind::Integer);
+  EXPECT_EQ(time.integer, 1700000000);
+  EXPECT_EQ(dicts.at("d").at("late").integer, 4294967295);
+  EXPECT_EQ(dicts.at("d").at("late").to_string(), "4294967295");
+  EXPECT_EQ(dicts.at("d").at("short").kind, ParsedAttribute::Kind::Null);
+}
+
 TEST(Geometry, AttributeDictionariesDecodeIntegerValue) {
   auto dicts =
       attribute_dicts_for(named_dict("fbd-einfo", entry("angle", tlv("A738", i32_bytes(-7)))));
@@ -272,6 +296,34 @@ TEST(Geometry, AttributeDictionariesDecodeNestedArray) {
   ASSERT_EQ(cords.array.size(), 2u);
   EXPECT_EQ(cords.array[0].kind, ParsedAttribute::Kind::Array);
   EXPECT_EQ(cords.to_string(), "25.17,0.07,25.17,15.35");
+}
+
+TEST(Geometry, AttributeDictionariesKeepCommasForLeadingEmptyArrayElements) {
+  auto leading_null = concat({entry_value({}), entry_value(tlv("AD38", test::bytes("x")))});
+  auto two_nulls = concat({entry_value({}), entry_value({})});
+  auto leading_empty_str =
+      concat({entry_value(tlv("AD38", {})), entry_value(tlv("AD38", test::bytes("x")))});
+  auto leading_empty_arr =
+      concat({entry_value(tlv("AE38", {})), entry_value(tlv("AD38", test::bytes("x")))});
+  auto middle_null = concat({entry_value(tlv("A738", i32_bytes(1))), entry_value({}),
+                             entry_value(tlv("AD38", test::bytes("x")))});
+  auto trailing_null = concat({entry_value(tlv("AD38", test::bytes("x"))), entry_value({})});
+  auto entries = concat({
+      entry("leading_null", tlv("AE38", leading_null)),
+      entry("two_nulls", tlv("AE38", two_nulls)),
+      entry("leading_empty_str", tlv("AE38", leading_empty_str)),
+      entry("leading_empty_arr", tlv("AE38", leading_empty_arr)),
+      entry("middle_null", tlv("AE38", middle_null)),
+      entry("trailing_null", tlv("AE38", trailing_null)),
+  });
+  auto dicts = attribute_dicts_for(named_dict("dynamic_attributes", entries));
+  auto props = stringify_attr_dict(dicts.at("dynamic_attributes"));
+  EXPECT_EQ(props.at("leading_null"), ",x");
+  EXPECT_EQ(props.at("two_nulls"), ",");
+  EXPECT_EQ(props.at("leading_empty_str"), ",x");
+  EXPECT_EQ(props.at("leading_empty_arr"), ",x");
+  EXPECT_EQ(props.at("middle_null"), "1,,x");
+  EXPECT_EQ(props.at("trailing_null"), "x,");
 }
 
 TEST(Geometry, AttributeDictionariesLeaveUnrecognizedValueTagAsNull) {

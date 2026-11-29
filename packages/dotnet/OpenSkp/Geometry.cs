@@ -19,11 +19,15 @@ namespace OpenSkp
         public bool UvProjected;
         public bool UvProjectedBack;
         public bool Hidden;
+        public long PersistentId;
+        public long? LayerId;
     }
 
     internal sealed class GeometryBuilderInstance
     {
+        public string PersistentId = "";
         public long Offset;
+        public long? Id;
         public string? RefGuid;
         public long? RefIdx;
         public string? Name;
@@ -44,12 +48,10 @@ namespace OpenSkp
         public Dictionary<string, string>? Properties;
 
         /// <summary>Every attribute dictionary attached to this instance
-        /// (VFF only), keyed by the dictionary's own declared name, not just
-        /// the one "dynamic_attributes" dictionary Properties above covers -
-        /// see Geometry.ExtractAttributeDictionaries. Populated eagerly at
-        /// the same site as Properties, for the same reason (name-override
-        /// resolution in InstancedScene.cs needs to inspect whichever OTHER
-        /// dictionary a third-party plugin wrote, e.g. "FrameBuilder").</summary>
+        /// (both legacy MFC and VFF), keyed by the dictionary's own declared
+        /// name, not just the one "dynamic_attributes" dictionary Properties
+        /// above covers - see Geometry.ExtractAttributeDictionaries and
+        /// LegacyReaders.ExtractLegacyAttributeDictionaries.</summary>
         public Dictionary<string, Dictionary<string, object?>>? AttributeDicts;
     }
 
@@ -74,8 +76,11 @@ namespace OpenSkp
         public Dictionary<long, (double X, double Y, double Z)> Vertices = new Dictionary<long, (double, double, double)>();
         public Dictionary<long, (long? V1, long? V2)> Edges = new Dictionary<long, (long?, long?)>();
         public Dictionary<long, int> EdgeFlags = new Dictionary<long, int>();
+        public Dictionary<long, long> EdgeLayers = new Dictionary<long, long>();
         /// <summary>Edge id -> entity id of the Curve the edge belongs to (SketchUp's <c>Edge#curve</c>).</summary>
         public Dictionary<long, long> EdgeCurves = new Dictionary<long, long>();
+        /// <summary>Legacy edge slot -> persistent id (null for VFF, where edge id is already persistent).</summary>
+        public Dictionary<long, long>? EdgePids;
         /// <summary>Curve id -> its analytic arc, for the curves that are arcs.</summary>
         public Dictionary<long, ArcFrame> ArcCurves = new Dictionary<long, ArcFrame>();
         public Dictionary<long, GeometryBuilderFace> Faces = new Dictionary<long, GeometryBuilderFace>();
@@ -89,6 +94,36 @@ namespace OpenSkp
 
     internal static class Geometry
     {
+        private static readonly int[] WindowsGuidOrder =
+            { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+        /// <summary>Convert 16 Windows-order GUID bytes into canonical uppercase 32-hex UUID order.</summary>
+        public static string GuidFromWindowsBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length != 16)
+            {
+                throw new ArgumentException("GUID must contain exactly 16 bytes", nameof(bytes));
+            }
+            const string hex = "0123456789ABCDEF";
+            var chars = new char[32];
+            for (int idx = 0; idx < 16; idx++)
+            {
+                byte b = bytes[WindowsGuidOrder[idx]];
+                chars[idx * 2] = hex[b >> 4];
+                chars[idx * 2 + 1] = hex[b & 0x0F];
+            }
+            return new string(chars);
+        }
+
+        public static Dictionary<string, Dictionary<string, object?>> EntityAttributeDictionaries(List<TlvNode> nodes)
+        {
+            var entity = nodes.FirstOrDefault(n => n.Tag == "8813");
+            if (entity == null) return new Dictionary<string, Dictionary<string, object?>>();
+            var d007 = entity.Children.FirstOrDefault(c => c.Tag == "D007");
+            if (d007 == null) return new Dictionary<string, Dictionary<string, object?>>();
+            return ExtractAttributeDictionaries(d007);
+        }
+
         public static TlvNode? FindChildTag(List<TlvNode> nodes, string target)
         {
             foreach (var n in nodes)
@@ -208,12 +243,8 @@ namespace OpenSkp
         // for the same 8-byte float64 encoding depending on whether the
         // value is a Length or a plain Float - A738 int32, B438 Point3d,
         // B538 Vector3d (each 3 x f64, 24 bytes flat, no per-component
-        // tags). No native bool/time_t tag has been observed in real data
-        // yet - FrameBuilder itself stores booleans as the literal strings
-        // "true"/"false" - so those two of the format's 9 documented types
-        // are not decoded here either, matching Python's own
-        // _decode_vff_attr_value exactly (7/9, not 9/9 - the ceiling is
-        // real ground truth, not an arbitrary stopping point).
+        // tags), AA38 bool (one byte), AC38 time (u32 Unix seconds) -
+        // matching Python's own _decode_vff_attr_value exactly.
         private static readonly HashSet<string> VffAttrDoubleTags = new HashSet<string> { "AF38", "A938" };
 
         /// <summary>Decode one A438-wrapped attribute value node into a
@@ -231,8 +262,11 @@ namespace OpenSkp
             var tag = child.Tag;
             var payload = child.Payload;
             if (tag == "AD38") return Encoding.UTF8.GetString(payload);
+            if (tag == "AA38" && payload.Length == 1) return payload[0] != 0;
             if (VffAttrDoubleTags.Contains(tag) && payload.Length == 8) return Tlv.ReadF64(payload, 0);
             if (tag == "A738" && payload.Length == 4) return Tlv.ReadI32(payload, 0);
+            // a time: Unix seconds, unsigned as in classic files
+            if (tag == "AC38" && payload.Length == 4) return Tlv.ReadU32(payload, 0);
             if ((tag == "B438" || tag == "B538") && payload.Length == 24)
             {
                 return new double[] { Tlv.ReadF64(payload, 0), Tlv.ReadF64(payload, 8), Tlv.ReadF64(payload, 16) };
@@ -251,6 +285,7 @@ namespace OpenSkp
         public static string StringifyVffAttrValue(object? value)
         {
             if (value == null) return "";
+            if (value is bool b) return b ? "1" : "0";
             if (value is System.Collections.IEnumerable enumerable && value is not string)
             {
                 var parts = new List<string>();
@@ -468,6 +503,11 @@ namespace OpenSkp
                             {
                                 builder.EdgeFlags[eId.Value] = d307.Payload[0];
                             }
+                            var d207 = d007.Children.FirstOrDefault(c => c.Tag == "D207");
+                            if (d207 != null && d207.Payload.Length > 0)
+                            {
+                                builder.EdgeLayers[eId.Value] = Tlv.ParseVarInt(d207.Payload, 0, d207.Payload.Length);
+                            }
                         }
 
                         // BB0B = the parent Curve's entity id (Edge#curve).
@@ -560,6 +600,7 @@ namespace OpenSkp
                         }
 
                         long? faceMatId = null;
+                        long? faceLayerId = null;
                         double[]? uvFront = null;
                         double[]? uvBack = null;
                         bool faceHidden = false;
@@ -570,6 +611,11 @@ namespace OpenSkp
                             if (d107 != null)
                             {
                                 faceMatId = Tlv.ParseVarInt(d107.Payload, 0, d107.Payload.Length);
+                            }
+                            var d207 = d007.Children.FirstOrDefault(c => c.Tag == "D207");
+                            if (d207 != null && d207.Payload.Length > 0)
+                            {
+                                faceLayerId = Tlv.ParseVarInt(d207.Payload, 0, d207.Payload.Length);
                             }
                             var dc05 = d007.Children.FirstOrDefault(c => c.Tag == "DC05");
                             if (dc05 != null)
@@ -602,6 +648,7 @@ namespace OpenSkp
                             UvTransform = uvFront,
                             UvTransformBack = uvBack,
                             Hidden = faceHidden,
+                            LayerId = faceLayerId,
                         };
                     }
                 }
@@ -616,7 +663,7 @@ namespace OpenSkp
                     var guidNode = FindChildTag(nodesToSearch, "6819");
                     if (guidNode != null && guidNode.Payload.Length == 16)
                     {
-                        guid = Tlv.ToHexUpper(guidNode.Payload);
+                        guid = GuidFromWindowsBytes(guidNode.Payload);
                     }
                     var defIdxNode = FindChildTag(nodesToSearch, "6719");
                     if (defIdxNode != null)
@@ -640,11 +687,28 @@ namespace OpenSkp
                     long? instMatId = null;
                     bool instHidden = false;
                     long? instLayerId = null;
+                    string instPid = "";
                     Dictionary<string, string>? instProperties = null;
                     Dictionary<string, Dictionary<string, object?>>? instAttributeDicts = null;
                     var instD007 = el.Children.FirstOrDefault(c => c.Tag == "D007");
                     if (instD007 != null)
                     {
+                        var dc05 = instD007.Children.FirstOrDefault(c => c.Tag == "DC05");
+                        if (dc05 != null && dc05.Payload.Length > 0)
+                        {
+                            byte[] idb = dc05.Payload;
+                            if (idb.Length >= 6 && idb[0] == 0xDE && idb[1] == 0x05)
+                            {
+                                uint z = Tlv.ReadU32(idb, 2);
+                                if (z <= idb.Length - 6)
+                                {
+                                    var sub = new byte[z];
+                                    Array.Copy(idb, 6, sub, 0, (int)z);
+                                    idb = sub;
+                                }
+                            }
+                            instPid = Tlv.ToHexUpper(idb);
+                        }
                         var d107 = instD007.Children.FirstOrDefault(c => c.Tag == "D107");
                         if (d107 != null)
                         {
@@ -668,7 +732,9 @@ namespace OpenSkp
 
                     builder.Instances.Add(new GeometryBuilderInstance
                     {
+                        PersistentId = instPid,
                         Offset = el.Offset,
+                        Id = ExtractEntityId(el),
                         RefGuid = guid,
                         RefIdx = defIdx,
                         Name = name,
@@ -684,7 +750,8 @@ namespace OpenSkp
                 else if (tag == "6942")
                 {
                     // VFF construction line: 6A42 contains point/direction and
-                    // start/end distance parameters, eight little-endian doubles.
+                    // start/end distance parameters, eight little-endian doubles;
+                    // 6842 -> D007 holds D307 (display flags, +0x01 hidden) and D207 (layer id).
                     var body = FindChildTag(el.Children, "6A42");
                     if (body != null && body.Payload.Length >= 64)
                     {
@@ -697,24 +764,43 @@ namespace OpenSkp
                                 ? (point.X + direction.X * distance, point.Y + direction.Y * distance, point.Z + direction.Z * distance)
                                 : null;
                         }
+                        var flagsNode = FindChildTag(el.Children, "D307");
+                        bool clHidden = flagsNode != null && flagsNode.Payload.Length > 0 && (flagsNode.Payload[0] & 0x01) != 0;
+                        var layerNode = FindChildTag(el.Children, "D207");
+                        long? clLayerId = layerNode != null && layerNode.Payload.Length > 0
+                            ? Tlv.ParseVarInt(layerNode.Payload, 0, layerNode.Payload.Length)
+                            : (long?)null;
                         builder.ConstructionLines.Add(new ConstructionLine
                         {
                             Point = point,
                             Direction = direction,
                             Start = Endpoint(Tlv.ReadF64(p, 48)),
                             End = Endpoint(Tlv.ReadF64(p, 56)),
+                            Layer = clLayerId?.ToString() ?? "",
+                            LayerId = clLayerId,
+                            Hidden = clHidden,
                         });
                     }
                 }
                 else if (tag == "6C42")
                 {
-                    // VFF construction point: 6D42 stores its 3D position.
+                    // VFF construction point: 6D42 stores its 3D position;
+                    // 6842 -> D007 holds D307 (display flags) and D207 (layer id).
                     var pos = FindChildTag(el.Children, "6D42");
                     if (pos != null && pos.Payload.Length >= 24)
                     {
+                        var flagsNode = FindChildTag(el.Children, "D307");
+                        bool cpHidden = flagsNode != null && flagsNode.Payload.Length > 0 && (flagsNode.Payload[0] & 0x01) != 0;
+                        var layerNode = FindChildTag(el.Children, "D207");
+                        long? cpLayerId = layerNode != null && layerNode.Payload.Length > 0
+                            ? Tlv.ParseVarInt(layerNode.Payload, 0, layerNode.Payload.Length)
+                            : (long?)null;
                         builder.ConstructionPoints.Add(new ConstructionPoint
                         {
                             Position = (Tlv.ReadF64(pos.Payload, 0), Tlv.ReadF64(pos.Payload, 8), Tlv.ReadF64(pos.Payload, 16)),
+                            Layer = cpLayerId?.ToString() ?? "",
+                            LayerId = cpLayerId,
+                            Hidden = cpHidden,
                         });
                     }
                 }
@@ -727,7 +813,12 @@ namespace OpenSkp
 
         // ── Layer / material ID lookups (used by Core.FullParse) ──────────
 
-        public static void CollectLayers(List<TlvNode> nodes, Dictionary<long, string> layerIdToName, Dictionary<string, bool>? layerHidden = null)
+        public static void CollectLayers(
+            List<TlvNode> nodes,
+            Dictionary<long, string> layerIdToName,
+            Dictionary<string, bool>? layerHidden = null,
+            Dictionary<string, long>? layerStyles = null,
+            Dictionary<string, string>? layerFolderToName = null)
         {
             foreach (var el in nodes)
             {
@@ -744,6 +835,38 @@ namespace OpenSkp
                                 long lId = ParseIdFromDc05(dc05.Payload);
                                 string lName = Encoding.UTF8.GetString(nameNode.Payload);
                                 layerIdToName[lId] = lName;
+
+                                if (layerFolderToName != null)
+                                {
+                                    var matWrap = FindChildTag(child.Children, "8F3C");
+                                    if (matWrap != null && matWrap.Payload.Length >= 6)
+                                    {
+                                        var pl = matWrap.Payload;
+                                        int pos = 0;
+                                        while (pos <= pl.Length - 6)
+                                        {
+                                            uint subSize = Tlv.ReadU32(pl, pos + 2);
+                                            if (pos + 6 + subSize > pl.Length) break;
+                                            if (pl[pos] == 0xC8 && pl[pos + 1] == 0x32)
+                                            {
+                                                int ip = pos + 6;
+                                                int iend = pos + 6 + (int)subSize;
+                                                while (ip <= iend - 6)
+                                                {
+                                                    uint iSize = Tlv.ReadU32(pl, ip + 2);
+                                                    if (ip + 6 + iSize > iend) break;
+                                                    if (pl[ip] == 0xCC && pl[ip + 1] == 0x32)
+                                                    {
+                                                        string folder = Encoding.UTF8.GetString(pl, ip + 6, (int)iSize);
+                                                        layerFolderToName[folder] = lName;
+                                                    }
+                                                    ip += 6 + (int)iSize;
+                                                }
+                                            }
+                                            pos += 6 + (int)subSize;
+                                        }
+                                    }
+                                }
 
                                 // 8E3C: a single byte, 1 = hidden / 0 = visible -
                                 // confirmed byte-for-byte against a real
@@ -763,11 +886,69 @@ namespace OpenSkp
                                         layerHidden[lName] = hiddenNode.Payload[0] == 1;
                                     }
                                 }
+                                if (layerStyles != null)
+                                {
+                                    var styleNode = FindChildTag(child.Children, "913C");
+                                    if (styleNode != null && styleNode.Payload.Length > 0)
+                                    {
+                                        long sid = ParseIdFromDc05(styleNode.Payload);
+                                        if (sid != 0)
+                                        {
+                                            layerStyles[lName] = sid;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                CollectLayers(el.Children, layerIdToName, layerHidden);
+                CollectLayers(el.Children, layerIdToName, layerHidden, layerStyles, layerFolderToName);
+            }
+        }
+
+        private static void CollectLineStylesBuf(byte[] payload, Dictionary<long, string> lineStyles)
+        {
+            foreach (var (rtag, rbody) in Tlv.ParseFlat(payload))
+            {
+                if (rtag == "7640")
+                {
+                    long id = 0;
+                    string name = "";
+                    foreach (var (ctag, cbody) in Tlv.ParseFlat(rbody))
+                    {
+                        if (ctag == "DC05" && cbody.Length > 0)
+                        {
+                            id = ParseIdFromDc05(cbody);
+                        }
+                        else if (ctag == "7740")
+                        {
+                            name = Encoding.UTF8.GetString(cbody);
+                        }
+                    }
+                    if (id != 0 && name.Length > 0)
+                    {
+                        lineStyles[id] = name;
+                    }
+                }
+                else if (rbody.Length > 0)
+                {
+                    CollectLineStylesBuf(rbody, lineStyles);
+                }
+            }
+        }
+
+        public static void CollectLineStyles(List<TlvNode> nodes, Dictionary<long, string> lineStyles)
+        {
+            foreach (var el in nodes)
+            {
+                if (el.Tag == "0802" && el.Payload.Length > 0)
+                {
+                    CollectLineStylesBuf(el.Payload, lineStyles);
+                }
+                else if (el.Children.Count > 0)
+                {
+                    CollectLineStyles(el.Children, lineStyles);
+                }
             }
         }
 
@@ -798,6 +979,8 @@ namespace OpenSkp
             public bool ShadowsFaceSun;
             public bool IsImage;
             public bool IsGroup;
+            public Dictionary<string, Dictionary<string, object?>> AttributeDictionaries =
+                new Dictionary<string, Dictionary<string, object?>>();
             public GeometryBuilder Builder = new GeometryBuilder();
         }
 
@@ -817,7 +1000,7 @@ namespace OpenSkp
                     {
                         if (child.Tag == "7D15" && child.Payload.Length == 16)
                         {
-                            guid = Tlv.ToHexUpper(child.Payload);
+                            guid = GuidFromWindowsBytes(child.Payload);
                         }
                         else if (child.Tag == "7E15")
                         {
@@ -866,6 +1049,7 @@ namespace OpenSkp
                             ShadowsFaceSun = shadowsFaceSun,
                             IsImage = isImage,
                             IsGroup = isGroup,
+                            AttributeDictionaries = EntityAttributeDictionaries(el.Children),
                             Builder = builder,
                         };
                     }
@@ -912,15 +1096,59 @@ namespace OpenSkp
         private static readonly XNamespace StyleNs = "http://sketchup.google.com/schemas/sketchup/1.0/style";
         private static readonly XNamespace TypesNs = "http://sketchup.google.com/schemas/1.0/types";
 
+        private static readonly Regex MaterialOpenTagRegex =
+            new Regex(@"<(?:[A-Za-z_][\w.-]*:)?material\b([^>]*)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex MaterialNameAttrRegex =
+            new Regex(@"(?:^|\s)name\s*=\s*(?:""([^""]*)""|'([^']*)')", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex XmlEntityRegex =
+            new Regex(@"&(lt|gt|amp|apos|quot|#\d+|#x[0-9a-fA-F]+);", RegexOptions.Compiled);
+
+        private static string? ExtractRawMaterialXmlName(string xmlText)
+        {
+            var tm = MaterialOpenTagRegex.Match(xmlText);
+            if (!tm.Success) return null;
+            var am = MaterialNameAttrRegex.Match(tm.Groups[1].Value);
+            if (!am.Success) return null;
+            string raw = am.Groups[1].Success ? am.Groups[1].Value : am.Groups[2].Value;
+            string eolNormalized = raw.Replace("\r\n", "\n").Replace("\r", "\n");
+            return XmlEntityRegex.Replace(eolNormalized, m =>
+            {
+                string ent = m.Groups[1].Value;
+                switch (ent)
+                {
+                    case "lt": return "<";
+                    case "gt": return ">";
+                    case "amp": return "&";
+                    case "apos": return "'";
+                    case "quot": return "\"";
+                    default:
+                        if (ent.Length > 1 && ent[0] == '#')
+                        {
+                            bool hex = ent.Length > 2 && (ent[1] == 'x' || ent[1] == 'X');
+                            var style = hex ? System.Globalization.NumberStyles.HexNumber : System.Globalization.NumberStyles.Integer;
+                            if (int.TryParse(ent.Substring(hex ? 2 : 1), style, System.Globalization.CultureInfo.InvariantCulture, out int cp)
+                                && cp >= 0 && cp <= 0x10FFFF)
+                            {
+                                return char.ConvertFromUtf32(cp);
+                            }
+                        }
+                        return m.Value;
+                }
+            });
+        }
+
         /// <summary>Parse one materials/&lt;folder&gt;/material.xml entry.
         /// xmlName is the archive path (e.g. "materials/Wood/material.xml"),
         /// used to resolve sibling texture image files.</summary>
         public static RawMaterial? ParseMaterialXml(ZipArchive zip, string xmlName, byte[] xmlData, SkpParseOptions? options = null)
         {
+            string xmlText = Encoding.UTF8.GetString(xmlData);
             XElement root;
             try
             {
-                root = XDocument.Parse(Encoding.UTF8.GetString(xmlData)).Root!;
+                root = XDocument.Parse(xmlText).Root!;
             }
             catch (Exception e)
             {
@@ -931,7 +1159,7 @@ namespace OpenSkp
             var matElem = root.Descendants(MatNs + "material").FirstOrDefault();
             if (matElem == null) return null;
 
-            string matName = (string?)matElem.Attribute("name") ?? "unknown";
+            string matName = ExtractRawMaterialXmlName(xmlText) ?? (string?)matElem.Attribute("name") ?? "unknown";
             int r = (int?)matElem.Attribute("colorRed") ?? 128;
             int g = (int?)matElem.Attribute("colorGreen") ?? 128;
             int b = (int?)matElem.Attribute("colorBlue") ?? 128;
@@ -1089,6 +1317,35 @@ namespace OpenSkp
                 FrontColor = colors.TryGetValue("2002", out var fc) ? fc : ((int, int, int)?)null,
                 BackColor = colors.TryGetValue("2003", out var bc) ? bc : ((int, int, int)?)null,
             };
+        }
+
+        public static (string? UniformLayer, bool HasUntaggedFace) SummarizeFaceLayers(
+            GeometryBuilder builder,
+            Dictionary<long, string> layerIdToName)
+        {
+            if (builder.Faces.Count == 0) return (null, false);
+            bool allSame = true;
+            bool hasUntagged = false;
+            string? commonName = null;
+            foreach (var f in builder.Faces.Values)
+            {
+                string fname = "";
+                if (f.LayerId is long lid && lid != 0 && layerIdToName.TryGetValue(lid, out var resolved) && resolved != "Layer0")
+                {
+                    fname = resolved;
+                }
+                if (!string.IsNullOrEmpty(fname))
+                {
+                    if (commonName == null) commonName = fname;
+                    else if (commonName != fname) allSame = false;
+                }
+                else
+                {
+                    allSame = false;
+                    hasUntagged = true;
+                }
+            }
+            return (allSame ? commonName : null, hasUntagged);
         }
     }
 }

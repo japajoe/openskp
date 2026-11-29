@@ -16,13 +16,22 @@
  */
 
 import { RawPage } from './pages-dimensions';
-import { ArcFrame, GeometryBuilderFace, GeometryBuilderInstance, ParsedDefinition } from './geometry';
+import {
+  ArcFrame,
+  GeometryBuilder,
+  GeometryBuilderFace,
+  GeometryBuilderInstance,
+  ParsedDefinition,
+  VffAttrValue,
+  guidFromWindowsBytes,
+} from './geometry';
 import { EdgeFlagStore } from './edge-flags';
 import { DefaultVertexStore, type VertexStore } from './vertex-store';
 import { DefaultEdgeStore, type EdgeStore } from './edge-store';
 import { Material, Texture, ParsedRawData } from './model';
 import { SkpParseError } from './errors';
 import { ParseOptions, PROGRESS_INTERVAL, emitLog, emitProgress } from './observability';
+import { transformPoint } from './transforms';
 
 export class LegacyParseError extends Error {}
 
@@ -32,6 +41,7 @@ const STR_MARKER = new Uint8Array([0xff, 0xfe, 0xff]);
  * count that follows it (9 and 13 bytes occur in real files; the ceiling
  * leaves room without letting the probe wander into unrelated records). */
 const MAX_V20_FILLER_PAD = 29;
+const MAX_LEGACY_DEPTH = 64;
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
@@ -319,14 +329,17 @@ export class Archive {
   r: R;
   slots = new Map<number, SlotEntry>();
   classSlot = new Map<string, number>();
+  firstClassSlot = new Map<string, number>();
   classSchema = new Map<string, number>();
   currentClass: string | null = null;
   currentObjSlot: number | null = null;
+  pids = new Map<number, number>();
   nextSlot = 0;
   walkBase = 0;
   readers: Record<string, (ar: Archive, r: R) => any> = {};
   currentLoop: number | null = null;
   inEntityList = false;
+  seenLineStyle = false;
 
   // Burned store-map indices (see readEdgeUse): the writer maps an
   // annotation's connection points into the store map WITHOUT writing
@@ -341,6 +354,10 @@ export class Archive {
   cumDelta = 0;
   annotWatermark: number | null = null;
   burnStack: number[] = []; // per-entity-list burned-item credits
+  // Set when the root list stopped at a record it couldn't read, and how many
+  // of its declared entities that left out (see SkpModel.unreadRootEntities).
+  rootStoppedEarly = false;
+  unreadRootEntities = 0;
   // per-entity-list instances an annotation's path wrote in full (see
   // pathRef) that the list has not listed yet, in order
   inlineStack: Set<number>[] = [];
@@ -353,6 +370,7 @@ export class Archive {
   // [first, end) slot range of each built definition's own records.
   releasedSpans: [number, number][] = [];
   clineTail: number | null = null;
+  depth = 0;
 
   constructor(data: Uint8Array, ver: number) {
     this.data = data;
@@ -390,6 +408,9 @@ export class Archive {
       const name = new TextDecoder('utf-8').decode(nameBytes);
       this.alloc(['class', name, schema]);
       this.classSlot.set(name, this.nextSlot - 1);
+      if (!this.firstClassSlot.has(name)) {
+        this.firstClassSlot.set(name, this.nextSlot - 1);
+      }
       this.classSchema.set(name, schema);
       return this.newObj(r, name);
     }
@@ -417,6 +438,12 @@ export class Archive {
   }
 
   private newObj(r: R, name: string): [number, string, any] {
+    if (this.depth >= MAX_LEGACY_DEPTH) {
+      throw new SkpParseError(
+        `legacy archive object nesting exceeds maximum depth (${MAX_LEGACY_DEPTH})`,
+        { stage: 'legacy_walk', offset: r.pos }
+      );
+    }
     this.inEntityList = false;
     const slot = this.alloc(['obj', name, null]);
     const reader = this.readers[name];
@@ -427,10 +454,12 @@ export class Archive {
     const prevSlot = this.currentObjSlot;
     this.currentClass = name;
     this.currentObjSlot = slot;
+    this.depth += 1;
     let value: any;
     try {
       value = reader(this, r);
     } finally {
+      this.depth -= 1;
       this.currentClass = prevClass;
       this.currentObjSlot = prevSlot;
     }
@@ -464,6 +493,51 @@ export class Archive {
     return unmatchedClassRef && (tag & 0x8000) !== 0 && tag !== 0xffff;
   }
 
+  // A tag may point at a line style right after its 21-byte tail: nothing
+  // (u16 0) for a plain tag, the style written in full on first use (a new
+  // CCustomLineStyle class record, or a class-ref once the class is known),
+  // or a back-ref to the style object a previous tag already wrote. Only
+  // these forms are consumed; everything else is left for the callers below.
+  //
+  // The slot-base probe (single- and no-material files) numbers from 1<<20,
+  // so the file's own class-refs and back-refs cannot be looked up there:
+  // a class-ref is matched through its distance from the CLayer class-ref
+  // (the same in both numberings), and once a style has been read, any
+  // other plain object ref at this position is the style's back-ref.
+  readClayerLineStyle(r: R): string {
+    if (r.pos + 2 > this.data.length) return '';
+    const tag = r.peekU16();
+    const cls = 'CCustomLineStyle';
+    const probing = this.walkBase >= (1 << 20);
+    if (tag === 0xffff) {
+      const at = r.pos + 4;
+      if (
+        at + 2 + cls.length > this.data.length ||
+        (this.data[at] | (this.data[at + 1] << 8)) !== cls.length ||
+        !matchesAscii(this.data, at + 2, cls)
+      ) {
+        return '';
+      }
+    } else if (tag & 0x8000) {
+      let cs = this.classSlot.get(cls);
+      const lay = this.classSlot.get('CLayer');
+      const lay0 = this.firstClassSlot.get('CLayer');
+      if (cs !== undefined && lay !== undefined && lay0 !== undefined) {
+        cs += lay - lay0;
+      }
+      if (cs !== (tag & 0x7fff)) return '';
+    } else if (tag === 0 || tag === 0x7fff) {
+      return '';
+    } else if (probing) {
+      if (!this.seenLineStyle) return '';
+    } else {
+      const ent = this.slots.get(tag);
+      if (ent === undefined || ent[0] !== 'obj' || ent[1] !== cls) return '';
+    }
+    const [, , val] = this.readObject(r, cls);
+    return val && typeof val.name === 'string' ? val.name : '';
+  }
+
   // Colour CLayer ends in a 21-byte tail. Some v18 zero-material files
   // (custom tag listed first, then Layer0) write 12 zero bytes + u32 after
   // that, then another CLayer. Skip those 16 bytes only when they precede
@@ -492,6 +566,11 @@ export class Archive {
     if (ea === undefined || eb === undefined) return;
     if (ea[0] === 'class' || eb[0] === 'class') return;
     if (ea[1] !== 'CLayer' || eb[1] !== 'CLayer') return;
+    // <anchor u16><def_count u32><definition> is already the usual layout: a
+    // def_count whose low u16 matches a CLayer slot is not a parent back-ref.
+    if (this.r.pos + 6 < this.data.length && definitionStartsAt(this, this.data, this.r.pos + 6)) {
+      return;
+    }
     this.r.pos += 2;
   }
 
@@ -529,6 +608,15 @@ export class Archive {
       offset += width;
     }
     return slot - offset;
+  }
+
+  resolveEntityPid(fileSlot: number): number | null {
+    const walker = this.burns.length > 0 && fileSlot >= this.burns[0][0] ? this.translateRef(fileSlot) : fileSlot;
+    if (walker === null) return null;
+    const ent = this.slots.get(walker);
+    if (ent === undefined || ent[0] !== 'obj') return null;
+    const pid = this.pids.get(walker) ?? 0;
+    return pid !== 0 ? pid : null;
   }
 
   /** The walker slot of the back-reference at the cursor, without moving
@@ -586,9 +674,12 @@ function preamble(ar: Archive, r: R): { attrs: any; pid: number; attrsSlot: numb
     const mask = r.u8();
     for (let bit = 0; bit < 8; bit++) {
       if (mask & (1 << bit)) {
-        pid |= r.u8() << (8 * bit);
+        pid += r.u8() * 2 ** (8 * bit);
       }
     }
+  }
+  if (pid !== 0 && ar.currentObjSlot !== null && !ar.pids.has(ar.currentObjSlot)) {
+    ar.pids.set(ar.currentObjSlot, pid);
   }
   return { attrs, pid, attrsSlot: attrsSlot as number | null };
 }
@@ -612,9 +703,14 @@ const FIRST_DIB_OBJECT = 6;
  * and 4 files have none; where the name is optional the reader checks for one). */
 const FIRST_NAMED_INSTANCE = 5;
 
+/** CCustomLineStyle was added with tag line styles in SketchUp 2019, which
+ * writes its entity preamble twice; SketchUp 2020 and later write it once. */
+const FIRST_SINGLE_PREAMBLE_LINE_STYLE = 20;
+
 /** `preamble` for the entity types that carry NO attribute-container
- * pointer in a SketchUp 3 file: vertex, loop, edge-use, material, layer.
- * (Edge, face, definition, instance and thumbnail still open with one.) */
+ * pointer in a SketchUp 3 file: vertex, loop, edge-use, curve, arc-curve,
+ * font, material, layer. (Edge, face, definition, instance and thumbnail
+ * still open with one.) */
 function earlyPreamble(ar: Archive, r: R): { attrs: any; pid: number; attrsSlot: number | null } {
   if (ar.ver < FIRST_V4) return { attrs: null, pid: 0, attrsSlot: null };
   return preamble(ar, r);
@@ -673,8 +769,14 @@ function readVertex(ar: Archive, r: R): any {
 function readEdge(ar: Archive, r: R): any {
   preamble(ar, r);
   const db = drawbase(ar, r);
-  const [s1] = ar.readObject(r, 'CVertex');
-  const [s2] = ar.readObject(r, 'CVertex');
+  const [s1, n1] = ar.readObject(r, 'CVertex');
+  if (n1 !== 'CVertex') {
+    throw new LegacyParseError(`edge vertex pointer resolved to ${n1} ${r.ctx()}`);
+  }
+  const [s2, n2] = ar.readObject(r, 'CVertex');
+  if (n2 !== 'CVertex') {
+    throw new LegacyParseError(`edge vertex pointer resolved to ${n2} ${r.ctx()}`);
+  }
   const [cs, cn, cv] = ar.readObject(r);
   if (cn !== null && cn !== 'CCurve' && cn !== 'CArcCurve') {
     throw new LegacyParseError(`edge curve pointer resolved to ${cn} ${r.ctx()}`);
@@ -684,15 +786,28 @@ function readEdge(ar: Archive, r: R): any {
   return { k: 'edge', db, curve: cs, curve_value: cv, v1: s1, v2: s2 };
 }
 
+function readCurveV3Edges(ar: Archive, r: R): void {
+  // SketchUp 3 CCurve / CArcCurve records begin with two CEdge object pointers
+  // (first and last edge; the last edge is serialized inline here).
+  for (let i = 0; i < 2; i++) {
+    const [, en] = ar.readObject(r, 'CEdge');
+    if (en !== null && en !== 'CEdge') {
+      throw new LegacyParseError(`curve edge pointer resolved to ${en} ${r.ctx()}`);
+    }
+  }
+}
+
 function readCurve(ar: Archive, r: R): any {
-  preamble(ar, r);
+  earlyPreamble(ar, r);
+  if (ar.ver < FIRST_V4) readCurveV3Edges(ar, r);
   r.u8();
   const n = r.u32();
   return { k: 'curve', n };
 }
 
 function readArcCurve(ar: Archive, r: R): any {
-  preamble(ar, r);
+  earlyPreamble(ar, r);
+  if (ar.ver < FIRST_V4) readCurveV3Edges(ar, r);
   r.raw(5);
   // center[3], normal[3], x_axis[3], start_angle, end_angle, y_axis[3]; the
   // arc is center + cos(t) * x_axis + sin(t) * y_axis
@@ -833,7 +948,7 @@ function readAttrNamed(ar: Archive, r: R): any {
   r.raw(4);
   const dictname = r.utf16();
 
-  function readTyped(t: number): any {
+  function readTyped(t: number, depth = 0): any {
     if (t === 0x00) return null;
     if (t === 0x04) return r.i32();
     if (t === 0x06) return r.f64();
@@ -842,12 +957,18 @@ function readAttrNamed(ar: Archive, r: R): any {
     if (t === 0x0a) return r.utf16();
     if (t === 0x0c) return r.f64(); // Length (a double, inches)
     if (t === 0x0b) {
+      if (depth >= MAX_LEGACY_DEPTH) {
+        throw new SkpParseError(
+          `legacy attribute array nesting exceeds maximum depth (${MAX_LEGACY_DEPTH})`,
+          { stage: 'legacy_walk', offset: r.pos }
+        );
+      }
       const n = r.u32();
       if (n > 100000) {
         throw new LegacyParseError(`implausible attr array count ${r.ctx()}`);
       }
       const arr: any[] = [];
-      for (let i = 0; i < n; i++) arr.push(readTyped(r.u8()));
+      for (let i = 0; i < n; i++) arr.push(readTyped(r.u8(), depth + 1));
       return arr;
     }
     if (t === 0x11) return r.f64s(3); // 3D point (Geom::Point3d)
@@ -913,6 +1034,21 @@ export function extractLegacyDynamicProperties(attrs: any): Record<string, strin
   return {};
 }
 
+/** Extract every attribute dictionary attached to a legacy entity's
+ * already-parsed CAttributeContainer, keyed by the dictionary's own
+ * declared name. */
+export function extractLegacyAttributeDictionaries(attrs: any): Record<string, Record<string, VffAttrValue>> {
+  const out: Record<string, Record<string, VffAttrValue>> = {};
+  if (!attrs || typeof attrs !== 'object') return out;
+  for (const [, value] of attrs.children || []) {
+    if (!value || typeof value !== 'object') continue;
+    const name = value.name;
+    if (typeof name !== 'string') continue;
+    out[name] = { ...(value.entries || {}) };
+  }
+  return out;
+}
+
 function readLayer(ar: Archive, r: R): any {
   earlyPreamble(ar, r);
   const name = r.utf16();
@@ -931,14 +1067,36 @@ function readLayer(ar: Archive, r: R): any {
     // either way).
     const tex = textureBlock(ar, r);
     r.raw(4); // trailing u32
-    return { k: 'layer', name, hidden: mid.length ? mid[0] : 0, rgba: tex.rgba };
+    const lineStyle = ar.readClayerLineStyle(r);
+    ar.skipClayerParentRef(ar.currentObjSlot);
+    return { k: 'layer', name, hidden: mid.length ? mid[0] : 0, rgba: tex.rgba, lineStyle };
   }
   const rgba = r.raw(4);
   r.utf16();
   r.raw(ar.ver < FIRST_V4 ? 17 : 21); // SketchUp 3's tail is 4 bytes shorter
+  const lineStyle = ar.readClayerLineStyle(r);
   ar.skipClayerColourExt();
   ar.skipClayerParentRef(ar.currentObjSlot);
-  return { k: 'layer', name, hidden: mid.length ? mid[0] : 0, rgba: Array.from(rgba) };
+  return { k: 'layer', name, hidden: mid.length ? mid[0] : 0, rgba: Array.from(rgba), lineStyle };
+}
+
+/** A tag's line style (SketchUp 2019 and 2020, "Dash", "Solid Basic", ...).
+ *
+ * Written inline at the point where a tag first uses it, so it is an object in
+ * the walk like any other and takes a store-map slot. SketchUp 2020 opens it
+ * with one entity preamble; SketchUp 2019 writes the preamble twice. After the
+ * preamble come the style's name, its dash pattern as text ("12.0, -6.0") and
+ * three doubles. */
+function readCustomLineStyle(ar: Archive, r: R): any {
+  earlyPreamble(ar, r);
+  if (ar.ver < FIRST_SINGLE_PREAMBLE_LINE_STYLE) {
+    earlyPreamble(ar, r);
+  }
+  const name = r.utf16();
+  const pattern = r.utf16();
+  const values = [r.f64(), r.f64(), r.f64()];
+  ar.seenLineStyle = true;
+  return { k: 'linestyle', name, pattern, values };
 }
 
 /** The textured-material payload: an embedded CDib plus applied size,
@@ -1125,7 +1283,7 @@ function readImage(ar: Archive, r: R): any {
   r.f64(); // constant 1.0
   r.utf16(); // source path
   const guid = r.raw(16);
-  return { k: 'image', db, def: ds, xform, guid: toHex(guid) };
+  return { k: 'image', db, def: ds, xform, guid: guidFromWindowsBytes(guid) };
 }
 
 /** A reference-to-entity tag: dimension connection points and text leader
@@ -1235,9 +1393,19 @@ function strictNextTag(ar: Archive, data: Uint8Array, at: number, allowNull = tr
 
 function readConstructionLine(ar: Archive, r: R): any {
   preamble(ar, r);
-  drawbase(ar, r);
+  const db = drawbase(ar, r);
   const point = r.f64s(3);
   const direction = r.f64s(3);
+  if (ar.ver < FIRST_V4) {
+    return {
+      k: 'cline',
+      db,
+      point: [point[0], point[1], point[2]],
+      direction: [direction[0], direction[1], direction[2]],
+      start: null,
+      end: null,
+    };
+  }
   // Signed distance along `direction` from `point` marking where the visible segment
   // starts/ends - ground truth (real SketchUp 2025, SDK/Ruby cross-checked): a bounded
   // segment's start/end exactly equal point/direction scaled by these two parameters
@@ -1254,18 +1422,29 @@ function readConstructionLine(ar: Archive, r: R): any {
   if (k === null) {
     const dflt = ar.ver === 17 ? 7 : 4;
     const order = [dflt, ...[0, 4, 7].filter((c) => c !== dflt)];
-    // two passes: a zero tail full of padding can mimic a null tag, so
-    // only accept a null-anchored candidate when no candidate lands on a
-    // STRONG form (escape / known class / class definition)
-    outer: for (const allowNull of [false, true]) {
-      for (const cand of order) {
-        if (strictNextTag(ar, r.data, r.pos + cand, allowNull)) {
+    // Strong tags first (escape / known class / class definition). A
+    // following entity at +4 or +7 is unambiguous. The weak (null) pass is
+    // the last-in-list case: a construction line that is the last entity in
+    // a CComponentDefinition is followed by nrel=0, which looks like a null
+    // tag at every candidate including v17's preferred 7. Preferring 7
+    // there swallows three bytes of the definition tail and caches 7 for
+    // every later guide in the file; the writer uses a 4-byte trailer, so
+    // the weak pass prefers 4.
+    for (const cand of order) {
+      if (strictNextTag(ar, r.data, r.pos + cand, false)) {
+        k = cand;
+        break;
+      }
+    }
+    if (k === null) {
+      for (const cand of [4, 0, 7]) {
+        if (strictNextTag(ar, r.data, r.pos + cand, true)) {
           k = cand;
-          break outer;
+          break;
         }
       }
     }
-    if (k === null) k = dflt;
+    if (k === null) k = 4;
     ar.clineTail = k;
   }
   r.raw(k);
@@ -1277,7 +1456,7 @@ function readConstructionLine(ar: Archive, r: R): any {
   const end = Math.abs(endParam) >= huge
     ? null
     : [point[0] + direction[0] * endParam, point[1] + direction[1] * endParam, point[2] + direction[2] * endParam];
-  return { k: 'cline', point: [point[0], point[1], point[2]], direction: [direction[0], direction[1], direction[2]], start, end };
+  return { k: 'cline', db, point: [point[0], point[1], point[2]], direction: [direction[0], direction[1], direction[2]], start, end };
 }
 
 function readConstructionPoint(ar: Archive, r: R): any {
@@ -1311,16 +1490,18 @@ function readSectionPlane(ar: Archive, r: R): any {
 }
 
 function readSkFont(ar: Archive, r: R): any {
-  ar.readObject(r, 'CAttributeContainer');
-  if (ar.hasPid) {
-    // the mask byte says how many pid bytes follow (SketchUp 2017+ writes two or more here)
-    const mask = r.u8();
-    let n = 0;
-    for (let bit = 0; bit < 8; bit++) if (mask & (1 << bit)) n++;
-    r.raw(n);
+  if (ar.ver >= FIRST_V4) {
+    ar.readObject(r, 'CAttributeContainer');
+    if (ar.hasPid) {
+      // the mask byte says how many pid bytes follow (SketchUp 2017+ writes two or more here)
+      const mask = r.u8();
+      let n = 0;
+      for (let bit = 0; bit < 8; bit++) if (mask & (1 << bit)) n++;
+      r.raw(n);
+    }
   }
   r.utf16();
-  r.raw(15);
+  r.raw(ar.ver < FIRST_V4 ? 6 : 15);
   return { k: 'font' };
 }
 
@@ -1348,33 +1529,89 @@ export function readDimLinear(ar: Archive, r: R): any {
   // fix; found again on a real SketchUp 2017 cabinet, openskp#412).
   // SketchUp 4 and 5 write neither the font object above nor the 5 bytes in
   // front of the first connection block, nor the trailing u32 of the last one.
-  r.raw(ar.ver >= 6 ? 37 : 32);
-  const c1 = pathRef(ar, r); // connection point 1 (may be null; may be written in full)
-  const path1 = connectionPaths(ar, r);
-  r.raw(32);
-  const c2 = pathRef(ar, r); // connection point 2 (may be null; may be written in full)
-  const path2 = connectionPaths(ar, r);
-  r.raw(ar.ver >= 6 ? 72 : 68);
-  return { k: 'dimension', db, text, connect: [c1, c2], paths: [path1, path2] };
+  if (ar.ver >= 6) r.raw(5);
+  function readConnection(): [[number, number, number] | null, number | null, [number | null, number[], number[]]] {
+    const block = r.raw(32);
+    const dv = new DataView(block.buffer, block.byteOffset, block.byteLength);
+    let pt: [number, number, number] | null =
+      dv.getUint32(0, true) === 1
+        ? [dv.getFloat64(8, true), dv.getFloat64(16, true), dv.getFloat64(24, true)]
+        : null;
+    let ref: number | null = pathRef(ar, r);
+    const path = connectionPaths(ar, r);
+    if (path[0] !== null || path[1].length > 0 || path[2].length > 0) {
+      // Do not expose definition-local vertex coordinates as owner/world
+      // points until the nested instance path can also be resolved.
+      pt = null;
+      ref = null;
+    }
+    return [pt, ref, path];
+  }
+  const [a, c1, path1] = readConnection();
+  const [b, c2, path2] = readConnection();
+  const placement = r.raw(ar.ver >= 6 ? 72 : 68);
+  const pdv = new DataView(placement.buffer, placement.byteOffset, placement.byteLength);
+  const normal: [number, number, number] = [
+    pdv.getFloat64(0, true),
+    pdv.getFloat64(8, true),
+    pdv.getFloat64(16, true),
+  ];
+  const planeX: [number, number, number] = [
+    pdv.getFloat64(24, true),
+    pdv.getFloat64(32, true),
+    pdv.getFloat64(40, true),
+  ];
+  const axis = pdv.getUint32(48, true);
+  const offset = pdv.getFloat64(52, true);
+  let offsetVector: [number, number, number] | null = null;
+  if (axis === 1) {
+    offsetVector = [
+      (normal[1] * planeX[2] - normal[2] * planeX[1]) * offset + 0,
+      (normal[2] * planeX[0] - normal[0] * planeX[2]) * offset + 0,
+      (normal[0] * planeX[1] - normal[1] * planeX[0]) * offset + 0,
+    ];
+  } else if (axis === 2) {
+    offsetVector = [
+      -planeX[0] * offset + 0,
+      -planeX[1] * offset + 0,
+      -planeX[2] * offset + 0,
+    ];
+  }
+  return {
+    k: 'dimension',
+    db,
+    text,
+    a,
+    b,
+    offset,
+    planeX,
+    normal,
+    offsetVector,
+    connect: [c1, c2],
+    paths: [path1, path2],
+  };
 }
 
 /** The text's string start: the variable-length variant middle ends in an
- * 11-byte block `01 00 00 00 ?? 00 <arrow type> 00 00 00 01` right before
- * it; the arrow type is 0-8 (Python's reader accepts the same range). */
+ * 11-byte block `01 00 00 00 ?? 00 <arrow type> 00 00 00 <00|01>` right before
+ * it (`blk[6]` is arrow type 0-8; `blk[10]` is boolean `display_leader`). */
 function textDelimiter(r: R): number {
-  let p = r.pos;
+  const start = r.pos;
+  let p = start;
   while (true) {
-    const idx = findBytes(r.data, STR_MARKER, p, r.pos + 512);
+    const idx = findBytes(r.data, STR_MARKER, p, start + 512);
     if (idx < 0) {
       throw new LegacyParseError(`text delimiter not found ${r.ctx()}`);
     }
-    const blk = r.data.subarray(idx - 11, idx);
-    if (
-      blk[0] === 0x01 && blk[1] === 0x00 && blk[2] === 0x00 && blk[3] === 0x00 &&
-      blk[6] <= 8 && blk[7] === 0x00 && blk[8] === 0x00 && blk[9] === 0x00 &&
-      blk[10] === 1
-    ) {
-      return idx;
+    if (idx >= start + 11) {
+      const blk = r.data.subarray(idx - 11, idx);
+      if (
+        blk[0] === 0x01 && blk[1] === 0x00 && blk[2] === 0x00 && blk[3] === 0x00 &&
+        blk[6] <= 8 && blk[7] === 0x00 && blk[8] === 0x00 && blk[9] === 0x00 &&
+        blk[10] <= 1
+      ) {
+        return idx;
+      }
     }
     p = idx + 3;
   }
@@ -1396,22 +1633,81 @@ function readText(ar: Archive, r: R): any {
   preamble(ar, r);
   const db = drawbase(ar, r);
   ar.readObject(r, 'CSkFont');
+  const fontEnd = r.pos;
+  const view = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+  let point: [number, number, number] | null = null;
+  let labelPoint: [number, number, number] | null = null;
+  let screenPosition: [number, number] | null = null;
+  let vertex: number | null = null;
+  let faceAnchor: {
+    face: number;
+    path: number[];
+    params: [number, number, number];
+  } | null = null;
   let connect: number | null = null;
   let paths: [number | null, number[], number[]] | null = null;
-  if (anchoredConnection(r.data, r.pos)) {
-    // An anchored connection block is followed, as a dimension's is (see
-    // readDimLinear), by the anchored entity's ref and its instance paths -
-    // and MFC writes a path instance IN FULL there when nothing has pointed
-    // at it before (a label anchored to a component instance serialized
-    // after it, its class declaration included when it is the file's first
-    // instance). Skipped as bytes, that instance never gets its store-map
-    // slots and every later reference is off by them ("class-ref to
-    // non-class slot"); read it instead.
+  const anchored = anchoredConnection(r.data, r.pos);
+  if (anchored) {
+    screenPosition = [view.getFloat64(fontEnd, true), view.getFloat64(fontEnd + 8, true)];
+    const connKind = view.getUint32(fontEnd + 16, true);
+    const connParams: [number, number, number] = [
+      view.getFloat64(fontEnd + 24, true),
+      view.getFloat64(fontEnd + 32, true),
+      view.getFloat64(fontEnd + 40, true),
+    ];
     r.raw(16 + 32);
     connect = entityRef(ar, r);
     paths = connectionPaths(ar, r);
+    if (connKind === 2 && paths[0] === null && paths[1].length === 0 && paths[2].length === 0) {
+      vertex = connect;
+    } else if (
+      connKind === 7 &&
+      connect !== null &&
+      paths[0] === null &&
+      paths[2].length === 0 &&
+      paths[1].every((p) => p !== null)
+    ) {
+      faceAnchor = { face: connect, path: [...paths[1]], params: connParams };
+    }
   }
   const idx = textDelimiter(r);
+  const displayLeader = r.data[idx - 1] !== 0;
+  let leaderType = 2;
+  let arrowType = 3;
+  if (idx >= r.pos + 63) {
+    leaderType = view.getUint32(idx - 15, true);
+    arrowType = view.getUint32(idx - 5, true);
+    labelPoint = [
+      view.getFloat64(idx - 63, true),
+      view.getFloat64(idx - 55, true),
+      view.getFloat64(idx - 47, true),
+    ];
+    if (!anchored) {
+      for (let q = r.pos; q + 32 <= idx - 63; q++) {
+        const ctype = view.getUint32(q, true);
+        if (ctype > 2 || view.getUint32(q + 4, true) !== 4) continue;
+        if (q >= r.pos + 16) {
+          screenPosition = [view.getFloat64(q - 16, true), view.getFloat64(q - 8, true)];
+        }
+        if (ctype === 0 || ctype === 1) {
+          point = [
+            view.getFloat64(q + 8, true),
+            view.getFloat64(q + 16, true),
+            view.getFloat64(q + 24, true),
+          ];
+        } else if (q + 34 <= idx - 63) {
+          const ref = view.getUint16(q + 32, true);
+          if (ref > 0 && ref < 0x7fff) {
+            vertex = ref;
+          } else if (ref === 0x7fff && q + 38 <= idx - 63) {
+            const large = view.getUint32(q + 34, true);
+            if (!(large & 0x80000000)) vertex = large;
+          }
+        }
+        break;
+      }
+    }
+  }
   r.raw(idx - r.pos);
   const text = r.utf16();
   r.raw(5);
@@ -1434,12 +1730,31 @@ function readText(ar: Archive, r: R): any {
     r.raw(6);
     attach.push(val);
   }
-  return { k: 'text', text, db, attach, connect, paths };
+  return {
+    k: 'text',
+    text,
+    db,
+    attach,
+    point,
+    labelPoint,
+    screenPosition,
+    leaderType,
+    arrowType,
+    displayLeader,
+    vertex,
+    faceAnchor,
+    connect,
+    paths,
+  };
 }
 
 /** @internal exported for the anchored-text tests */
 export function readEntityList(ar: Archive, r: R, count: number, owner: string): [number, string | null, any][] {
   const ents: [number, string | null, any][] = [];
+  if (owner === 'root') {
+    ar.rootStoppedEarly = false;
+    ar.unreadRootEntities = 0;
+  }
   ar.burnStack.push(0);
   ar.inlineStack.push(new Set<number>());
   try {
@@ -1454,6 +1769,14 @@ export function readEntityList(ar: Archive, r: R, count: number, owner: string):
       if (ents.length >= count) break;
       const ent = ar.slots.get(slot);
       ents.push([slot, ent ? ent[1] : null, ent ? ent[2] : null]);
+    }
+    if (owner === 'root' && ar.rootStoppedEarly) {
+      // Burned indices count phantom entries the stream never carries (see
+      // registerBurn); the rest of the shortfall is entities the reader
+      // couldn't read and dropped.
+      const phantoms = Math.max(0, ar.burnStack[ar.burnStack.length - 1]);
+      const missing = Math.max(0, count - ents.length);
+      ar.unreadRootEntities = Math.max(0, missing - phantoms);
     }
     return ents;
   } finally {
@@ -1509,6 +1832,7 @@ function readEntityListInner(
       if (owner === 'root') {
         // over-declared root counts run into the document tail - stop
         r.pos = p;
+        ar.rootStoppedEarly = true;
         break;
       }
       if (hasBurnCredit) {
@@ -1527,7 +1851,7 @@ function readEntityListInner(
 }
 
 function readDefinition(ar: Archive, r: R): any {
-  preamble(ar, r);
+  const pre = preamble(ar, r);
   // undecoded base block: 13 bytes in SketchUp 3, 19 in 4, 20 from 5, 22 from 2017
   r.raw(ar.ver >= 17 ? 22 : ar.ver >= 5 ? 20 : ar.ver >= FIRST_V4 ? 19 : 13);
   const nlayers = r.u32();
@@ -1645,8 +1969,9 @@ function readDefinition(ar: Archive, r: R): any {
   return {
     k: 'definition',
     name,
-    guid: toHex(guid),
+    guid: guidFromWindowsBytes(guid),
     ents,
+    attrs: pre.attrs,
     faces_camera: Boolean(behavior & 1),
     shadows_face_sun: Boolean(behavior & 2),
     is_group: isGroup,
@@ -1656,6 +1981,13 @@ function readDefinition(ar: Archive, r: R): any {
 function readInstance(ar: Archive, r: R): any {
   const pre = preamble(ar, r);
   const db = drawbase(ar, r);
+  let attrs = pre.attrs;
+  if (ar.ver < FIRST_V4 && attrs && typeof attrs === 'object' && attrs.k === 'material') {
+    // SketchUp 3: as on CFace, CDrawingElement opens with its material pointer
+    // rather than an attribute container.
+    db.mat = pre.attrsSlot as number;
+    attrs = null;
+  }
   const [ds, dn] = ar.readObject(r, 'CComponentDefinition');
   if (dn !== 'CComponentDefinition') {
     throw new LegacyParseError(`instance definition ref is ${dn} ${r.ctx()}`);
@@ -1667,13 +1999,21 @@ function readInstance(ar: Archive, r: R): any {
 
   // The trailing instance GUID is a version-14 (SketchUp 2014) addition for
   // BOTH CComponentInstance and CGroup - gated by the file's own version,
-  // not by the class's reported schema. Schema doesn't generalize: a v7
+  // not by the class's own schema. Schema doesn't generalize: a v7
   // file's CComponentInstance reports schema 6, and CGroup reports schema 1
   // on every version, so a schema gate is always true for it and forces a
   // phantom 16-byte read on every pre-2014 group (openskp#284 / #310).
   const guid = ar.ver >= 14 ? r.raw(16) : new Uint8Array(0);
 
-  return { k: 'instance', db, def: ds, xf, name, guid: toHex(guid), attrs: pre.attrs };
+  return {
+    k: 'instance',
+    db,
+    def: ds,
+    xf,
+    name,
+    guid: guid.length === 16 ? guidFromWindowsBytes(guid) : '',
+    attrs,
+  };
 }
 
 export const READERS: Record<string, (ar: Archive, r: R) => any> = {
@@ -1703,6 +2043,7 @@ export const READERS: Record<string, (ar: Archive, r: R) => any> = {
   CSkFont: readSkFont,
   CDimensionLinear: readDimLinear,
   CText: readText,
+  CCustomLineStyle: readCustomLineStyle,
 };
 
 // ── walk driver ──────────────────────────────────────────────────────────
@@ -1802,7 +2143,9 @@ function probeLayerAnchorBases(data: Uint8Array, ver: number, start: number, mat
   const layerSlots: number[] = [];
   for (let i = 0; i < layerCount; i++) {
     const [s] = boot.readObject(boot.r, 'CLayer');
-    layerSlots.push(s as number);
+    // a null entry in the layer list has no slot, so it is no candidate (files
+    // saved through SketchUp's C API as 2019 or 2020 have one)
+    if (s !== null) layerSlots.push(s);
   }
   boot.collectTrailingLayers(layerSlots, null, true);
   const [s, n] = boot.readObject(boot.r);
@@ -1842,7 +2185,7 @@ export function walk(data: Uint8Array): WalkResult {
       throw new LegacyParseError('no CMaterial or CLayer class record found');
     }
     matCount = 0;
-    start = layerHdr - (ver >= 17 ? 9 : 8);
+    start = layerHdr - (ver >= 17 ? 9 : ver < FIRST_V4 ? 4 : 8);
   }
 
   const bases =
@@ -1892,7 +2235,7 @@ const RELEASED_ENTITIES = new Map<string, SlotEntry>(
 function buildAndReleaseDefinition(ar: Archive, slot: number, def: any): void {
   const builder = new LegacyBuilder();
   try {
-    fillBuilder(builder, def.ents, ar.slots);
+    fillBuilder(builder, def.ents, ar.slots, ar.pids, ar.prebuilt);
   } catch (e) {
     throw new SkpParseError(`Failed while building component definitions: ${(e as Error).message}`, {
       stage: 'legacy_defs',
@@ -1914,7 +2257,12 @@ function buildAndReleaseDefinition(ar: Archive, slot: number, def: any): void {
 /** True when the bytes at `at` begin a CComponentDefinition record: its
  * first-use class declaration, or a class-ref to its known slot. */
 function definitionStartsAt(ar: Archive, data: Uint8Array, at: number): boolean {
-  if (data[at] === 0xff && data[at + 1] === 0xff && matchesAscii(data.subarray(at, at + 26), 6, 'CComponentDefinition')) {
+  if (
+    at + 26 <= data.length &&
+    data[at] === 0xff &&
+    data[at + 1] === 0xff &&
+    matchesAscii(data.subarray(at, at + 26), 6, 'CComponentDefinition')
+  ) {
     return true;
   }
   const defCls = ar.classSlot.get('CComponentDefinition');
@@ -2053,37 +2401,40 @@ function walkModel(data: Uint8Array, ver: number, start: number, matCount: numbe
 //
 // The scene list sits in the document tail as a u32 count right before the first record (which
 // declares the CViewPage class), then one record per scene, then a ref to the selected scene. A
-// record is: the class tag | a null attribute ref | (schema 13+, SketchUp 2016+, only) a pid | name
-// | description | u32 capture flags | the camera (CCamera, or null) | the thumbnail (CDib, or
-// null) | (schema 13) a byte | then one section per capture flag that is set:
+// record is: the class tag | a null attribute ref | (schema 13+, SketchUp 2017+) a pid | name |
+// description | u32 capture flags | the camera (CCamera, or null) | the thumbnail (CDib, or null) |
+// (schema 13) a byte | then one section per capture flag that is set:
 //
 //   0x02 style       the rendering options (length by file version, see RENDERING_OPTIONS_LEN)
 //                    + a CSkpStyle ref or object
-//   0x04 shadows     2 bytes (schema 13+: 3) + the shadow info
-//   0x08 axes        (schema 13+: a flag byte +) 110 bytes
-//   0x10 hidden      a byte, u32 n, n entity refs
+//   0x04 shadows     2 bytes (2017+: 3) + the shadow info
+//   0x08 axes        (2017+: a pid byte +) 108 bytes + a closing byte
+//   0x10 hidden      u32 n, n entity refs
 //   0x20 layers      u32 n, n refs to the layers (tags) the scene hides
 //   0x40 sections    u32 n, n section-plane refs
 //
 // | 22 bytes (transition and delay time, flags) | u32 n + an n-byte PNG.
 //
-// Schema 15 (a file saved through the C API as 2017 to 2020) differs: flag 0x01 is the camera,
-// which is only there when the flag is set, with no CDib tag, no byte after it and no thumbnail;
-// the rendering options are 3 bytes longer; the style options have two more value types
-// (3: 2 bytes, 5: 4 bytes); and the trailer is 21 bytes with no PNG after it.
+// Schema 15 (a file saved through the C API as 2015 to 2020; persistent ids start at 2017) differs:
+// flag 0x01 is the camera, which is only there when the flag is set, with no CDib tag, no byte
+// after it and no thumbnail; the rendering options are 2 bytes longer (3 in 2017+); the style
+// options have two more value types (3: 2 bytes, 5: 4 bytes); and the trailer is 21 bytes with no
+// PNG after it.
 //
 // A record this reader can't fully read, or flags outside 0x1FF, make readPageList give up (it
-// returns null). Python then falls back to a narrow scan of the file tail that finds scene names
-// and hidden layers only; that fallback is not ported, so these readers return no scenes there.
+// returns null). parseLegacy then falls back to scanPages, which finds scene names and hidden
+// layers only - the same order as Python.
 const PAGE_DECL_RE = [0xff, 0xff, null, 0x00, 0x09, 0x00, 0x43, 0x56, 0x69, 0x65, 0x77, 0x50, 0x61, 0x67, 0x65];
 const PAGE_KNOWN_FLAGS = 0x1ff;
+const PAGE_ALLOWED_FLAGS = [0xc00, 0xc20];
+const PAGE_HIDDEN_LAYERS_BIT = 0x20;
 // The rendering options' length by SketchUp major version, measured on the model-level copy of the
 // same block in every fixture from 2014 to 2020 (and in the 2020 scene); other versions aren't
 // known, so give up there.
 const RENDERING_OPTIONS_LEN: Record<number, number> = { 14: 206, 15: 206, 16: 206, 17: 206, 18: 211, 19: 212, 20: 213 };
-const PAGE_AXES_LEN = 110;
+const PAGE_AXES_LEN = 108;
 const PAGE_TRAILER_LEN = 22;
-const SHADOW_INFO_FIXED_LEN = 60; // after the city and country strings
+const SHADOW_INFO_FIXED_LEN = 62; // after the city and country strings
 // CSkpStyle option values: type tag -> byte size
 const STYLE_VALUE_SIZES: Record<number, number> = { 1: 1, 3: 2, 4: 4, 5: 4, 6: 4, 7: 8 };
 
@@ -2192,11 +2543,11 @@ function readPageCamera(r: R): PageCamera {
   return { eye, target, up, fov, parallel: perspective === 0, orthoHeight };
 }
 
-/** A CSkpStyle object's body: no attributes, a pid (schema 2+), GUID, a string, u32, name,
+/** A CSkpStyle object's body: no attributes, a pid (schema 2+ in 2017+), GUID, a string, u32, name,
  * description, then its options - each a u32 key and a u32 count of (u32 type, value) pairs. */
-function skipPageStyle(r: R, schema: number): void {
+function skipPageStyle(r: R, schema: number, hasPid: boolean): void {
   if (r.u16() !== 0) throw new LegacyParseError(`style with attributes ${r.ctx()}`);
-  if (schema >= 2) skipPid(r);
+  if (schema >= 2 && hasPid) skipPid(r);
   r.raw(16);
   r.utf16();
   r.u32();
@@ -2232,7 +2583,8 @@ function readPageRecord(ar: Archive, r: R, classes: PageClasses): RawPage {
   if (kind !== 'decl' && kind !== 'class') throw new LegacyParseError(`expected a CViewPage record ${r.ctx()}`);
   const schema = classes.object(r, kind, slot, 'CViewPage');
   if (r.u16() !== 0) throw new LegacyParseError(`scene with attributes ${r.ctx()}`);
-  if (schema >= 13) skipPid(r);
+  const hasPid = schema >= 13 && ar.ver >= 17;
+  if (hasPid) skipPid(r);
   const page: RawPage = {
     name: r.utf16(),
     eye: null,
@@ -2242,9 +2594,12 @@ function readPageRecord(ar: Archive, r: R, classes: PageClasses): RawPage {
     parallel: false,
     orthoHeight: 0.0,
     hiddenLayerIds: [],
+    hiddenEntityIds: [],
+    captureFlags: null,
   };
   r.utf16(); // description
   const flags = r.u32();
+  page.captureFlags = flags;
   if (flags & ~PAGE_KNOWN_FLAGS) throw new LegacyParseError(`scene capture flags 0x${flags.toString(16)} ${r.ctx()}`);
   const takeCamera = (): void => {
     [kind, slot] = readTag(r);
@@ -2286,23 +2641,20 @@ function readPageRecord(ar: Archive, r: R, classes: PageClasses): RawPage {
   if (flags & 0x02) {
     const base = RENDERING_OPTIONS_LEN[ar.ver];
     if (base === undefined) throw new LegacyParseError(`rendering options of a v${ar.ver} scene`);
-    r.raw(base + (schema >= 15 ? 3 : 0));
+    r.raw(base + (schema >= 15 ? (hasPid ? 3 : 2) : 0));
     [kind, slot] = readTag(r);
-    if (kind === 'decl' || kind === 'class') skipPageStyle(r, classes.object(r, kind, slot, 'CSkpStyle'));
+    if (kind === 'decl' || kind === 'class') skipPageStyle(r, classes.object(r, kind, slot, 'CSkpStyle'), hasPid);
   }
   if (flags & 0x04) {
-    r.raw(schema >= 13 ? 3 : 2);
+    r.raw(hasPid ? 3 : 2);
     r.u32(); // time
     r.u8();
     r.utf16(); // city
     r.utf16(); // country
     r.raw(SHADOW_INFO_FIXED_LEN);
   }
-  if (flags & 0x08) r.raw(PAGE_AXES_LEN + (schema >= 13 ? 1 : 0));
-  if (flags & 0x10) {
-    r.u8();
-    readPageRefs(r, r.u32());
-  }
+  if (flags & 0x08) r.raw(PAGE_AXES_LEN + 1 + (hasPid ? 1 : 0));
+  if (flags & 0x10) page.hiddenEntityIds = readPageRefs(r, r.u32());
   if (flags & 0x20) page.hiddenLayerIds = readPageRefs(r, r.u32());
   if (flags & 0x40) readPageRefs(r, r.u32());
   if (schema >= 15) {
@@ -2343,12 +2695,220 @@ function readPageList(data: Uint8Array, ar: Archive): RawPage[] | null {
         const ent = ar.slots.get(id);
         return ent !== undefined && ent[0] === 'obj' && ent[1] === 'CLayer';
       });
+      const pids: number[] = [];
+      for (const id of page.hiddenEntityIds) {
+        const pid = ar.resolveEntityPid(id);
+        if (pid !== null) pids.push(pid);
+      }
+      page.hiddenEntityIds = pids;
     }
     return pages;
   } catch (e) {
     if (e instanceof LegacyParseError || e instanceof RangeError) return null;
     throw e;
   }
+}
+
+function skipTypedRef(ar: Archive, r: R, clsName: string, readerFn: (ar: Archive, r: R) => void): void {
+  const tag = r.peekU16();
+  if (tag === 0) {
+    r.u16();
+    return;
+  }
+  if (tag === 0xffff) {
+    r.u16();
+    const schema = r.u16();
+    const namelen = r.u16();
+    if (namelen > 40) throw new LegacyParseError('implausible class name length');
+    const rawName = r.raw(namelen);
+    let name = '';
+    for (let i = 0; i < rawName.length; i++) {
+      if (rawName[i] >= 0x80) throw new LegacyParseError('non-ASCII class name');
+      name += String.fromCharCode(rawName[i]);
+    }
+    if (name !== clsName) throw new LegacyParseError(`expected ${clsName} decl, got ${name}`);
+    if (!ar.classSlot.has(clsName)) {
+      ar.classSlot.set(clsName, ar.alloc(['class', clsName, schema]));
+    }
+    readerFn(ar, r);
+    return;
+  }
+  if (tag & 0x8000) {
+    const cslot = tag & 0x7fff;
+    let ent = ar.slots.get(cslot);
+    if (ent === undefined) {
+      ent = ['class', clsName, null];
+      ar.slots.set(cslot, ent);
+    }
+    if (!(ent[0] === 'class' && ent[1] === clsName)) {
+      throw new LegacyParseError(`unexpected ${clsName} class-ref`);
+    }
+    r.u16();
+    readerFn(ar, r);
+    return;
+  }
+  r.u16(); // plain back-ref - the referenced value isn't needed here
+}
+
+/** Best-effort scan for CViewPage (scene) records in the file tail: name + hidden-layer slot ids
+ * only, for the narrow flag combinations this reader understands (`0xC00`, `0xC20`), mirroring
+ * Python's `legacy._scan_pages`.
+ * @internal */
+export function scanPages(data: Uint8Array, ar: Archive): RawPage[] {
+  const pages: RawPage[] = [];
+  let pos = ar.r.pos;
+  const n = data.length;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const utf16Decoder = new TextDecoder('utf-16le');
+  while (true) {
+    const idx = findBytes(data, STR_MARKER, pos, n);
+    if (idx === -1) break;
+    pos = idx + 1;
+    const nlenPos = idx + 3;
+    if (nlenPos >= n) break;
+    const nlen = data[nlenPos];
+    if (nlen === 0 || nlen > 40) continue;
+    const nameStart = nlenPos + 1;
+    const nameEnd = nameStart + 2 * nlen;
+    if (nameEnd + 7 > n) continue;
+    if (!bytesEqual(data.subarray(nameEnd, nameEnd + 3), STR_MARKER) || data[nameEnd + 3] !== 0) {
+      continue; // second name must be empty
+    }
+    const flagsPos = nameEnd + 4;
+    const flags = view.getUint32(flagsPos, true);
+    if (!PAGE_ALLOWED_FLAGS.includes(flags)) continue;
+    const name = utf16Decoder.decode(data.subarray(nameStart, nameEnd));
+    const hiddenIds: number[] = [];
+    try {
+      const r = new R(data, flagsPos + 4);
+      skipTypedRef(ar, r, 'CCamera', readCamera);
+      skipTypedRef(ar, r, 'CDib', readDib);
+      if (flags & PAGE_HIDDEN_LAYERS_BIT) {
+        while (true) {
+          const save = r.pos;
+          const v = r.u16();
+          const ent = ar.slots.get(v);
+          if (ent !== undefined && ent[0] === 'obj' && ent[1] === 'CLayer') {
+            hiddenIds.push(v);
+          } else {
+            r.pos = save;
+            break;
+          }
+        }
+        if (r.u32() !== 1) throw new LegacyParseError('unexpected hidden-layers marker');
+      }
+    } catch (e) {
+      if (e instanceof LegacyParseError || e instanceof RangeError) continue;
+      throw e;
+    }
+    pages.push({
+      name,
+      eye: null,
+      target: null,
+      up: null,
+      fov: 35.0,
+      parallel: false,
+      orthoHeight: 0.0,
+      hiddenLayerIds: hiddenIds,
+      hiddenEntityIds: [],
+      captureFlags: flags & ~PAGE_KNOWN_FLAGS ? null : flags,
+    });
+  }
+  return pages;
+}
+
+function faceColorsDistanceAfterCamera(ver: number): number | null {
+  if (ver === 4) return 50;
+  if (ver === 5) return 61;
+  if (ver >= 6 && ver <= 16) return 63;
+  if (ver === 17 || ver === 18) return 64;
+  if (ver === 19) return 65;
+  if (ver === 20) return 66;
+  return null;
+}
+
+function colorByTagDistanceAfterCamera(ver: number): number | null {
+  if (ver === 4 || ver === 5) return 29;
+  if (ver >= 6 && ver <= 16) return 31;
+  if (ver === 17 || ver === 18) return 32;
+  if (ver === 19 || ver === 20) return 33;
+  return null;
+}
+
+function cameraEndOffset(data: Uint8Array, ver: number): number | null {
+  let camEnd = -1;
+  for (let i = 0; i + 13 <= data.length; i++) {
+    if (
+      data[i] === 0xff &&
+      data[i + 1] === 0xff &&
+      data[i + 4] === 0x07 &&
+      data[i + 5] === 0x00 &&
+      data[i + 6] === 0x43 && // 'C'
+      data[i + 7] === 0x43 && // 'C'
+      data[i + 8] === 0x61 && // 'a'
+      data[i + 9] === 0x6d && // 'm'
+      data[i + 10] === 0x65 && // 'e'
+      data[i + 11] === 0x72 && // 'r'
+      data[i + 12] === 0x61 // 'a'
+    ) {
+      camEnd = i + 13;
+      break;
+    }
+  }
+  if (camEnd < 0) return null;
+  let p = camEnd;
+  if (p + 139 > data.length) return null;
+  p += 139; // 137-byte camera body + u16
+  if (p + 4 > data.length || data[p] !== 0xff || data[p + 1] !== 0xfe || data[p + 2] !== 0xff) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let n = data[p + 3];
+  p += 4;
+  if (n === 0xff) {
+    if (p + 2 > data.length) return null;
+    n = view.getUint16(p, true);
+    p += 2;
+    if (n === 0xffff) {
+      if (p + 4 > data.length) return null;
+      n = view.getUint32(p, true);
+      p += 4;
+    }
+  }
+  if (n > Math.floor((data.length - p) / 2)) return null;
+  p += 2 * n;
+  const tail = ver >= 6 ? 33 : 10;
+  if (tail > data.length - p) return null;
+  return p + tail;
+}
+
+/** `[front, back]` - the model's face colours from the rendering options after
+ * the model's first `CCamera` record (SketchUp 4..2020), or `null`. */
+function modelFaceColors(
+  data: Uint8Array,
+  ver: number
+): [[number, number, number], [number, number, number]] | null {
+  const distance = faceColorsDistanceAfterCamera(ver);
+  if (distance === null) return null;
+  const camEnd = cameraEndOffset(data, ver);
+  if (camEnd === null || distance > data.length - camEnd) return null;
+  const at = camEnd + distance;
+  if (8 > data.length - at || data[at + 3] !== 0xff || data[at + 7] !== 0xff) {
+    return null;
+  }
+  return [
+    [data[at], data[at + 1], data[at + 2]],
+    [data[at + 4], data[at + 5], data[at + 6]],
+  ];
+}
+
+function modelColorByTag(data: Uint8Array, ver: number): boolean {
+  const distance = colorByTagDistanceAfterCamera(ver);
+  if (distance === null) return false;
+  const camEnd = cameraEndOffset(data, ver);
+  if (camEnd === null || distance >= data.length - camEnd) return false;
+  const val = data[camEnd + distance];
+  return val <= 1 && val === 1;
 }
 
 class LegacyBuilder {
@@ -2358,36 +2918,61 @@ class LegacyBuilder {
   faces = new Map<number, GeometryBuilderFace>();
   instances: GeometryBuilderInstance[] = [];
   sectionPlanes: { plane: [number, number, number, number]; name: string; label: string; hidden: boolean }[] = [];
-  texts: { text: string; hidden: boolean }[] = [];
-  dimensions: { text: string; hidden: boolean }[] = [];
+  texts: GeometryBuilder['texts'] = [];
+  dimensions: GeometryBuilder['dimensions'] = [];
   constructionLines: {
     point: [number, number, number];
     direction: [number, number, number];
     start: [number, number, number] | null;
     end: [number, number, number] | null;
+    layerId?: number | null;
+    hidden?: boolean;
   }[] = [];
-  constructionPoints: { position: [number, number, number] }[] = [];
+  constructionPoints: { position: [number, number, number]; layerId?: number | null; hidden?: boolean }[] = [];
+  edgeLayers = new Map<number, number>();
   edgeCurves = new Map<number, number>();
+  edgePids = new Map<number, number>();
   arcCurves = new Map<number, ArcFrame>();
 }
 
-function addEdge(builder: LegacyBuilder, slot: number, e: any, slots: Map<number, SlotEntry>): void {
+function addEdge(
+  builder: LegacyBuilder,
+  slot: number,
+  e: any,
+  slots: Map<number, SlotEntry>,
+  pids?: Map<number, number>
+): void {
   if (builder.edges.has(slot)) return;
   const v1 = e.v1;
   const v2 = e.v2;
   for (const vs of [v1, v2]) {
-    if (vs === null || vs === undefined) continue;
+    if (vs === null || vs === undefined) {
+      throw new LegacyParseError(`edge ${slot} vertex pointer is null`);
+    }
     const ent = slots.get(vs);
-    if (ent !== undefined && ent[2] !== null && !builder.vertices.has(vs)) {
+    if (ent === undefined || ent[0] !== 'obj' || ent[1] !== 'CVertex') {
+      throw new LegacyParseError(`edge ${slot} vertex pointer ${vs} resolved to ${ent ? ent[1] : null}`);
+    }
+    if (ent[2] !== null && !builder.vertices.has(vs)) {
       const xyz = ent[2].xyz as number[];
+      if (!Array.isArray(xyz) || xyz.length < 3) {
+        throw new LegacyParseError(`edge ${slot} vertex ${vs} missing xyz`);
+      }
       builder.vertices.set(vs, [xyz[0], xyz[1], xyz[2]]);
     }
   }
   builder.edges.set(slot, [v1, v2]);
+  const pid = pids?.get(slot);
+  if (pid !== undefined) {
+    builder.edgePids.set(slot, pid);
+  }
   const db = e.db || {};
   const flags = (db.soft ? 0x08 : 0) | (db.smooth ? 0x10 : 0) | (db.hidden ? 0x01 : 0);
   if (flags) {
     builder.edgeFlags.set(slot, flags);
+  }
+  if (db.layer) {
+    builder.edgeLayers.set(slot, db.layer);
   }
   // The edge's parent Curve (the CCurve/CArcCurve slot), and, if that curve
   // is an analytic arc, its frame: it arrives on the edge that first
@@ -2401,12 +2986,154 @@ function addEdge(builder: LegacyBuilder, slot: number, e: any, slots: Map<number
   }
 }
 
-function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][], slots: Map<number, SlotEntry>): void {
+function faceUvPointFromPts(
+  normal: [number, number, number],
+  pts: [number, number, number][],
+  c0: number,
+  c1: number,
+  c2: number
+): [number, number, number] | null {
+  if (pts.length < 3) return null;
+  const [nx, ny, nz] = normal;
+  if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) return null;
+  const nLen = Math.sqrt(nx * nx + ny * ny + nz * nz);
+  if (!Number.isFinite(nLen) || nLen < 1e-12) return null;
+  const nhx = nx / nLen;
+  const nhy = ny / nLen;
+  const nhz = nz / nLen;
+  const [p0x, p0y, p0z] = pts[0];
+  let uhx = 0;
+  let uhy = 0;
+  let uhz = 0;
+  let foundU = false;
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i][0] - p0x;
+    const dy = pts[i][1] - p0y;
+    const dz = pts[i][2] - p0z;
+    const uLen = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (Number.isFinite(uLen) && uLen >= 1e-12) {
+      uhx = dx / uLen;
+      uhy = dy / uLen;
+      uhz = dz / uLen;
+      foundU = true;
+      break;
+    }
+  }
+  if (!foundU) return null;
+  const vhx = nhy * uhz - nhz * uhy;
+  const vhy = nhz * uhx - nhx * uhz;
+  const vhz = nhx * uhy - nhy * uhx;
+  let uMin = 0;
+  let uMax = 0;
+  let vMin = 0;
+  let vMax = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i][0] - p0x;
+    const dy = pts[i][1] - p0y;
+    const dz = pts[i][2] - p0z;
+    const du = dx * uhx + dy * uhy + dz * uhz;
+    const dv = dx * vhx + dy * vhy + dz * vhz;
+    if (du < uMin) uMin = du;
+    if (du > uMax) uMax = du;
+    if (dv < vMin) vMin = dv;
+    if (dv > vMax) vMax = dv;
+  }
+  const su = c0 * (uMax - uMin);
+  const sv = c1 * (vMax - vMin);
+  const pt: [number, number, number] = [
+    p0x + su * uhx + sv * vhx + c2 * nhx,
+    p0y + su * uhy + sv * vhy + c2 * nhy,
+    p0z + su * uhz + sv * vhz + c2 * nhz,
+  ];
+  if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1]) || !Number.isFinite(pt[2])) return null;
+  return pt;
+}
+
+function resolveLegacyFaceAnchor(
+  faceAnchor: { face: number; path: number[]; params: [number, number, number] },
+  slots: Map<number, SlotEntry>,
+  prebuilt?: Map<number, LegacyBuilder>
+): [number, number, number] | null {
+  const [c0, c1, c2] = faceAnchor.params;
+  if (!Number.isFinite(c0) || !Number.isFinite(c1) || !Number.isFinite(c2)) return null;
+  const fent = slots.get(faceAnchor.face);
+  if (!fent || fent[0] !== 'obj') return null;
+
+  let pt: [number, number, number] | null = null;
+  if (fent[2] && fent[2].k === 'face') {
+    const fval = fent[2];
+    const plane = fval.plane as number[] | undefined;
+    const loops = fval.loops as { uses: { edge: number | null; sense: number }[] }[] | undefined;
+    if (!plane || plane.length < 3 || !loops || loops.length === 0 || !loops[0].uses || loops[0].uses.length < 3) {
+      return null;
+    }
+    const pts: [number, number, number][] = [];
+    for (const u of loops[0].uses) {
+      if (u.edge === null || u.edge === undefined) return null;
+      const eent = slots.get(u.edge);
+      if (!eent || eent[0] !== 'obj' || !eent[2] || eent[2].k !== 'edge') return null;
+      const eval_ = eent[2];
+      const vs = u.sense ? eval_.v2 : eval_.v1;
+      if (vs === null || vs === undefined) return null;
+      const vent = slots.get(vs);
+      if (!vent || vent[0] !== 'obj' || vent[1] !== 'CVertex' || !vent[2] || !Array.isArray(vent[2].xyz) || vent[2].xyz.length < 3) {
+        return null;
+      }
+      const px = vent[2].xyz[0];
+      const py = vent[2].xyz[1];
+      const pz = vent[2].xyz[2];
+      if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) return null;
+      pts.push([px, py, pz]);
+    }
+    pt = faceUvPointFromPts([plane[0], plane[1], plane[2]], pts, c0, c1, c2);
+  } else if (fent[1] === 'CFace' && fent[2] === null && prebuilt && faceAnchor.path.length > 0) {
+    // Definition entities were already converted into `prebuilt` and evicted from `slots`.
+    const leafInstEnt = slots.get(faceAnchor.path[faceAnchor.path.length - 1]);
+    if (!leafInstEnt || leafInstEnt[0] !== 'obj' || !leafInstEnt[2] || leafInstEnt[2].k !== 'instance') {
+      return null;
+    }
+    const leafBuilder = prebuilt.get(leafInstEnt[2].def);
+    const bface = leafBuilder?.faces.get(faceAnchor.face);
+    if (!leafBuilder || !bface || bface.loops.length === 0 || bface.loops[0].length < 3) {
+      return null;
+    }
+    const pts: [number, number, number][] = [];
+    for (const co of bface.loops[0]) {
+      const vid = co.orientation >= 0 ? leafBuilder.edges.v1(co.edgeId) : leafBuilder.edges.v2(co.edgeId);
+      if (vid === null || vid === undefined) return null;
+      const vpt = leafBuilder.vertices.get(vid);
+      if (!vpt || !Number.isFinite(vpt[0]) || !Number.isFinite(vpt[1]) || !Number.isFinite(vpt[2])) {
+        return null;
+      }
+      pts.push(vpt);
+    }
+    pt = faceUvPointFromPts(bface.normal, pts, c0, c1, c2);
+  }
+  if (pt === null) return null;
+
+  for (let i = faceAnchor.path.length - 1; i >= 0; i--) {
+    const ient = slots.get(faceAnchor.path[i]);
+    if (!ient || ient[0] !== 'obj' || !ient[2] || ient[2].k !== 'instance') return null;
+    const xf = ient[2].xf as number[] | undefined;
+    if (!xf || xf.length < 13) return null;
+    pt = transformPoint(xf, pt);
+    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1]) || !Number.isFinite(pt[2])) return null;
+  }
+  return pt;
+}
+
+function fillBuilder(
+  builder: LegacyBuilder,
+  ents: [number, string | null, any][],
+  slots: Map<number, SlotEntry>,
+  pids?: Map<number, number>,
+  prebuilt?: Map<number, LegacyBuilder>
+): void {
   for (const [s, , v] of ents) {
     if (v === null || typeof v !== 'object') continue;
     const k = v.k;
     if (k === 'edge') {
-      addEdge(builder, s, v, slots);
+      addEdge(builder, s, v, slots, pids);
     } else if (k === 'arccurve') {
       builder.arcCurves.set(s, v.params);
     } else if (k === 'face') {
@@ -2417,7 +3144,7 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
           const es = u.edge;
           const ent = slots.get(es);
           if (ent === undefined || ent[2] === null) continue;
-          addEdge(builder, es, ent[2], slots);
+          addEdge(builder, es, ent[2], slots, pids);
           // Normalize to the documented CoEdge contract (+1 = same
           // direction as the edge, -1 = reversed) - u.sense is the raw
           // SketchUp bit (0 = forward, 1 = reversed).
@@ -2435,6 +3162,8 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
         uvProjected: false,
         uvProjectedBack: false,
         hidden: Boolean(v.db.hidden),
+        persistentId: pids?.get(s) ?? 0,
+        layerId: v.db.layer || null,
       };
       const attrs = v.attrs;
       if (attrs && typeof attrs === 'object') {
@@ -2451,6 +3180,7 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
     } else if (k === 'instance') {
       builder.instances.push({
         offset: 0,
+        id: pids?.get(s) ?? null,
         name: v.name,
         refIdx: v.def,
         refGuid: '',
@@ -2460,6 +3190,7 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
         hidden: Boolean(v.db.hidden),
         children: [],
         properties: extractLegacyDynamicProperties(v.attrs),
+        attributeDicts: extractLegacyAttributeDictionaries(v.attrs),
       });
     } else if (k === 'image') {
       // Placed exactly like an ordinary component instance - same
@@ -2473,6 +3204,7 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
       // could see it.
       builder.instances.push({
         offset: 0,
+        id: pids?.get(s) ?? null,
         name: '',
         refIdx: v.def,
         refGuid: v.guid || '',
@@ -2491,14 +3223,52 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
         hidden: Boolean(v.db && v.db.hidden),
       });
     } else if (k === 'text') {
+      let pt: [number, number, number] | null = v.point ?? null;
+      if (pt === null && v.vertex != null) {
+        const ent = slots.get(v.vertex);
+        if (ent && ent[0] === 'obj' && ent[1] === 'CVertex' && ent[2] && Array.isArray(ent[2].xyz)) {
+          pt = [ent[2].xyz[0], ent[2].xyz[1], ent[2].xyz[2]];
+        }
+      }
+      if (pt === null && v.faceAnchor != null) {
+        pt = resolveLegacyFaceAnchor(v.faceAnchor, slots, prebuilt);
+      }
       builder.texts.push({
         text: v.text || '',
         hidden: Boolean(v.db && v.db.hidden),
+        layerId: v.db && v.db.layer ? v.db.layer : null,
+        point: pt,
+        labelPoint: v.labelPoint ?? null,
+        screenPosition: v.screenPosition ?? null,
+        leaderType: v.leaderType ?? 2,
+        arrowType: v.arrowType ?? 3,
+        displayLeader: v.displayLeader ?? true,
       });
     } else if (k === 'dimension') {
+      const resolveEndpoint = (
+        pt: [number, number, number] | null | undefined,
+        cs: number | null | undefined
+      ): [number, number, number] | null => {
+        if (pt !== null && pt !== undefined) return pt;
+        if (cs === null || cs === undefined) return null;
+        const ent = slots.get(cs);
+        const val = ent !== undefined && ent[0] === 'obj' ? ent[2] : null;
+        if (val && typeof val === 'object' && Array.isArray(val.xyz) && val.xyz.length >= 3) {
+          return [val.xyz[0], val.xyz[1], val.xyz[2]];
+        }
+        return null;
+      };
+      const connect: [number | null, number | null] = v.connect || [null, null];
       builder.dimensions.push({
         text: v.text || '',
         hidden: Boolean(v.db && v.db.hidden),
+        layerId: v.db && v.db.layer ? v.db.layer : null,
+        a: resolveEndpoint(v.a, connect[0]),
+        b: resolveEndpoint(v.b, connect[1]),
+        offset: typeof v.offset === 'number' ? v.offset : 0,
+        planeX: v.planeX ?? null,
+        normal: v.normal ?? null,
+        offsetVector: v.offsetVector ?? null,
       });
     } else if (k === 'cline') {
       builder.constructionLines.push({
@@ -2506,10 +3276,14 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
         direction: v.direction,
         start: v.start,
         end: v.end,
+        layerId: (v.db && v.db.layer) || null,
+        hidden: Boolean(v.db && v.db.hidden),
       });
     } else if (k === 'cpoint') {
       builder.constructionPoints.push({
         position: [v.pos[0], v.pos[1], v.pos[2]],
+        layerId: (v.db && v.db.layer) || null,
+        hidden: Boolean(v.db && v.db.hidden),
       });
     }
   }
@@ -2518,6 +3292,137 @@ function fillBuilder(builder: LegacyBuilder, ents: [number, string | null, any][
 /** Parse a classic MFC .skp into the shared raw-parse shape, which both
  * parseSkp() and buildScene() convert onward from exactly like the VFF
  * path. */
+function findBytesRange(hay: Uint8Array, needle: Uint8Array, from: number, to: number): number {
+  const limit = Math.min(to, hay.length);
+  if (from >= limit || needle.length === 0 || needle.length > limit - from) return -1;
+  outer: for (let i = from; i + needle.length <= limit; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (hay[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+/** The MODEL's own attribute dictionaries of a classic file (Python's
+ * `_premodel_attribute_dictionaries`, #532), stored in the header region
+ * ahead of the material manager, layer list, and definitions. */
+function premodelAttributeDictionaries(
+  data: Uint8Array,
+  ver: number
+): Record<string, Record<string, VffAttrValue>> {
+  const out: Record<string, Record<string, VffAttrValue>> = {};
+
+  let end = data.length;
+  for (const clsName of ['CMaterial', 'CLayer', 'CComponentDefinition']) {
+    const tail = new Uint8Array(2 + clsName.length);
+    tail[0] = clsName.length & 0xff;
+    tail[1] = (clsName.length >> 8) & 0xff;
+    for (let i = 0; i < clsName.length; i++) tail[2 + i] = clsName.charCodeAt(i);
+    let from = 0;
+    while (true) {
+      const at = findBytesRange(data, tail, from + 4, end);
+      if (at < 0) break;
+      if (data[at - 4] === 0xff && data[at - 3] === 0xff) {
+        if (at - 4 < end) end = at - 4;
+        break;
+      }
+      from = at - 3;
+    }
+  }
+
+  const containerTail = new Uint8Array(2 + 19);
+  containerTail[0] = 0x13;
+  containerTail[1] = 0x00;
+  for (let i = 0; i < 19; i++) containerTail[2 + i] = 'CAttributeContainer'.charCodeAt(i);
+  const newClassTag = new Uint8Array([0xff, 0xff]);
+  let cls = findBytesRange(data, newClassTag, 0, end);
+  while (cls >= 0) {
+    if (
+      cls + 4 + containerTail.length <= end &&
+      bytesEqual(data.subarray(cls + 4, cls + 4 + containerTail.length), containerTail)
+    ) {
+      break;
+    }
+    cls = findBytesRange(data, newClassTag, cls + 1, end);
+  }
+  if (cls < 0) return out;
+
+  const gap = ver >= 17 ? 5 : 4;
+  const counts = new Map<number, number>();
+  for (let i = cls; i + 2 + 2 + gap + 3 <= end; i++) {
+    const ok =
+      data[i] !== 0 &&
+      (data[i + 1] & 0x80) !== 0 &&
+      data[i + 2] === 0 &&
+      data[i + 3] === 0 &&
+      (ver < 17 || data[i + 4] === 0) &&
+      data[i + 4 + gap] === 0xff &&
+      data[i + 4 + gap + 1] === 0xfe &&
+      data[i + 4 + gap + 2] === 0xff;
+    if (ok) {
+      const tag = (data[i] | (data[i + 1] << 8)) & 0x7fff;
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+
+  let named = 3;
+  let bestCount = 0;
+  for (const [tag, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      named = tag;
+    }
+  }
+  const base = Math.max(named - 2, 1);
+
+  const ar = new Archive(data, ver);
+  Object.assign(ar.readers, READERS);
+  ar.nextSlot = base;
+  ar.walkBase = base;
+  const containers: any[] = [];
+  ar.r.pos = cls;
+  try {
+    const [, cname, val] = ar.readObject(ar.r);
+    if (cname === 'CAttributeContainer' && val) containers.push(val);
+  } catch {
+    return out;
+  }
+
+  const cslot = ar.classSlot.get('CAttributeContainer');
+  if (cslot !== undefined && (0x8000 | cslot) <= 0xffff) {
+    const tagVal = 0x8000 | cslot;
+    const tagBytes = new Uint8Array([tagVal & 0xff, (tagVal >> 8) & 0xff]);
+    let pos = ar.r.pos;
+    while (true) {
+      const at = findBytesRange(data, tagBytes, pos, end);
+      if (at < 0) break;
+      const saved = ar.nextSlot;
+      ar.r.pos = at;
+      try {
+        const [, cname, val] = ar.readObject(ar.r);
+        if (cname === 'CAttributeContainer' && val) containers.push(val);
+        pos = Math.max(ar.r.pos, at + 1);
+      } catch {
+        ar.nextSlot = saved;
+        pos = at + 1;
+      }
+    }
+  }
+
+  for (const c of containers) {
+    const dicts = extractLegacyAttributeDictionaries(c);
+    for (const dictName of Object.keys(dicts)) {
+      if (!out[dictName]) out[dictName] = {};
+      Object.assign(out[dictName], dicts[dictName]);
+    }
+  }
+  // `ModelProperties` (Name, Description, IsDynamic, ...) is SketchUp's own
+  // model-info record, not listed by `Sketchup::Model#attribute_dictionaries`.
+  delete out['ModelProperties'];
+  return out;
+}
+
 export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): ParsedRawData {
   const t0 = Date.now();
   emitLog(options, 'info', `Parsing legacy buffer (${data.length} bytes)`);
@@ -2539,18 +3444,24 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
   try {
     walkResult = walk(data);
   } catch (e) {
-    if (e instanceof LegacyParseError || e instanceof RangeError) {
-      throw new SkpParseError(`legacy .skp parse failed: ${(e as Error).message}`, {
-        stage: 'legacy_walk',
-        cause: e,
-      });
-    }
-    throw e;
+    if (e instanceof SkpParseError) throw e;
+    if (e instanceof RangeError && /call stack/i.test(String(e.message))) throw e;
+    throw new SkpParseError(`legacy .skp parse failed: ${(e as Error)?.message ?? String(e)}`, {
+      stage: 'legacy_walk',
+      cause: e,
+    });
   }
 
   const { ar, root, layers, materials } = walkResult;
   const slots = ar.slots;
   emitLog(options, 'debug', `Legacy walk complete: ${materials.length} materials, ${layers.length} layers`);
+  if (ar.unreadRootEntities > 0) {
+    emitLog(
+      options,
+      'warn',
+      `Classic .skp root entity list stopped early after ${root.length} entities (${ar.unreadRootEntities} unread): this file was read only in part`
+    );
+  }
 
   // Scanned before the definitions loop below so isImage can be set
   // correctly the first time a definition is built, matching the VFF
@@ -2602,11 +3513,15 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
   // layers
   const layerColors = new Map<string, [number, number, number]>();
   const layerHidden = new Map<string, boolean>();
+  const layerLineStyles = new Map<string, string>();
   const layerIdToName = new Map<number, string>();
   for (const [s, v] of layers) {
     const rgba: number[] = v.rgba || [136, 136, 136, 255];
     layerColors.set(v.name, [rgba[0], rgba[1], rgba[2]]);
     layerHidden.set(v.name, Boolean(v.hidden));
+    if (v.lineStyle) {
+      layerLineStyles.set(v.name, v.lineStyle);
+    }
     layerIdToName.set(s, v.name);
   }
   if (!layerColors.has('Layer0')) {
@@ -2629,7 +3544,7 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
         let b = ar.prebuilt.get(s);
         if (b === undefined) {
           b = new LegacyBuilder();
-          fillBuilder(b, d.ents, slots);
+          fillBuilder(b, d.ents, slots, ar.pids, ar.prebuilt);
         }
         defsDict.set(s, {
           guid: d.guid,
@@ -2638,6 +3553,7 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
           isGroup: d.is_group || false,
           alwaysFacesCamera: d.faces_camera || false,
           shadowsFaceSun: d.shadows_face_sun || false,
+          attributeDictionaries: extractLegacyAttributeDictionaries(d.attrs),
           builder: b,
         });
         processed++;
@@ -2656,7 +3572,22 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
   }
 
   const rootBuilder = new LegacyBuilder();
-  fillBuilder(rootBuilder, root, slots);
+  try {
+    fillBuilder(rootBuilder, root, slots, ar.pids, ar.prebuilt);
+  } catch (e) {
+    throw new SkpParseError(`Failed while building root entities: ${(e as Error).message}`, {
+      stage: 'legacy_defs',
+      definitionId: 'ROOT',
+      cause: e,
+    });
+  }
+  let modelAttributeDictionaries: Record<string, Record<string, VffAttrValue>>;
+  try {
+    modelAttributeDictionaries = premodelAttributeDictionaries(data, ar.ver);
+  } catch {
+    modelAttributeDictionaries = {};
+  }
+
   defsDict.set('ROOT', {
     guid: 'ROOT',
     name: 'ROOT_MODEL',
@@ -2664,10 +3595,29 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
     isGroup: false,
     alwaysFacesCamera: false,
     shadowsFaceSun: false,
+    attributeDictionaries: modelAttributeDictionaries,
     builder: rootBuilder,
   });
 
-  const pages = readPageList(data, ar) ?? [];
+  let pages: RawPage[];
+  try {
+    pages = readPageList(data, ar) ?? scanPages(data, ar);
+  } catch {
+    pages = [];
+  }
+
+  let faceColors: [[number, number, number], [number, number, number]] | null;
+  try {
+    faceColors = modelFaceColors(data, ar.ver);
+  } catch {
+    faceColors = null;
+  }
+  let colorByTag: boolean;
+  try {
+    colorByTag = modelColorByTag(data, ar.ver);
+  } catch {
+    colorByTag = false;
+  }
 
   emitLog(
     options,
@@ -2683,6 +3633,7 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
     units: null,
     layerColors,
     layerHidden,
+    layerLineStyles,
     layerIdToName,
     // Scenes come from the scene list in the document tail (see readPageList).
     // Classic files carry no model-level linear dimensions - they surface as
@@ -2694,6 +3645,10 @@ export function parseLegacyToRaw(data: Uint8Array, options?: ParseOptions): Pars
     materialsMap,
     materialsByFolder: new Map(),
     styles: [],
+    faceColors,
+    colorByTag,
+    modelAttributeDictionaries,
     defsDict,
+    unreadRootEntities: ar.unreadRootEntities,
   };
 }

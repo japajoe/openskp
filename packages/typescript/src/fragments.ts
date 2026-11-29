@@ -1,6 +1,8 @@
 import * as flatbuffers from 'flatbuffers';
 import * as fflate from 'fflate';
+import { BinaryInput, toUint8ArrayView } from './binary-input';
 import type { InstancedScene, InstancedNode, LocalPrimitive, InstancedMeshResource } from './instanced';
+import { emitLog, type ParseOptions } from './observability';
 import { multiplyMatrices } from './transforms';
 import {
   Model,
@@ -436,6 +438,7 @@ export function toFragments(
       const trs = decomposeTrs(world);
       for (let primIdx = 0; primIdx < res.primitives.length; primIdx++) {
         const prim = res.primitives[primIdx];
+        if (prim.unpaintedBack) continue;
         const materialIndex = getMaterialIndex(prim.materialIndex);
         // Normally exactly one shell; more than one only when the
         // primitive's own triangle count exceeded what a single shell can
@@ -710,12 +713,16 @@ function extractNameAttribute(attribute: Attribute | null): string {
  * the Fragments format itself doesn't carry them separately from the
  * `Name` attribute this function does extract.
  */
-export function fromFragments(data: Uint8Array): InstancedScene {
+export function fromFragments(data: BinaryInput, options?: ParseOptions): InstancedScene {
+  const inputBytes = toUint8ArrayView(data);
   let rawBytes: Uint8Array;
   try {
-    rawBytes = fflate.unzlibSync(data);
+    rawBytes = fflate.unzlibSync(inputBytes);
   } catch {
-    rawBytes = data;
+    // Generated FlatBuffers vector readers construct typed views (Uint32Array,
+    // Float64Array) at `bytes.byteOffset + offset`; copy only when an
+    // uncompressed caller view starts at an unaligned byteOffset.
+    rawBytes = inputBytes.byteOffset % 8 === 0 ? inputBytes : inputBytes.slice();
   }
 
   const bb = new flatbuffers.ByteBuffer(rawBytes);
@@ -843,7 +850,9 @@ export function fromFragments(data: Uint8Array): InstancedScene {
       const repClass = representation !== null ? representation.representationClass() : RepresentationClass.SHELL;
       if (!SUPPORTED_REPRESENTATION_CLASSES.has(repClass)) {
         if (!warnedUnsupported) {
-          console.warn(
+          emitLog(
+            options,
+            'warn',
             `openskp fromFragments: skipping a sample with unsupported RepresentationClass=${repClass} ` +
             '(only SHELL is read today).'
           );
@@ -966,5 +975,7 @@ export function fromFragments(data: Uint8Array): InstancedScene {
     gltfMaterials,
     textures: [],
     layerHidden,
+    unreadRootEntities: 0,
+    pages: [],
   };
 }

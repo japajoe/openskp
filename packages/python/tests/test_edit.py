@@ -419,6 +419,101 @@ class TestRealWorldFixtures:
         assert len(rebuilt.root.instances) == len(orig.root.instances)
         assert len(rebuilt.definitions) == len(orig.definitions)
 
+    def test_replays_nested_and_root_construction_guides(self, tmp_path):
+        builder = create()
+        with builder.add_component_definition("GuideOnly") as nested:
+            nested.add_construction_point((4.0, 5.0, 6.0))
+            nested.add_construction_line((0.0, 0.0, 2.0), direction=(0.0, 1.0, 0.0))
+            nested.add_construction_line((1.0, 1.0, 1.0), point2=(2.0, 2.0, 2.0))
+        builder.add_instance(nested)
+        builder.add_construction_point((7.0, 8.0, 9.0))
+        builder.add_construction_line((0.0, 0.0, 0.0), point2=(10.0, 0.0, 0.0))
+        src = tmp_path / "guides.skp"
+        builder.save(str(src))
+
+        new_builder, warnings, definitions = edit.open_existing(str(src))
+        assert warnings == []
+        assert "GuideOnly" in definitions
+        out = tmp_path / "guides_rebuilt.skp"
+        out.write_bytes(new_builder.to_bytes())
+        rebuilt = SkpFile.open(str(out)).parse()
+
+        assert len(rebuilt.root.construction_points) == 1
+        assert rebuilt.root.construction_points[0].position == pytest.approx((7.0, 8.0, 9.0))
+        assert len(rebuilt.root.construction_lines) == 1
+        assert rebuilt.root.construction_lines[0].end == pytest.approx((10.0, 0.0, 0.0))
+
+        group = next(d for d in rebuilt.definitions.values() if d.name == "GuideOnly")
+        assert len(group.construction_points) == 1
+        assert group.construction_points[0].position == pytest.approx((4.0, 5.0, 6.0))
+        assert len(group.construction_lines) == 2
+        assert group.construction_lines[0].start is None
+        assert group.construction_lines[0].end is None
+        assert group.construction_lines[1].start == pytest.approx((1.0, 1.0, 1.0))
+        assert group.construction_lines[1].end == pytest.approx((2.0, 2.0, 2.0))
+
+    def test_skips_definition_whose_only_guides_cannot_be_replayed(self, tmp_path):
+        import struct
+
+        builder = create()
+        with builder.add_component_definition("Half") as half:
+            half.add_construction_line((0.0, 0.0, 0.0), point2=(12345.0, 0.0, 0.0))
+        with builder.add_component_definition("Zero") as zero:
+            zero.add_construction_line((0.0, 0.0, 0.0), point2=(54321.0, 0.0, 0.0))
+        builder.add_face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0)])
+        builder.add_instance(half)
+        builder.add_instance(zero)
+
+        raw = bytearray(builder.to_bytes())
+        needle_half = struct.pack("<d", 12345.0)
+        needle_zero = struct.pack("<d", 54321.0)
+        idx_half = raw.index(needle_half)
+        raw[idx_half:idx_half + 8] = struct.pack("<d", 1e30)
+        idx_zero = raw.index(needle_zero)
+        raw[idx_zero:idx_zero + 8] = struct.pack("<d", 0.0)
+
+        src = tmp_path / "half_zero_guides.skp"
+        src.write_bytes(bytes(raw))
+
+        new_builder, warnings, definitions = edit.open_existing(str(src))
+        assert "Half" not in definitions
+        assert "Zero" not in definitions
+        assert any("definition 'Half': skipped" in w for w in warnings)
+        assert any("definition 'Zero': skipped" in w for w in warnings)
+        rebuilt_path = tmp_path / "half_zero_rebuilt.skp"
+        rebuilt_path.write_bytes(new_builder.to_bytes())
+        rebuilt = SkpFile.open(str(rebuilt_path)).parse()
+        assert len(rebuilt.root.faces) == 1
+        assert len(rebuilt.definitions) == 0
+
+    def test_replays_guide_hidden_flag_and_layer(self, tmp_path):
+        builder = create()
+        guides = builder.add_layer("Guides")
+        with builder.add_component_definition("NestedGuides") as nested:
+            nested.add_construction_point((2.0, 3.0, 4.0), layer=guides, hidden=True)
+            nested.add_construction_line((0.0, 0.0, 0.0), point2=(5.0, 0.0, 0.0), layer=guides, hidden=False)
+        builder.add_instance(nested)
+        builder.add_construction_point((1.0, 2.0, 3.0), hidden=True)
+        builder.add_construction_line((0.0, 0.0, 0.0), point2=(12.0, 0.0, 0.0), layer=guides, hidden=True)
+        src = tmp_path / "guide_hidden_layer.skp"
+        builder.save(str(src))
+
+        new_builder, warnings, _ = edit.open_existing(str(src))
+        assert warnings == []
+        out = tmp_path / "guide_hidden_layer_rebuilt.skp"
+        out.write_bytes(new_builder.to_bytes())
+        rebuilt = SkpFile.open(str(out)).parse()
+
+        assert rebuilt.root.construction_points[0].hidden is True
+        assert rebuilt.root.construction_points[0].layer == ""
+        assert rebuilt.root.construction_lines[0].hidden is True
+        assert rebuilt.root.construction_lines[0].layer == "Guides"
+        defn = next(d for d in rebuilt.definitions.values() if d.name == "NestedGuides")
+        assert defn.construction_points[0].layer == "Guides"
+        assert defn.construction_points[0].hidden is True
+        assert defn.construction_lines[0].layer == "Guides"
+        assert defn.construction_lines[0].hidden is False
+
 
 class TestRealSketchUpOracle:
     _SDK_DLL_PATH = pathlib.Path(
@@ -463,3 +558,105 @@ class TestRealSketchUpOracle:
             dll.SUModelRelease(ctypes.byref(model))
         finally:
             dll.SUTerminate()
+
+
+class TestTextureFilenamePreservation:
+    @staticmethod
+    def _assert_no_temp_dir(data: bytes) -> None:
+        import tempfile
+
+        temp_dir = tempfile.gettempdir().rstrip("/\\")
+        assert temp_dir.encode("utf-8") not in data
+        assert temp_dir.encode("utf-16-le") not in data
+
+    @staticmethod
+    def _parse_bytes(tmp_path: pathlib.Path, name: str, data: bytes):
+        out = tmp_path / name
+        out.write_bytes(data)
+        return SkpFile.open(str(out)).parse()
+
+    def test_add_texture_material_and_add_image_filename_option(self, tmp_path):
+        png_path = tmp_path / "staged.png"
+        png_path.write_bytes(_make_test_png())
+
+        default_b = create()
+        m_default = default_b.add_texture_material("DefaultName", str(png_path))
+        default_b.add_face(SQUARE, material=m_default)
+        default_model = self._parse_bytes(tmp_path, "default.skp", default_b.to_bytes())
+        assert default_model.materials[0].texture.filename == str(png_path)
+
+        custom_b = create()
+        m_named = custom_b.add_texture_material(
+            "Concrete", str(png_path), filename="Polished Concrete Old.jpg"
+        )
+        m_nameless = custom_b.add_texture_material("Nameless", str(png_path), filename="")
+        custom_b.add_image(str(png_path), 20.0, 10.0, filename="Poster.png")
+        custom_b.add_face(SQUARE, material=m_named)
+        custom_b.add_face([(200.0, 0.0, 0.0), (300.0, 0.0, 0.0), (300.0, 100.0, 0.0)], material=m_nameless)
+        custom_bytes = custom_b.to_bytes()
+        self._assert_no_temp_dir(custom_bytes)
+        custom_model = self._parse_bytes(tmp_path, "custom.skp", custom_bytes)
+        by_name = {m.name: m.texture.filename for m in custom_model.materials}
+        assert by_name["Concrete"] == "Polished Concrete Old.jpg"
+        assert by_name["Nameless"] == "Nameless.png"
+        assert by_name["__openskp_image_2"] == "Poster.png"
+
+    def test_open_existing_and_codegen_preserve_texture_filenames_without_temp_path(self, tmp_path):
+        from openskp import to_python_code
+
+        png_path = tmp_path / "staged_input.png"
+        png_path.write_bytes(_make_test_png())
+
+        src_builder = create()
+        m1 = src_builder.add_texture_material(
+            "Concrete", str(png_path), filename="Polished Concrete Old.jpg"
+        )
+        m2 = src_builder.add_texture_material("UntitledTex", str(png_path), filename="")
+        src_builder.add_face(SQUARE, material=m1)
+        src_builder.add_face(
+            [(200.0, 0.0, 0.0), (300.0, 0.0, 0.0), (300.0, 100.0, 0.0), (200.0, 100.0, 0.0)],
+            material=m2,
+        )
+        src_path = tmp_path / "source_textures.skp"
+        src_builder.save(str(src_path))
+        orig = SkpFile.open(str(src_path)).parse()
+        orig_names = {m.name: m.texture.filename for m in orig.materials}
+        assert orig_names == {
+            "Concrete": "Polished Concrete Old.jpg",
+            "UntitledTex": "UntitledTex.png",
+        }
+
+        edited_builder, _, _ = edit.open_existing(str(src_path))
+        saved_path = tmp_path / "edited_saved.skp"
+        edited_builder.save(str(saved_path))
+        saved_bytes = saved_path.read_bytes()
+        self._assert_no_temp_dir(saved_bytes)
+        rebuilt = SkpFile.open(str(saved_path)).parse()
+        assert {m.name: m.texture.filename for m in rebuilt.materials} == orig_names
+
+        # Also exercise codegen when a parsed/in-memory material has no filename at all ("").
+        for m in orig.materials:
+            if m.name == "UntitledTex":
+                m.texture.filename = ""
+        code = to_python_code(orig)
+        assert "filename=''" in code
+        ns: dict = {}
+        exec(code, ns)
+        regen_bytes = ns["build"]()
+        self._assert_no_temp_dir(regen_bytes)
+        regen = self._parse_bytes(tmp_path, "regen.skp", regen_bytes)
+        assert {m.name: m.texture.filename for m in regen.materials} == orig_names
+
+        capilla = FIXTURES / "capilla_quiroz_v17.skp"
+        if capilla.exists():
+            cap_orig = SkpFile.open(str(capilla)).parse()
+            cap_builder, _, _ = edit.open_existing(str(capilla))
+            cap_bytes = cap_builder.to_bytes()
+            self._assert_no_temp_dir(cap_bytes)
+            cap_rebuilt = self._parse_bytes(tmp_path, "cap_rebuilt.skp", cap_bytes)
+            assert {
+                m.name: m.texture.filename for m in cap_rebuilt.materials if m.texture is not None
+            } == {
+                m.name: m.texture.filename for m in cap_orig.materials if m.texture is not None
+            }
+

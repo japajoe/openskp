@@ -3022,14 +3022,15 @@ class TestLargeModelSlotBoundary:
 
 class TestScaffoldIntegrity:
     def test_scaffold_hash_matches_expected(self):
-        # Guards against the scaffold file silently drifting (e.g. a bad
-        # merge or manual edit) without _TAIL_REF_POSITIONS being
-        # re-derived to match - would otherwise fail in a much more
-        # confusing way (corrupted output, not a clear error).
+        # Guards against build_blank_v17() drifting from the expected empty
+        # v17 document bytes while Phase 1-3 preserve byte-identity across ports.
         import hashlib
+        import pathlib
 
-        data = (create_module.resources.files("openskp") / "_scaffold" / "blank_v17.skp").read_bytes()
+        data = create_module._load_scaffold()
+        fixture = pathlib.Path(__file__).parent / "fixtures" / "blank_v17.skp"
         assert hashlib.sha256(data).hexdigest() == create_module._SCAFFOLD_SHA256
+        assert data == fixture.read_bytes()
 
 
 # ── optional: real SketchUp SDK oracle validation ──────────────────────────
@@ -4461,6 +4462,213 @@ class TestRealSketchUpOracle:
         finally:
             dll.SUTerminate()
 
+    def test_face_with_uv_and_attributes_keeps_dictionaries_in_real_sketchup(self, tmp_path):
+        import ctypes
+
+        class SUPoint3D(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("z", ctypes.c_double)]
+
+        class SUUVQ(ctypes.Structure):
+            _fields_ = [("u", ctypes.c_double), ("v", ctypes.c_double), ("q", ctypes.c_double)]
+
+        png_path = tmp_path / "tex.png"
+        png_path.write_bytes(_make_test_png())
+        builder = create()
+        tex = builder.add_texture_material(
+            "Brick", str(png_path), applied_width=10.0, applied_height=20.0, filename="tex.png",
+        )
+        builder.add_face(
+            SQUARE,
+            material=tex,
+            back_material=tex,
+            front_uv=[((0.0, 0.0, 0.0), (0.0, 0.0)), ((50.0, 0.0, 0.0), (1.0, 0.0)), ((0.0, 50.0, 0.0), (0.0, 1.0))],
+            back_uv=[((0.0, 0.0, 0.0), (0.0, 0.0)), ((25.0, 0.0, 0.0), (1.0, 0.0)), ((0.0, 25.0, 0.0), (0.0, 1.0))],
+            attribute_dicts=[("attributes", {"d": 1}), ("second", {"label": "ok"})],
+        )
+        out = tmp_path / "face_uv_attrs_oracle.skp"
+        builder.save(str(out))
+
+        dll = ctypes.CDLL(_SDK_DLL_PATH)
+        dll.SUModelCreateFromFile.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
+        dll.SUModelRelease.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUModelFixErrors.argtypes = [ctypes.c_void_p]
+        dll.SUModelGetEntities.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUEntitiesGetFaces.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        dll.SUFaceToEntity.argtypes = [ctypes.c_void_p]
+        dll.SUFaceToEntity.restype = ctypes.c_void_p
+        dll.SUEntityGetNumAttributeDictionaries.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        dll.SUEntityGetAttributeDictionaries.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        dll.SUAttributeDictionaryGetName.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUStringCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUStringRelease.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUStringGetUTF8Length.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        dll.SUStringGetUTF8.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+        dll.SUFaceGetUVHelper.argtypes = [
+            ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        dll.SUUVHelperRelease.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUUVHelperGetFrontUVQ.argtypes = [ctypes.c_void_p, ctypes.POINTER(SUPoint3D), ctypes.POINTER(SUUVQ)]
+        dll.SUUVHelperGetBackUVQ.argtypes = [ctypes.c_void_p, ctypes.POINTER(SUPoint3D), ctypes.POINTER(SUUVQ)]
+        dll.SUInitialize()
+        try:
+            model = ctypes.c_void_p()
+            assert dll.SUModelCreateFromFile(ctypes.byref(model), str(out).encode()) == 0
+            entities = ctypes.c_void_p()
+            dll.SUModelGetEntities(model, ctypes.byref(entities))
+            faces = (ctypes.c_void_p * 1)()
+            got = ctypes.c_size_t()
+            dll.SUEntitiesGetFaces(entities, 1, faces, ctypes.byref(got))
+            assert got.value == 1
+            face_ent = dll.SUFaceToEntity(faces[0])
+            nd = ctypes.c_size_t()
+            dll.SUEntityGetNumAttributeDictionaries(face_ent, ctypes.byref(nd))
+            assert nd.value == 2
+            dicts = (ctypes.c_void_p * 2)()
+            dc = ctypes.c_size_t()
+            assert dll.SUEntityGetAttributeDictionaries(face_ent, 2, dicts, ctypes.byref(dc)) == 0
+            assert dc.value == 2
+            names = []
+            for k in range(2):
+                s = ctypes.c_void_p()
+                dll.SUStringCreate(ctypes.byref(s))
+                dll.SUAttributeDictionaryGetName(dicts[k], ctypes.byref(s))
+                slen = ctypes.c_size_t()
+                dll.SUStringGetUTF8Length(s, ctypes.byref(slen))
+                buf = ctypes.create_string_buffer(slen.value + 1)
+                copied = ctypes.c_size_t()
+                dll.SUStringGetUTF8(s, slen.value + 1, buf, ctypes.byref(copied))
+                names.append(buf.value.decode("utf-8"))
+                dll.SUStringRelease(ctypes.byref(s))
+            assert names == ["attributes", "second"]
+
+            uvh = ctypes.c_void_p()
+            assert dll.SUFaceGetUVHelper(faces[0], True, True, ctypes.c_void_p(0), ctypes.byref(uvh)) == 0
+            fuv, buv = SUUVQ(), SUUVQ()
+            assert dll.SUUVHelperGetFrontUVQ(uvh, ctypes.byref(SUPoint3D(50.0, 0.0, 0.0)), ctypes.byref(fuv)) == 0
+            assert dll.SUUVHelperGetBackUVQ(uvh, ctypes.byref(SUPoint3D(25.0, 0.0, 0.0)), ctypes.byref(buv)) == 0
+            dll.SUUVHelperRelease(ctypes.byref(uvh))
+            assert fuv.u == pytest.approx(1.0)
+            assert buv.u == pytest.approx(1.0)
+            assert dll.SUModelFixErrors(model) == 0
+            dll.SUEntityGetNumAttributeDictionaries(face_ent, ctypes.byref(nd))
+            assert nd.value == 2
+            dll.SUModelRelease(ctypes.byref(model))
+        finally:
+            dll.SUTerminate()
+
+    def test_circle_uv_scales_by_texture_size_in_real_sketchup(self, tmp_path):
+        import ctypes
+
+        class SUPoint3D(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("z", ctypes.c_double)]
+
+        class SUUVQ(ctypes.Structure):
+            _fields_ = [("u", ctypes.c_double), ("v", ctypes.c_double), ("q", ctypes.c_double)]
+
+        png_path = tmp_path / "tex.png"
+        png_path.write_bytes(_make_test_png())
+        builder = create()
+        tex = builder.add_texture_material(
+            "Brick", str(png_path), applied_width=10.0, applied_height=20.0, filename="tex.png",
+        )
+        pins = [((0.0, 0.0, 0.0), (0.0, 0.0)), ((50.0, 0.0, 0.0), (1.0, 0.0)), ((0.0, 40.0, 0.0), (0.0, 1.0))]
+        builder.add_circle((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 60.0, material=tex, back_material=tex, front_uv=pins, back_uv=pins)
+        out = tmp_path / "circle_uv_oracle.skp"
+        builder.save(str(out))
+
+        dll = ctypes.CDLL(_SDK_DLL_PATH)
+        dll.SUModelCreateFromFile.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
+        dll.SUModelRelease.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUModelGetEntities.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUEntitiesGetFaces.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        dll.SUFaceGetUVHelper.argtypes = [
+            ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        dll.SUUVHelperRelease.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUUVHelperGetFrontUVQ.argtypes = [ctypes.c_void_p, ctypes.POINTER(SUPoint3D), ctypes.POINTER(SUUVQ)]
+        dll.SUUVHelperGetBackUVQ.argtypes = [ctypes.c_void_p, ctypes.POINTER(SUPoint3D), ctypes.POINTER(SUUVQ)]
+        dll.SUInitialize()
+        try:
+            model = ctypes.c_void_p()
+            assert dll.SUModelCreateFromFile(ctypes.byref(model), str(out).encode()) == 0
+            entities = ctypes.c_void_p()
+            dll.SUModelGetEntities(model, ctypes.byref(entities))
+            faces = (ctypes.c_void_p * 1)()
+            got = ctypes.c_size_t()
+            dll.SUEntitiesGetFaces(entities, 1, faces, ctypes.byref(got))
+            assert got.value == 1
+            uvh = ctypes.c_void_p()
+            assert dll.SUFaceGetUVHelper(faces[0], True, True, ctypes.c_void_p(0), ctypes.byref(uvh)) == 0
+            fuv, buv = SUUVQ(), SUUVQ()
+            assert dll.SUUVHelperGetFrontUVQ(uvh, ctypes.byref(SUPoint3D(50.0, 0.0, 0.0)), ctypes.byref(fuv)) == 0
+            assert dll.SUUVHelperGetBackUVQ(uvh, ctypes.byref(SUPoint3D(0.0, 40.0, 0.0)), ctypes.byref(buv)) == 0
+            dll.SUUVHelperRelease(ctypes.byref(uvh))
+            assert (fuv.u, fuv.v) == pytest.approx((1.0, 0.0))
+            assert (buv.u, buv.v) == pytest.approx((0.0, 1.0))
+            dll.SUModelRelease(ctypes.byref(model))
+        finally:
+            dll.SUTerminate()
+
+    def test_curves_over_existing_edges_keep_valid_curves_in_real_sketchup(self, tmp_path):
+        import ctypes
+
+        builder = create()
+        sq = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0)]
+        builder.add_face(sq)
+        builder.add_polyline(sq, closed=True)
+        builder.add_polyline([(20.0, -10.0, 0.0), (20.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (20.0, 10.0, 0.0), (20.0, 20.0, 0.0)])
+        builder.add_polyline([(0.0, 30.0, 0.0), (10.0, 30.0, 0.0), (0.0, 30.0, 0.0), (10.0, 30.0, 0.0)])
+        builder.add_circle((60.0, 0.0, 0.0), (0.0, 0.0, 1.0), 10.0, num_segments=8)
+        builder.add_circle((60.0, 0.0, 0.0), (0.0, 0.0, 1.0), 10.0, num_segments=8)
+        out = tmp_path / "curves_overlap_oracle.skp"
+        builder.save(str(out))
+
+        dll = ctypes.CDLL(_SDK_DLL_PATH)
+        dll.SUModelCreateFromFile.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
+        dll.SUModelRelease.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUModelFixErrors.argtypes = [ctypes.c_void_p]
+        dll.SUModelGetEntities.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        dll.SUEntitiesGetNumEdges.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_size_t)]
+        dll.SUEntitiesGetNumCurves.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        dll.SUEntitiesGetCurves.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+        ]
+        dll.SUCurveGetNumEdges.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        dll.SUInitialize()
+        try:
+            model = ctypes.c_void_p()
+            assert dll.SUModelCreateFromFile(ctypes.byref(model), str(out).encode()) == 0
+            entities = ctypes.c_void_p()
+            dll.SUModelGetEntities(model, ctypes.byref(entities))
+            ne_before, nc_before = ctypes.c_size_t(), ctypes.c_size_t()
+            dll.SUEntitiesGetNumEdges(entities, False, ctypes.byref(ne_before))
+            dll.SUEntitiesGetNumCurves(entities, ctypes.byref(nc_before))
+            assert ne_before.value == 4 + 4 + 1 + 8
+            assert nc_before.value == 2
+            curves = (ctypes.c_void_p * 2)()
+            got = ctypes.c_size_t()
+            dll.SUEntitiesGetCurves(entities, 2, curves, ctypes.byref(got))
+            edge_counts = []
+            for i in range(got.value):
+                cne = ctypes.c_size_t()
+                dll.SUCurveGetNumEdges(curves[i], ctypes.byref(cne))
+                edge_counts.append(cne.value)
+            assert edge_counts == [2, 2]
+            assert dll.SUModelFixErrors(model) == 0
+            ne_after, nc_after = ctypes.c_size_t(), ctypes.c_size_t()
+            dll.SUEntitiesGetNumEdges(entities, False, ctypes.byref(ne_after))
+            dll.SUEntitiesGetNumCurves(entities, ctypes.byref(nc_after))
+            assert (ne_after.value, nc_after.value) == (ne_before.value, nc_before.value)
+            dll.SUModelRelease(ctypes.byref(model))
+        finally:
+            dll.SUTerminate()
+
 
 class TestMaterialOpacity:
     def test_solid_material_carries_opacity(self):
@@ -4547,23 +4755,23 @@ def test_persistent_ids_run_in_one_sequence_across_sections():
     builder.add_instance(a)
     builder.add_instance(b, translation=(0.0, 0.0, 100.0))
     data = builder.to_bytes()
-    counter = struct.unpack_from("<I", data, _PID_COUNTER_POS)[0]
+    counter = struct.unpack_from("<Q", data, _PID_COUNTER_POS)[0]
     # sections in order, each continuing where the previous stopped
+    assert builder._pid_start == 18
     starts = [builder._pid_start, builder._material_writer.next_pid,
               builder._layer_writer.next_pid, builder._definition_writer.next_pid,
               builder._geometry_writer.next_pid]
     assert starts == sorted(starts) and starts[0] < starts[-1]
-    assert counter == builder._geometry_writer.next_pid - 1
+    assert counter == builder._geometry_writer.next_pid
     assert counter > builder._pid_start + 2          # far more than materials + layers
-    # The TypeScript, .NET and Dart writers pin the same number for this model:
+    # The TypeScript, .NET, Dart, C++ and Rust writers pin the same number for this model:
     # the ids are part of the format, so the ports must agree on them.
     assert counter == 52
 
 
 def test_header_counter_for_two_groups_matches_the_other_ports():
     """The scaffold's counter is 18. A file of two groups, with no materials or
-    layers, uses ids up to 40, and the counter says so. (The TypeScript writer
-    left it at 18, and SketchUp for Web could not save such a file: openskp#492.)"""
+    layers, allocates ids 18..39 (next_pid == 40), and the counter says so."""
     import struct
     from openskp.create import _PID_COUNTER_POS
     builder = create()
@@ -4571,7 +4779,22 @@ def test_header_counter_for_two_groups_matches_the_other_ports():
         g.add_face(SQUARE)
     with builder.add_group("two") as g:
         g.add_face([(x + 60.0, y, z) for x, y, z in SQUARE])
-    assert struct.unpack_from("<I", builder.to_bytes(), _PID_COUNTER_POS)[0] == 40
+    assert struct.unpack_from("<Q", builder.to_bytes(), _PID_COUNTER_POS)[0] == 40
+
+
+def test_opaque_textured_material_uses_alpha_255_and_pid_starts_at_18(tmp_path):
+    png = tmp_path / "tex.png"
+    png.write_bytes(_make_test_png())
+    builder = create()
+    assert builder._pid_start == 18
+    tex = builder.add_texture_material("Brick", str(png))
+    builder.add_face(SQUARE, material=tex)
+    out = tmp_path / "textured.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    assert len(model.materials) == 1
+    assert model.materials[0].color == (255, 255, 255, 255)
+    assert model.materials[0].colorized is False
 
 
 def test_a_small_definition_before_a_bigger_one_saves_through_real_sketchup(tmp_path):
@@ -4604,3 +4827,368 @@ def test_a_small_definition_before_a_bigger_one_saves_through_real_sketchup(tmp_
         dll.SUModelRelease(ctypes.byref(model))
     finally:
         dll.SUTerminate()
+
+
+def test_attribute_strings_cross_mfc_length_boundaries(tmp_path):
+    for length in (254, 255, 256, 65533, 65534, 65535, 65536):
+        builder = create()
+        with builder.add_component_definition("TextCarrier") as definition:
+            definition.add_face([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+        ascii_s = "x" * length
+        unicode_s = ("x" * (length - 2)) + "\U0001F600"
+        builder.add_instance(
+            definition,
+            attributes={"ascii": ascii_s, "unicode": unicode_s},
+            attribute_dict_name="RoundTrip",
+        )
+        p = tmp_path / f"long_{length}.skp"
+        builder.save(str(p))
+        model = SkpFile.open(str(p)).parse()
+        assert len(model.root.instances) == 1
+        attrs = model.root.instances[0].attribute_dictionaries["RoundTrip"]
+        assert attrs["ascii"] == ascii_s
+        assert attrs["unicode"] == unicode_s
+
+
+def test_malformed_utf16_attribute_strings_use_replacement_characters(tmp_path):
+    builder = create()
+    with builder.add_component_definition("TextCarrier") as definition:
+        definition.add_face([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+    builder.add_instance(
+        definition,
+        attributes={"damaged": "WXYZQ", "intact": "still readable"},
+        attribute_dict_name="RoundTrip",
+    )
+
+    buf = bytearray(builder.to_bytes())
+    original = b"W\x00X\x00Y\x00Z\x00Q\x00"
+    malformed = bytes([0x00, 0xDC, 0x00, 0xD8, ord("Y"), 0, 0x3D, 0xD8, 0x00, 0xDE])
+    start = buf.find(original)
+    assert start >= 0
+    buf[start:start + len(malformed)] = malformed
+    p1 = tmp_path / "malformed.skp"
+    p1.write_bytes(bytes(buf))
+    parsed = SkpFile.open(str(p1)).parse()
+    assert len(parsed.root.instances) == 1
+    attrs = parsed.root.instances[0].attribute_dictionaries["RoundTrip"]
+    assert attrs["damaged"] == "\uFFFD\uFFFDY\U0001F600"
+    assert attrs["intact"] == "still readable"
+
+    # A trailing high surrogate cannot read into the next archive field.
+    buf[start + 9] = 0xD8
+    p2 = tmp_path / "trailing.skp"
+    p2.write_bytes(bytes(buf))
+    trailing = SkpFile.open(str(p2)).parse()
+    assert len(trailing.root.instances) == 1
+    assert trailing.root.instances[0].attribute_dictionaries["RoundTrip"]["damaged"] == "\uFFFD\uFFFDY\uFFFD\uFFFD"
+
+def test_document_options_patch_units_rendering_and_styles_without_scaling(tmp_path):
+    import struct
+    from openskp import DocumentOptions
+
+    def native_option(raw: bytes, name: str) -> int:
+        key = b"\xff\xfe\xff" + bytes([len(name)]) + name.encode("utf-16-le")
+        pos = raw.index(key) + len(key)
+        assert raw[pos] == 4  # native int32 typed value
+        return struct.unpack_from("<I", raw, pos + 1)[0]
+
+    style_sig = bytes([0xA0, 0x0F, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0x12, 0x34, 0x56, 0xFF])
+    for unit in range(6):
+        builder = create()
+        builder.set_document_options(
+            DocumentOptions(
+                length_unit=unit,
+                length_precision=2,
+                style_items={4000: 0xFF563412, 1006: 0, 1007: 5},
+            )
+        )
+        builder.add_face([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 3.0, 0.0)])
+        raw = builder.to_bytes()
+        assert native_option(raw, "LengthUnit") == unit
+        assert native_option(raw, "LengthFormat") == 0
+        assert native_option(raw, "LengthPrecision") == 2
+        assert native_option(raw, "AreaUnit") == unit
+        assert native_option(raw, "VolumeUnit") == unit
+        assert struct.unpack_from("<I", raw, 3177)[0] == 0xFF563412
+        assert raw[3206] == 0
+        assert struct.unpack_from("<I", raw, 3207)[0] == 5
+        assert raw.count(style_sig) == 2
+
+        out = tmp_path / f"doc_opts_{unit}.skp"
+        out.write_bytes(raw)
+        model = SkpFile.open(str(out)).parse()
+        assert any((v.x, v.y, v.z) == (2.0, 0.0, 0.0) for v in model.root.vertices.values())
+
+
+def test_rejects_invalid_document_options():
+    from openskp import DocumentOptions
+
+    builder = create()
+    with pytest.raises(SkpWriteError):
+        builder.set_document_options(DocumentOptions(length_unit=6))
+    with pytest.raises(SkpWriteError):
+        builder.set_document_options(DocumentOptions(length_precision=7))
+    with pytest.raises(SkpWriteError):
+        builder.set_document_options(DocumentOptions(style_items={1000: float("nan")}))
+
+
+def test_degenerate_fan_does_not_corrupt_following_entities_and_pid_counter_is_64_bit(tmp_path):
+    import struct
+    from openskp.create import _PID_COUNTER_POS
+
+    polygon = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (2.0, 2.0, 0.0), (0.0, 1.0, 1.0)]
+    for nested_mode in (False, True):
+        builder = create()
+        if nested_mode:
+            with builder.add_component_definition("fan") as d:
+                d.add_face(polygon, auto_triangulate=True)
+            builder.add_instance(d)
+        else:
+            builder.add_face(polygon, auto_triangulate=True)
+        builder.add_face([(10.0, 0.0, 0.0), (11.0, 0.0, 0.0), (10.0, 1.0, 0.0)])
+        out = tmp_path / f"fan_{int(nested_mode)}.skp"
+        builder.save(str(out))
+        model = SkpFile.open(str(out)).parse()
+        total_faces = len(model.root.faces) + sum(len(defn.faces) for defn in model.definitions.values())
+        assert total_faces == 3
+
+    # Verify 8-byte uint64 header pid counter past 2^32.
+    b64 = create()
+    b64._material_writer.next_pid = (1 << 33) + 7
+    b64.add_face([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+    raw64 = b64.to_bytes()
+    assert struct.unpack_from("<Q", raw64, _PID_COUNTER_POS)[0] == b64._geometry_writer.next_pid
+    assert struct.unpack_from("<Q", raw64, _PID_COUNTER_POS)[0] > (1 << 33)
+
+
+def test_scenes_carry_the_document_options_too():
+    # A scene stores its own copy of the rendering options: it must not keep
+    # the blank file's values when the model's were changed.
+    from openskp.create import _RENDERING_OPTIONS_LEN
+
+    def rendering_copies(style_items):
+        builder = create()
+        builder.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+        builder.set_document_options(style_items=style_items)
+        builder.add_scene("One", eye=(0, -50, 20), target=(5, 5, 0))
+        raw = bytes(builder.to_bytes())
+        from openskp.create import _RENDERING_OPTIONS_OFFSET as at
+
+        block = raw[at : at + _RENDERING_OPTIONS_LEN]
+        return block, raw.count(block)
+
+    plain, n_plain = rendering_copies({})
+    changed, n_changed = rendering_copies({1006: 0, 1007: 5})
+    assert changed != plain
+    assert n_plain == n_changed == 2  # the model's and the scene's
+
+
+@pytest.mark.parametrize("bad", [2.5, "3", None, True])
+def test_document_options_reject_units_that_are_not_integers(bad):
+    with pytest.raises(SkpWriteError):
+        create().set_document_options(length_unit=bad)
+
+
+def test_nested_definition_construction_round_trips(tmp_path):
+    """Construction guides inside a component definition round-trip cleanly,
+    including when a CConstructionLine is the last entity in the definition
+    followed by root-level guides."""
+    builder = create()
+    with builder.add_component_definition("GuideGroup") as nested:
+        nested.add_face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0)])
+        nested.add_construction_point((4.0, 5.0, 6.0))
+        nested.add_construction_line((1.0, 1.0, 1.0), point2=(2.0, 2.0, 2.0))
+    builder.add_instance(nested)
+    builder.add_construction_point((1.0, 2.0, 3.0))
+    builder.add_construction_line((0.0, 0.0, 0.0), point2=(12.0, 0.0, 0.0))
+    builder.add_construction_line((0.0, 0.0, 4.0), direction=(0.0, 0.0, 1.0))
+
+    out = tmp_path / "nested_guides.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    assert len(model.root.construction_points) == 1
+    assert model.root.construction_points[0].position == pytest.approx((1.0, 2.0, 3.0))
+    assert len(model.root.construction_lines) == 2
+    assert model.root.construction_lines[0].end == pytest.approx((12.0, 0.0, 0.0))
+    assert model.root.construction_lines[1].start is None
+    assert model.root.construction_lines[1].end is None
+    assert model.root.construction_lines[1].point == pytest.approx((0.0, 0.0, 4.0))
+
+    group = next(d for d in model.definitions.values() if d.name == "GuideGroup")
+    assert len(group.construction_points) == 1
+    assert group.construction_points[0].position == pytest.approx((4.0, 5.0, 6.0))
+    assert len(group.construction_lines) == 1
+    assert group.construction_lines[0].start == pytest.approx((1.0, 1.0, 1.0))
+    assert group.construction_lines[0].end == pytest.approx((2.0, 2.0, 2.0))
+
+
+def test_construction_guides_reject_nonfinite_and_keep_add_layer_usable(tmp_path):
+    builder = create()
+    for bad in ((math.nan, 0.0, 0.0), (math.inf, 0.0, 0.0), (-math.inf, 1.0, 2.0), (1.0, 2.0)):
+        with pytest.raises(SkpWriteError):
+            builder.add_construction_point(bad)  # type: ignore[arg-type]
+        with pytest.raises(SkpWriteError):
+            builder.add_construction_line(bad, point2=(1.0, 0.0, 0.0))  # type: ignore[arg-type]
+        with pytest.raises(SkpWriteError):
+            builder.add_construction_line((0.0, 0.0, 0.0), point2=bad)  # type: ignore[arg-type]
+        with pytest.raises(SkpWriteError):
+            builder.add_construction_line((0.0, 0.0, 0.0), direction=bad)  # type: ignore[arg-type]
+    with pytest.raises(SkpWriteError):
+        builder.add_construction_line((0.0, 0.0, 0.0), point2=(0.0, 0.0, 0.0))
+
+    # Rejected guide calls must not start the geometry writer or lock out add_layer.
+    tag = builder.add_layer("GuidesAfterReject")
+    with builder.add_component_definition("NestedGuides") as nested:
+        with pytest.raises(SkpWriteError):
+            nested.add_construction_point((math.nan, 0.0, 0.0))
+        with pytest.raises(SkpWriteError):
+            nested.add_construction_line((0.0, 0.0, 0.0), direction=(0.0, math.inf, 0.0))
+        nested.add_face([(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (5.0, 5.0, 0.0), (0.0, 5.0, 0.0)], layer=tag)
+    builder.add_instance(nested, layer=tag)
+    out = tmp_path / "guides_after_reject.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    assert any(layer.name == "GuidesAfterReject" for layer in model.layers)
+
+
+def test_guide_options_round_trip_hidden_flag_and_layer(tmp_path):
+    builder = create()
+    guides = builder.add_layer("Guides")
+    with builder.add_component_definition("NestedGuides") as nested:
+        nested.add_construction_point((1.0, 1.0, 1.0), layer=guides, hidden=True)
+        nested.add_construction_line((0.0, 0.0, 0.0), point2=(5.0, 0.0, 0.0), hidden=True)
+    builder.add_instance(nested)
+    builder.add_construction_point((1.0, 2.0, 3.0), hidden=True)
+    builder.add_construction_point((4.0, 5.0, 6.0), layer=guides, hidden=False)
+    builder.add_construction_line((0.0, 0.0, 0.0), point2=(10.0, 0.0, 0.0), layer=guides, hidden=True)
+    builder.add_construction_line((0.0, 0.0, 4.0), direction=(0.0, 0.0, 1.0))
+
+    out = tmp_path / "guide_options.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+
+    assert len(model.root.construction_points) == 2
+    assert model.root.construction_points[0].hidden is True
+    assert model.root.construction_points[0].layer == ""
+    assert model.root.construction_points[1].hidden is False
+    assert model.root.construction_points[1].layer == "Guides"
+
+    assert len(model.root.construction_lines) == 2
+    assert model.root.construction_lines[0].hidden is True
+    assert model.root.construction_lines[0].layer == "Guides"
+    assert model.root.construction_lines[1].hidden is False
+    assert model.root.construction_lines[1].layer == ""
+
+    defn = next(d for d in model.definitions.values() if d.name == "NestedGuides")
+    assert defn.construction_points[0].layer == "Guides"
+    assert defn.construction_points[0].hidden is True
+    assert defn.construction_lines[0].layer == ""
+    assert defn.construction_lines[0].hidden is True
+
+
+def test_guide_options_reject_foreign_layer_handle():
+    builder = create()
+    builder.add_face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0)])
+    with pytest.raises(SkpWriteError):
+        builder.add_construction_point((1.0, 2.0, 3.0), layer=42)
+    with pytest.raises(SkpWriteError):
+        builder.add_construction_line((0.0, 0.0, 0.0), point2=(10.0, 0.0, 0.0), layer=42)
+
+
+def test_face_with_uv_and_attributes_writes_dictionaries_before_ftc(tmp_path):
+    png = tmp_path / "tex.png"
+    png.write_bytes(_make_test_png())
+    builder = create()
+    tex = builder.add_texture_material("Brick", str(png), filename="tex.png")
+    pins = [((0.0, 0.0, 0.0), (0.0, 0.0)), ((50.0, 0.0, 0.0), (1.0, 0.0)), ((0.0, 50.0, 0.0), (0.0, 1.0))]
+    builder.add_face(
+        SQUARE,
+        material=tex,
+        front_uv=pins,
+        attribute_dicts=[("attributes", {"d": 1}), ("second", {"k": "v"})],
+    )
+    _, root, _, _ = legacy._walk(builder.to_bytes())
+    face = [v for (_, n, v) in root if n == "CFace"][0]
+    child_classes = [cls_name for cls_name, _ in face["attrs"]["children"]]
+    assert child_classes == ["CAttributeNamed", "CAttributeNamed", "CFaceTextureCoords"]
+    assert [val["name"] for cls_name, val in face["attrs"]["children"] if cls_name == "CAttributeNamed"] == [
+        "attributes",
+        "second",
+    ]
+
+
+def test_add_circle_scales_front_and_back_uv_by_texture_size(tmp_path):
+    png = tmp_path / "tex.png"
+    png.write_bytes(_make_test_png())
+    builder = create()
+    tex = builder.add_texture_material(
+        "Brick", str(png), applied_width=10.0, applied_height=20.0, filename="tex.png",
+    )
+    back_tex = builder.add_texture_material(
+        "BackBrick", str(png), applied_width=4.0, applied_height=8.0, filename="tex.png",
+    )
+    front_pins = [((0.0, 0.0, 0.0), (0.0, 0.0)), ((50.0, 0.0, 0.0), (1.0, 0.0)), ((0.0, 40.0, 0.0), (0.0, 1.0))]
+    back_pins = [((0.0, 0.0, 0.0), (0.0, 0.0)), ((20.0, 0.0, 0.0), (1.0, 0.0)), ((0.0, 16.0, 0.0), (0.0, 1.0))]
+    with builder.add_component_definition("DiscDef") as comp:
+        comp.add_face(SQUARE, material=tex, back_material=back_tex, front_uv=front_pins, back_uv=back_pins)
+        comp.add_circle(
+            (200.0, 0.0, 0.0), (0.0, 0.0, 1.0), 30.0,
+            material=tex, back_material=back_tex, front_uv=front_pins, back_uv=back_pins,
+        )
+    builder.add_instance(comp)
+    builder.add_face(SQUARE, material=tex, back_material=back_tex, front_uv=front_pins, back_uv=back_pins)
+    builder.add_circle(
+        (200.0, 0.0, 0.0), (0.0, 0.0, 1.0), 30.0,
+        material=tex, back_material=back_tex, front_uv=front_pins, back_uv=back_pins,
+    )
+    out = tmp_path / "circle_uv_scaled.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    root_faces = list(model.root.faces.values())
+    assert len(root_faces) == 2
+    assert root_faces[1].uv_transform == pytest.approx(root_faces[0].uv_transform)
+    assert root_faces[1].uv_transform_back == pytest.approx(root_faces[0].uv_transform_back)
+    def_faces = list(next(iter(model.definitions.values())).faces.values())
+    assert len(def_faces) == 2
+    assert def_faces[1].uv_transform == pytest.approx(def_faces[0].uv_transform)
+    assert def_faces[1].uv_transform_back == pytest.approx(def_faces[0].uv_transform_back)
+
+
+def test_curves_leave_existing_and_retracing_edges_out_of_new_curves(tmp_path):
+    sq = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0)]
+
+    # 1. Closed polyline over a face's edges: 0 new edges, 0 curves.
+    b1 = create()
+    b1.add_face(sq)
+    b1.add_polyline(sq, closed=True)
+    _, root1, _, _ = legacy._walk(b1.to_bytes())
+    edges1 = [v for (_, n, v) in root1 if n == "CEdge"]
+    assert len(edges1) == 4
+    assert all(e["curve"] is None for e in edges1)
+
+    # 2. Middle shared face edge splits polyline into two 2-edge CCurves; self-retracing collapses to 1 edge (no curve).
+    b2 = create()
+    b2.add_face(sq)
+    b2.add_polyline([(20.0, -10.0, 0.0), (20.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (20.0, 10.0, 0.0), (20.0, 20.0, 0.0)])
+    b2.add_polyline([(0.0, 30.0, 0.0), (10.0, 30.0, 0.0), (0.0, 30.0, 0.0), (10.0, 30.0, 0.0)])
+    ar2, root2, _, _ = legacy._walk(b2.to_bytes())
+    edges2 = [v for (_, n, v) in root2 if n == "CEdge"]
+    assert len(edges2) == 4 + 4 + 1
+    curve_slots2 = [e["curve"] for e in edges2 if e["curve"] is not None]
+    assert len(curve_slots2) == 4
+    assert len(set(curve_slots2)) == 2
+    for cslot in set(curve_slots2):
+        assert ar2.slots[cslot][2] == {"k": "curve", "n": 2}
+
+    # 3. Same add_circle twice keeps a single 8-edge CArcCurve; open arc with middle shared chord splits into 2 sub-arcs.
+    u, w = create_module._circle_basis((0.0, 0.0, 1.0))
+    apts = create_module._arc_points((0.0, 60.0, 0.0), (0.0, 0.0, 1.0), 10.0, 5, u, w, 0.0, math.pi)
+    b3 = create()
+    b3.add_circle((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 10.0, num_segments=8)
+    b3.add_circle((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 10.0, num_segments=8)
+    b3.add_face([apts[2], apts[3], (0.0, 90.0, 0.0)])
+    b3.add_arc((0.0, 60.0, 0.0), (0.0, 0.0, 1.0), 10.0, 0.0, math.pi, num_segments=5)
+    out3 = tmp_path / "curves_overlap.skp"
+    b3.save(str(out3))
+    parsed3 = SkpFile.open(str(out3)).parse()
+    assert len(parsed3.root.arcs) == 3  # 1 full circle + 2 two-segment sub-arcs

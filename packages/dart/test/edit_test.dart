@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:openskp/openskp.dart';
 import 'package:test/test.dart';
@@ -340,6 +341,136 @@ void main() {
       final data = result.builder.toBytes();
       expect(data, isNotEmpty);
     });
+
+    test('replays nested and root construction guides (including guide-only definitions)', () {
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_guides_');
+      try {
+        final builder = create();
+        final nested = builder.addComponentDefinition('GuideOnly', (def) {
+          def.addConstructionPoint((4.0, 5.0, 6.0));
+          def.addConstructionLine((0.0, 0.0, 2.0), direction: (0.0, 1.0, 0.0));
+          def.addConstructionLine((1.0, 1.0, 1.0), point2: (2.0, 2.0, 2.0));
+        });
+        builder.addInstance(nested);
+        builder.addConstructionPoint((7.0, 8.0, 9.0));
+        builder.addConstructionLine((0.0, 0.0, 0.0), point2: (10.0, 0.0, 0.0));
+        final src = saveToTempFile(builder, tmpDir);
+
+        final result = openExisting(src);
+        expect(result.warnings, isEmpty);
+        expect(result.definitions.containsKey('GuideOnly'), isTrue);
+
+        final rebuilt = SkpFile.fromBuffer(result.builder.toBytes()).parse();
+        expect(rebuilt.root.constructionPoints, hasLength(1));
+        expect(rebuilt.root.constructionPoints[0].position, (7.0, 8.0, 9.0));
+        expect(rebuilt.root.constructionLines, hasLength(1));
+        expect(rebuilt.root.constructionLines[0].end, (10.0, 0.0, 0.0));
+
+        final group = rebuilt.definitions.values.firstWhere((d) => d.name == 'GuideOnly');
+        expect(group.constructionPoints, hasLength(1));
+        expect(group.constructionPoints[0].position, (4.0, 5.0, 6.0));
+        expect(group.constructionLines, hasLength(2));
+        expect(group.constructionLines[0].start, isNull);
+        expect(group.constructionLines[0].end, isNull);
+        expect(group.constructionLines[1].start!.$1, closeTo(1.0, 1e-6));
+        expect(group.constructionLines[1].end!.$1, closeTo(2.0, 1e-6));
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('skips definitions whose only guides cannot be replayed', () {
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_half_');
+      try {
+        final builder = create();
+        final half = builder.addComponentDefinition('Half', (def) {
+          def.addConstructionLine((0, 0, 0), point2: (12345, 0, 0));
+        });
+        final zero = builder.addComponentDefinition('Zero', (def) {
+          def.addConstructionLine((0, 0, 0), point2: (54321, 0, 0));
+        });
+        builder.addFace([(0, 0, 0), (10, 0, 0), (0, 10, 0)]);
+        builder.addInstance(half);
+        builder.addInstance(zero);
+
+        final raw = Uint8List.fromList(builder.toBytes());
+        final dv = ByteData.sublistView(raw);
+        void patchF64(double target, double replacement) {
+          final needle = ByteData(8)..setFloat64(0, target, Endian.little);
+          final nb = needle.buffer.asUint8List();
+          for (var i = 0; i + 8 <= raw.length; i++) {
+            var match = true;
+            for (var j = 0; j < 8; j++) {
+              if (raw[i + j] != nb[j]) {
+                match = false;
+                break;
+              }
+            }
+            if (match) {
+              dv.setFloat64(i, replacement, Endian.little);
+              return;
+            }
+          }
+          throw StateError('f64 $target not found');
+        }
+
+        patchF64(12345.0, 1e30);
+        patchF64(54321.0, 0.0);
+
+        final src = '${tmpDir.path}/half_zero.skp';
+        File(src).writeAsBytesSync(raw);
+
+        final result = openExisting(src);
+        expect(result.definitions.containsKey('Half'), isFalse);
+        expect(result.definitions.containsKey('Zero'), isFalse);
+        expect(
+          result.warnings.any((w) => w.contains("definition 'Half': skipped")),
+          isTrue,
+        );
+        expect(
+          result.warnings.any((w) => w.contains("definition 'Zero': skipped")),
+          isTrue,
+        );
+        final rebuilt = SkpFile.fromBuffer(result.builder.toBytes()).parse();
+        expect(rebuilt.root.faces, hasLength(1));
+        expect(rebuilt.definitions, isEmpty);
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('replays guide hidden flag and layer', () {
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_guide_opts_');
+      try {
+        final builder = create();
+        final guides = builder.addLayer('Guides');
+        final nested = builder.addComponentDefinition('NestedGuides', (def) {
+          def.addConstructionPoint((2.0, 3.0, 4.0), layer: guides, hidden: true);
+          def.addConstructionLine((0.0, 0.0, 0.0), point2: (5.0, 0.0, 0.0), layer: guides, hidden: false);
+        });
+        builder.addInstance(nested);
+        builder.addConstructionPoint((1.0, 2.0, 3.0), hidden: true);
+        builder.addConstructionLine((0.0, 0.0, 0.0), point2: (12.0, 0.0, 0.0), layer: guides, hidden: true);
+        final src = saveToTempFile(builder, tmpDir);
+
+        final result = openExisting(src);
+        expect(result.warnings, isEmpty);
+        final rebuilt = SkpFile.fromBuffer(result.builder.toBytes()).parse();
+
+        expect(rebuilt.root.constructionPoints[0].hidden, isTrue);
+        expect(rebuilt.root.constructionPoints[0].layer, '');
+        expect(rebuilt.root.constructionLines[0].hidden, isTrue);
+        expect(rebuilt.root.constructionLines[0].layer, 'Guides');
+
+        final defn = rebuilt.definitions.values.firstWhere((d) => d.name == 'NestedGuides');
+        expect(defn.constructionPoints[0].layer, 'Guides');
+        expect(defn.constructionPoints[0].hidden, isTrue);
+        expect(defn.constructionLines[0].layer, 'Guides');
+        expect(defn.constructionLines[0].hidden, isFalse);
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
   });
 
   group('RealWorldFixtures', () {
@@ -382,5 +513,76 @@ void main() {
       expect(rebuilt.root.instances.length, orig.root.instances.length);
       expect(rebuilt.definitions.length, orig.definitions.length);
     }, timeout: const Timeout.factor(4));
+
+    test('preserves texture filenames (including empty) and embeds no temp folder', () {
+      bool containsBytes(Uint8List haystack, List<int> needle) {
+        if (needle.isEmpty || haystack.length < needle.length) return false;
+        for (var i = 0; i <= haystack.length - needle.length; i++) {
+          var ok = true;
+          for (var j = 0; j < needle.length; j++) {
+            if (haystack[i + j] != needle[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return true;
+        }
+        return false;
+      }
+
+      final tempRoot = Directory.systemTemp.path.replaceAll(RegExp(r'[/\\]+$'), '');
+      final asciiNeedle = tempRoot.codeUnits;
+      final utf16Needle = <int>[
+        for (final unit in tempRoot.codeUnits) ...[unit & 0xff, (unit >> 8) & 0xff],
+      ];
+
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_667_');
+      try {
+        final pngPath = '${tmpDir.path}/staged.png';
+        File(pngPath).writeAsBytesSync([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+
+        final defBuilder = create();
+        final defMat = defBuilder.addTextureMaterial('DefaultMat', pngPath);
+        defBuilder.addFace(square, material: defMat);
+        final defModel = SkpFile.fromBuffer(defBuilder.toBytes()).parse();
+        expect(defModel.materials.single.texture!.filename, pngPath);
+
+        final srcBuilder = create();
+        final m1 = srcBuilder.addTextureMaterial(
+          'Concrete',
+          pngPath,
+          filename: 'Polished Concrete Old.jpg',
+        );
+        final m2 = srcBuilder.addTextureMaterial('Nameless', pngPath, filename: '');
+        srcBuilder.addImage(pngPath, 20.0, 10.0, filename: 'Poster.png');
+        srcBuilder.addFace(square, material: m1);
+        srcBuilder.addFace(
+          [(200.0, 0.0, 0.0), (300.0, 0.0, 0.0), (300.0, 100.0, 0.0), (200.0, 100.0, 0.0)],
+          material: m2,
+        );
+        final srcPath = saveToTempFile(srcBuilder, tmpDir);
+        final orig = SkpFile.open(srcPath).parse();
+        expect(
+          orig.materials.firstWhere((m) => m.name == '__openskp_image_2').texture!.filename,
+          'Poster.png',
+        );
+        expect(
+          orig.materials.firstWhere((m) => m.name == 'Nameless').texture!.filename,
+          'Nameless.png',
+        );
+
+        final edited = openExisting(srcPath);
+        final savedBytes = edited.builder.toBytes();
+        expect(containsBytes(savedBytes, asciiNeedle), isFalse);
+        expect(containsBytes(savedBytes, utf16Needle), isFalse);
+        final rebuilt = SkpFile.fromBuffer(savedBytes).parse();
+        expect(
+          {for (final m in rebuilt.materials) m.name: m.texture!.filename},
+          {for (final m in orig.materials) m.name: m.texture!.filename},
+        );
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
   });
 }

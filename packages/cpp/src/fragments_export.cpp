@@ -5,7 +5,6 @@
 #include <flatbuffers/flatbuffers.h>
 #include <fstream>
 #include <functional>
-#include <iostream>
 #include <map>
 #include <miniz.h>
 #include <set>
@@ -692,6 +691,7 @@ std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw) {
       const auto trs = decompose_trs(leaf.world);
       for (std::size_t prim_idx = 0; prim_idx < res->primitives.size(); ++prim_idx) {
         const auto& prim = res->primitives[prim_idx];
+        if (prim.unpainted_back) continue;
         const auto material_index = get_material_index(static_cast<int>(prim.material_index));
         // Normally exactly one shell; more than one only when the
         // primitive's own triangle count exceeded what a single shell can
@@ -868,13 +868,19 @@ std::vector<std::uint8_t> to_fragments(const InstancedScene& scene, bool raw) {
 
 void export_fragments(const InstancedScene& scene, const std::filesystem::path& output_path,
                       bool raw) {
-  std::filesystem::create_directories(output_path.parent_path());
+  if (output_path.has_parent_path()) {
+    std::filesystem::create_directories(output_path.parent_path());
+  }
   const auto data = to_fragments(scene, raw);
   std::ofstream out(output_path, std::ios::binary);
   out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
 }
 
 InstancedScene from_fragments(const std::vector<std::uint8_t>& data) {
+  return from_fragments(data, ParseOptions{});
+}
+
+InstancedScene from_fragments(const std::vector<std::uint8_t>& data, const ParseOptions& options) {
   std::vector<std::uint8_t> raw_bytes;
   try {
     raw_bytes = zlib_decompress(data);
@@ -1034,9 +1040,12 @@ InstancedScene from_fragments(const std::vector<std::uint8_t>& data) {
                                                     : fb::RepresentationClass_SHELL;
       if (!is_supported_representation_class(rep_class)) {
         if (!warned_unsupported) {
-          std::cerr
-              << "openskp from_fragments: skipping a sample with unsupported RepresentationClass="
-              << static_cast<int>(rep_class) << " (only SHELL is read today).\n";
+          if (options.log) {
+            const std::string msg =
+                "openskp from_fragments: skipping a sample with unsupported RepresentationClass=" +
+                std::to_string(static_cast<int>(rep_class)) + " (only SHELL is read today).";
+            options.log(LogLevel::warning, msg);
+          }
           warned_unsupported = true;
         }
         continue;
@@ -1154,11 +1163,15 @@ InstancedScene from_fragments(const std::vector<std::uint8_t>& data) {
 }
 
 InstancedScene read_fragments(const std::filesystem::path& path) {
+  return read_fragments(path, ParseOptions{});
+}
+
+InstancedScene read_fragments(const std::filesystem::path& path, const ParseOptions& options) {
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("Fragments import: could not open " + path.string());
   std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)),
                                  std::istreambuf_iterator<char>());
-  return from_fragments(data);
+  return from_fragments(data, options);
 }
 
 }  // namespace openskp

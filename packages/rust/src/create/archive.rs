@@ -7,12 +7,13 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::blank_doc;
 use super::geometry::{
     cross3, normalize3, plane_from_polygon, plane_tolerance, uv_matrix_for_face,
 };
-use super::scaffold_blank_v17::{ATTRIBUTE_NAMED_SLOT, ATTR_CONTAINER_SLOT, CCAMERA_SLOT};
 use super::{
-    AttributeDict, AttributeValue, Color4, GuideOptions, Matrix3x3, Point3, SkpWriteError, UvPoint,
+    AttributeDict, AttributeValue, Color4, DimensionOptions, GuideOptions, Matrix3x3, Point3,
+    SkpWriteError, TextOptions, UvPoint,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -78,11 +79,6 @@ const DIM_FONT_PAYLOAD: [u8; 34] = [
     0x08, 0x00, 0x00, 0x00, //
     0x00, //
     0xec, 0xf5, 0x7a, 0xbd, 0x5e, 0xaf, 0x23, 0x40, // height f64
-];
-
-/// Leader-text delimiter block: [u32 1][u8 flag=1][u8 0][u32 ARROW=3 closed][u8 1].
-const TEXT_DELIM: [u8; 11] = [
-    0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
 ];
 
 /// A face with no explicit texture positioning stores no CFaceTextureCoords at all, so this is
@@ -224,6 +220,58 @@ fn random_u64() -> u64 {
     hasher.finish()
 }
 
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Legacy CArchive UUID fields use Windows GUID byte order, unlike the canonical string.
+pub(super) fn archive_uuid(value: &str, ids: &mut IdSource) -> Result<[u8; 16], SkpWriteError> {
+    let mut bytes = if value.is_empty() {
+        ids.guid()
+    } else {
+        let raw = value.as_bytes();
+        let mut hex = [0u8; 32];
+        if raw.len() == 32 {
+            hex.copy_from_slice(raw);
+        } else if raw.len() == 36
+            && raw[8] == b'-'
+            && raw[13] == b'-'
+            && raw[18] == b'-'
+            && raw[23] == b'-'
+        {
+            let mut out_idx = 0;
+            for (idx, &b) in raw.iter().enumerate() {
+                if idx != 8 && idx != 13 && idx != 18 && idx != 23 {
+                    hex[out_idx] = b;
+                    out_idx += 1;
+                }
+            }
+        } else {
+            return Err(SkpWriteError::new(
+                "GUID must contain 32 hex digits or use 8-4-4-4-12 notation",
+            ));
+        }
+        let mut parsed = [0u8; 16];
+        for (idx, slot) in parsed.iter_mut().enumerate() {
+            let hi = hex_digit(hex[2 * idx])
+                .ok_or_else(|| SkpWriteError::new("GUID contains a non-hex digit"))?;
+            let lo = hex_digit(hex[2 * idx + 1])
+                .ok_or_else(|| SkpWriteError::new("GUID contains a non-hex digit"))?;
+            *slot = (hi << 4) | lo;
+        }
+        parsed
+    };
+    bytes[..4].reverse();
+    bytes[4..6].reverse();
+    bytes[6..8].reverse();
+    Ok(bytes)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shared write-side state and parameter bundles.
 // ---------------------------------------------------------------------------------------------
@@ -270,7 +318,7 @@ pub(super) struct ArcCurveParams {
 pub(super) enum ChainCurve<'a> {
     None,
     Arc(&'a ArcCurveParams),
-    Polyline { num_edges: u32 },
+    Polyline,
 }
 
 #[derive(Debug, Default)]
@@ -413,7 +461,7 @@ impl ArchiveWriter {
         if real_attrs {
             // Ground truth: CComponentDefinition and CComponentInstance reference a real (but
             // childless) CAttributeContainer here instead of the null every other entity uses.
-            self.scaffold_class_ref(ATTR_CONTAINER_SLOT);
+            self.scaffold_class_ref(blank_doc().attr_container_slot);
             self.buf.put_zeros(3);
             self.buf.put_u16(0); // empty children-list terminator
         } else {
@@ -432,13 +480,13 @@ impl ArchiveWriter {
         attribute_dicts: &[(String, AttributeDict)],
         pid: Option<u64>,
     ) -> Result<(), SkpWriteError> {
-        self.scaffold_class_ref(ATTR_CONTAINER_SLOT);
+        self.scaffold_class_ref(blank_doc().attr_container_slot);
         self.buf.put_zeros(3);
-        if front_matrix.is_some() || back_matrix.is_some() {
-            self.write_face_texture_coords(front_matrix, back_matrix);
-        }
         for (dict_name, entries) in attribute_dicts {
             self.write_attribute_dict(dict_name, entries)?;
+        }
+        if front_matrix.is_some() || back_matrix.is_some() {
+            self.write_face_texture_coords(front_matrix, back_matrix);
         }
         self.write_null(); // children-list terminator
         let pid = pid.unwrap_or_else(|| self.alloc_pid());
@@ -468,7 +516,7 @@ impl ArchiveWriter {
         entries: &AttributeDict,
     ) -> Result<(), SkpWriteError> {
         // CAttributeNamed is pre-declared in the scaffold prefix: always a short class-ref.
-        self.scaffold_class_ref(ATTRIBUTE_NAMED_SLOT);
+        self.scaffold_class_ref(blank_doc().attribute_named_slot);
         self.buf.put_zeros(3); // null attrs (2) + mask=0 (1), pid=0
         self.buf.put_u32(0); // ground truth: read and discarded by the reader too
         self.write_str(dict_name)?;
@@ -583,15 +631,25 @@ impl ArchiveWriter {
         slot
     }
 
-    /// An MFC CString: `FF FE FF`, a u8 UTF-16 code-unit count, then UTF-16LE code units.
+    /// An MFC CString: `FF FE FF`, the UTF-16 code-unit length as `AfxWriteStringLength` writes it
+    /// (`u8` below `0xFF`, `0xFF + u16` below `0xFFFE`, `0xFF + 0xFFFF + u32` otherwise), then
+    /// UTF-16LE code units.
     pub fn write_str(&mut self, s: &str) -> Result<(), SkpWriteError> {
         let n = s.encode_utf16().count();
-        if n >= 0xFF {
-            return Err(SkpWriteError::new(
-                "string too long to encode (255 char limit)",
-            ));
+        if n >= 0xFFFF_FFFF {
+            return Err(SkpWriteError::new("string too long to encode"));
         }
-        self.buf.extend_from_slice(&[0xFF, 0xFE, 0xFF, n as u8]);
+        self.buf.extend_from_slice(&[0xFF, 0xFE, 0xFF]);
+        if n < 0xFF {
+            self.buf.push(n as u8);
+        } else if n < 0xFFFE {
+            self.buf.push(0xFF);
+            self.buf.put_u16(n as u16);
+        } else {
+            self.buf.push(0xFF);
+            self.buf.put_u16(0xFFFF);
+            self.buf.put_u32(n as u32);
+        }
         for unit in s.encode_utf16() {
             self.buf.put_u16(unit);
         }
@@ -608,16 +666,17 @@ impl ArchiveWriter {
         }
     }
 
-    /// A FREE linear dimension between two explicit points. The layout is the byte-exact one the
-    /// real SDK writes for free dimensions (docs/dimension-record-notes.md): connection type 1
-    /// with the point stored inline in each connection block and null object refs.
-    pub fn write_dimension(
-        &mut self,
+    pub(super) fn prepare_dimension(
         p1: Point3,
         p2: Point3,
         offset: f64,
         offset_vector: Option<Point3>,
-    ) -> Result<(), SkpWriteError> {
+    ) -> Result<(Point3, Point3, f64), SkpWriteError> {
+        if p1.iter().chain(&p2).any(|c| !c.is_finite()) {
+            return Err(SkpWriteError::new(
+                "add_dimension coordinates must be finite",
+            ));
+        }
         if p1 == p2 {
             return Err(SkpWriteError::new("add_dimension endpoints coincide"));
         }
@@ -625,7 +684,7 @@ impl ArchiveWriter {
         let mut normal = [0.0, 0.0, 1.0];
         let mut xaxis = [1.0, 0.0, 0.0];
         if let Some(v) = offset_vector {
-            if p1.iter().chain(&p2).chain(&v).any(|c| !c.is_finite()) {
+            if v.iter().any(|c| !c.is_finite()) {
                 return Err(SkpWriteError::new(
                     "add_dimension coordinates must be finite",
                 ));
@@ -655,10 +714,32 @@ impl ArchiveWriter {
                 };
                 normal = normalize3(cross3(xaxis, seed))?;
             }
+        } else if !offset.is_finite() {
+            return Err(SkpWriteError::new("dimension offset must be finite"));
         }
+        Ok((normal, xaxis, offset))
+    }
+
+    /// A FREE linear dimension between two explicit points. The layout is the byte-exact one the
+    /// real SDK writes for free dimensions (docs/dimension-record-notes.md): connection type 1
+    /// with the point stored inline in each connection block and null object refs.
+    pub fn write_dimension(
+        &mut self,
+        p1: Point3,
+        p2: Point3,
+        offset: f64,
+        offset_vector: Option<Point3>,
+        options: &DimensionOptions,
+    ) -> Result<(), SkpWriteError> {
+        let (normal, xaxis, offset) = Self::prepare_dimension(p1, p2, offset, offset_vector)?;
         self.new_of_known_class("CDimensionLinear", DIMENSION_LINEAR_SCHEMA);
         self.preamble(None, false);
-        self.plain_drawbase();
+        self.drawbase(
+            0,
+            options.layer.unwrap_or(0),
+            options.hidden,
+            EdgeFlags::default(),
+        );
         self.write_str("")?; // auto-computed measurement text
         self.write_dim_font_ref();
         // connection 1: [u8 0][u32 0][u32 type=1][u32 4][point A], null ref
@@ -692,29 +773,69 @@ impl ArchiveWriter {
         Ok(())
     }
 
-    /// A leader text anchored at `point`, label at `point + leader`. Mirrors human-drawn leader
-    /// texts from real files (the SDK's own create only makes SCREEN texts): screen slot zeroed,
-    /// the free-connection block dimensions use, the label's world position in the placement
-    /// tail, and leader type 2 (pushpin) before the arrow delimiter.
-    pub fn write_text(
-        &mut self,
+    pub(super) fn prepare_text(
         text: &str,
         point: Point3,
         leader: Point3,
-    ) -> Result<(), SkpWriteError> {
+        options: &TextOptions,
+    ) -> Result<Point3, SkpWriteError> {
         let label = [
             point[0] + leader[0],
             point[1] + leader[1],
             point[2] + leader[2],
         ];
+        if point
+            .iter()
+            .chain(&leader)
+            .chain(&label)
+            .any(|v| !v.is_finite())
+        {
+            return Err(SkpWriteError::new("add_text coordinates must be finite"));
+        }
+        if !(0..=2).contains(&options.leader_type) || !(0..=4).contains(&options.arrow_type) {
+            return Err(SkpWriteError::new("add_text invalid leader or arrow type"));
+        }
+        if let Some(screen) = options.screen_position {
+            for value in screen {
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err(SkpWriteError::new(
+                        "add_text screen position must be between zero and one",
+                    ));
+                }
+            }
+        }
+        if text.encode_utf16().count() >= 0xFFFF_FFFF {
+            return Err(SkpWriteError::new("string too long to encode"));
+        }
+        Ok(label)
+    }
+
+    /// A leader or screen text anchored at `point`, label at `point + leader`. Mirrors human-drawn
+    /// leader texts from real files (the SDK's own create only makes SCREEN texts): screen slot
+    /// zeroed unless `options.screen_position` is set, the free-connection block dimensions use,
+    /// the label's world position in the placement tail, and leader type / arrow delimiter.
+    pub fn write_text(
+        &mut self,
+        text: &str,
+        point: Point3,
+        leader: Point3,
+        options: &TextOptions,
+    ) -> Result<(), SkpWriteError> {
+        let label = Self::prepare_text(text, point, leader, options)?;
         self.new_of_known_class("CText", TEXT_SCHEMA);
         self.preamble(None, false);
-        self.plain_drawbase();
+        self.drawbase(
+            0,
+            options.layer.unwrap_or(0),
+            options.hidden,
+            EdgeFlags::default(),
+        );
         self.write_dim_font_ref();
-        self.buf.put_f64(0.0);
-        self.buf.put_f64(0.0); // screen-fraction slot (unused)
+        for value in options.screen_position.unwrap_or([0.0, 0.0]) {
+            self.buf.put_f64(value);
+        }
         self.buf.put_u32(1);
-        self.buf.put_u32(4); // free connection + constant
+        self.buf.put_u32(4);
         for v in point {
             self.buf.put_f64(v);
         }
@@ -724,8 +845,22 @@ impl ArchiveWriter {
         }
         self.buf.put_zeros(16);
         self.buf.put_f64(1.0);
-        self.buf.put_u32(2); // leader type: pushpin
-        self.buf.extend_from_slice(&TEXT_DELIM);
+        // Native type 0 is screen text. A leaderless owner-local label must remain
+        // type 2 with its independent display flag cleared, preserving both points.
+        let leader_type = if options.screen_position.is_some() {
+            0
+        } else if options.leader_type == 0 {
+            2
+        } else {
+            options.leader_type as u32
+        };
+        let keep_leader = options.screen_position.is_some() || options.leader_type != 0;
+        let display_leader = options.display_leader && keep_leader;
+        self.buf.put_u32(leader_type);
+        self.buf.put_u32(1);
+        self.buf.put_u16(1);
+        self.buf.put_u32(options.arrow_type as u32);
+        self.buf.push(u8::from(display_leader));
         self.write_str(text)?;
         self.buf.put_zeros(5);
         Ok(())
@@ -734,6 +869,41 @@ impl ArchiveWriter {
     /// A construction line: point + unit direction + signed start/end distance parameters along
     /// it (ground truth: SketchUp 2025, SDK/Ruby cross-checked). Exactly one of `point2` (bounded
     /// segment) or `direction` (unbounded, written with the real +/-1e30 sentinel) is required.
+    pub(super) fn resolve_construction_line(
+        point: Point3,
+        point2: Option<Point3>,
+        direction: Option<Point3>,
+    ) -> Result<(Point3, f64, f64), SkpWriteError> {
+        match (point2, direction) {
+            (Some(p2), None) => {
+                let d = [p2[0] - point[0], p2[1] - point[1], p2[2] - point[2]];
+                let length = d[0].hypot(d[1]).hypot(d[2]);
+                if !length.is_finite() || length == 0.0 {
+                    return Err(SkpWriteError::new(
+                        "add_construction_line: point and point2 coincide",
+                    ));
+                }
+                Ok(([d[0] / length, d[1] / length, d[2] / length], 0.0, length))
+            }
+            (None, Some(d)) => {
+                let dlen = d[0].hypot(d[1]).hypot(d[2]);
+                if !dlen.is_finite() || dlen == 0.0 {
+                    return Err(SkpWriteError::new(
+                        "add_construction_line: direction must be nonzero",
+                    ));
+                }
+                Ok((
+                    [d[0] / dlen, d[1] / dlen, d[2] / dlen],
+                    -CLINE_INFINITE,
+                    CLINE_INFINITE,
+                ))
+            }
+            _ => Err(SkpWriteError::new(
+                "add_construction_line: pass exactly one of point2 or direction",
+            )),
+        }
+    }
+
     pub fn write_construction_line(
         &mut self,
         point: Point3,
@@ -741,36 +911,8 @@ impl ArchiveWriter {
         direction: Option<Point3>,
         options: &GuideOptions,
     ) -> Result<(), SkpWriteError> {
-        let (dir, start_param, end_param) = match (point2, direction) {
-            (Some(p2), None) => {
-                let d = [p2[0] - point[0], p2[1] - point[1], p2[2] - point[2]];
-                let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                if length == 0.0 {
-                    return Err(SkpWriteError::new(
-                        "add_construction_line: point and point2 coincide",
-                    ));
-                }
-                ([d[0] / length, d[1] / length, d[2] / length], 0.0, length)
-            }
-            (None, Some(d)) => {
-                let dlen = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                if dlen == 0.0 {
-                    return Err(SkpWriteError::new(
-                        "add_construction_line: direction must be nonzero",
-                    ));
-                }
-                (
-                    [d[0] / dlen, d[1] / dlen, d[2] / dlen],
-                    -CLINE_INFINITE,
-                    CLINE_INFINITE,
-                )
-            }
-            _ => {
-                return Err(SkpWriteError::new(
-                    "add_construction_line: pass exactly one of point2 or direction",
-                ))
-            }
-        };
+        let (dir, start_param, end_param) =
+            Self::resolve_construction_line(point, point2, direction)?;
         self.new_of_known_class("CConstructionLine", CONSTRUCTION_LINE_SCHEMA);
         self.preamble(None, false);
         self.guide_drawbase(options);
@@ -927,7 +1069,7 @@ impl ArchiveWriter {
     fn write_thumbnail(&mut self) {
         self.new_of_known_class("CThumbnail", THUMBNAIL_SCHEMA);
         self.preamble(Some(0), false); // structural container: ground truth carries no pid
-        self.scaffold_class_ref(CCAMERA_SLOT);
+        self.scaffold_class_ref(blank_doc().ccamera_slot);
         self.buf.extend_from_slice(&CAMERA_TEMPLATE);
         self.write_null(); // no thumbnail image
     }
@@ -962,21 +1104,24 @@ impl ArchiveWriter {
     pub fn write_definition_tail(
         &mut self,
         name: &str,
+        guid: &[u8; 16],
+        no_scale_mask: u32,
         is_group: bool,
         ids: &mut IdSource,
     ) -> Result<usize, SkpWriteError> {
         self.buf.put_u32(0); // nrel: CRelationship count - always 0, not supported
         self.buf.put_u16(0);
-        self.buf.extend_from_slice(&ids.guid());
+        self.buf.extend_from_slice(guid);
         self.write_str(name)?;
         self.write_str("")?; // description - empty in ground truth
         self.write_str("")?; // second name field - empty in ground truth
         self.buf.put_u32(ids.timestamp());
         // 43-byte gap; byte -9 carries the always-faces-camera/shadows-face-sun flags (both off,
-        // not exposed yet). The last u32 is 1 for a group's definition and 0 for a component's
-        // (SketchUp API's SUComponentType_Group).
+        // not exposed yet), then the native scale-grip mask (u32). The last u32 is 1 for a
+        // group's definition and 0 for a component's (SketchUp API's SUComponentType_Group).
         let group_flag_pos = self.buf.len() + 39;
-        self.buf.put_zeros(39);
+        self.buf.put_zeros(35);
+        self.buf.put_u32(no_scale_mask);
         self.buf.put_u32(u32::from(is_group));
         self.write_thumbnail();
         Ok(group_flag_pos)
@@ -1076,18 +1221,114 @@ impl ArchiveWriter {
     ) -> EdgeChain {
         let n = points.len();
         let pair_count = if closed { n } else { n.saturating_sub(1) };
-        // Looked up once up front: a coordinate repeated within this chain is only shared once
-        // its own index has been written, exactly like the C++ writer.
-        let mut point_slots: Vec<Option<i32>> = points
-            .iter()
-            .map(|p| topo.vertex_slots.get(&point_key(*p)).copied())
-            .collect();
-        let mut chain = EdgeChain::default();
-        let mut curve_slot: Option<i32> = None;
+        #[derive(Clone, Copy)]
+        enum SegCurveSpec {
+            Arc(ArcCurveParams, usize),
+            Polyline(u32, usize),
+        }
+        let mut curve_for_seg = vec![None::<SegCurveSpec>; pair_count];
+        if !matches!(curve, ChainCurve::None) {
+            let mut temp_slots = HashMap::<[u64; 3], i32>::new();
+            let mut next_temp = -1i32;
+            let mut sim_edges: std::collections::HashSet<(i32, i32)> =
+                topo.edges.keys().copied().collect();
+            let mut seg_is_new = vec![false; pair_count];
+            for (i, is_new) in seg_is_new.iter_mut().enumerate() {
+                let k1 = point_key(points[i]);
+                let k2 = point_key(points[(i + 1) % n]);
+                if k1 == k2 {
+                    continue;
+                }
+                let s1 = topo.vertex_slots.get(&k1).copied().unwrap_or_else(|| {
+                    *temp_slots.entry(k1).or_insert_with(|| {
+                        let t = next_temp;
+                        next_temp -= 1;
+                        t
+                    })
+                });
+                let s2 = topo.vertex_slots.get(&k2).copied().unwrap_or_else(|| {
+                    *temp_slots.entry(k2).or_insert_with(|| {
+                        let t = next_temp;
+                        next_temp -= 1;
+                        t
+                    })
+                });
+                if sim_edges.insert((s1.min(s2), s1.max(s2))) {
+                    *is_new = true;
+                }
+            }
+            let mut runs: Vec<Vec<usize>> = Vec::new();
+            let mut cur_run: Vec<usize> = Vec::new();
+            for (i, &is_new) in seg_is_new.iter().enumerate() {
+                if is_new {
+                    cur_run.push(i);
+                } else if !cur_run.is_empty() {
+                    runs.push(std::mem::take(&mut cur_run));
+                }
+            }
+            if !cur_run.is_empty() {
+                runs.push(cur_run);
+            }
+            if closed
+                && runs.len() >= 2
+                && runs.first().and_then(|r| r.first()) == Some(&0)
+                && runs.last().and_then(|r| r.last()) == Some(&(pair_count - 1))
+            {
+                let first = runs.remove(0);
+                let mut merged = runs.pop().unwrap_or_default();
+                merged.extend(first);
+                runs.insert(0, merged);
+            }
+            for (run_id, run) in runs.iter().enumerate() {
+                let run_len = run.len();
+                if run_len < 2 {
+                    continue;
+                }
+                match curve {
+                    ChainCurve::Arc(params) => {
+                        let mut sub = *params;
+                        if run_len as u32 != params.num_segments {
+                            let s0 = run[0] as f64;
+                            let total = f64::from(params.num_segments);
+                            let sweep = params.end_angle - params.start_angle;
+                            let mut a0 = params.start_angle + sweep * (s0 / total);
+                            let mut a1 =
+                                params.start_angle + sweep * ((s0 + run_len as f64) / total);
+                            if closed && (run[0] + run_len) as u32 > params.num_segments {
+                                a0 -= 2.0 * std::f64::consts::PI;
+                                a1 -= 2.0 * std::f64::consts::PI;
+                            }
+                            sub.start_angle = a0;
+                            sub.end_angle = a1;
+                            sub.num_segments = run_len as u32;
+                        }
+                        for &seg_idx in run {
+                            curve_for_seg[seg_idx] = Some(SegCurveSpec::Arc(sub, run_id));
+                        }
+                    }
+                    ChainCurve::Polyline => {
+                        for &seg_idx in run {
+                            curve_for_seg[seg_idx] =
+                                Some(SegCurveSpec::Polyline(run_len as u32, run_id));
+                        }
+                    }
+                    ChainCurve::None => {}
+                }
+            }
+        }
 
-        for i in 0..pair_count {
-            let (v1, v2) = (i, (i + 1) % n);
-            if let (Some(a), Some(b)) = (point_slots[v1], point_slots[v2]) {
+        let mut chain = EdgeChain::default();
+        let mut run_curve_slots = HashMap::<usize, i32>::new();
+
+        for (i, spec) in curve_for_seg.iter().enumerate() {
+            let p1 = points[i];
+            let p2 = points[(i + 1) % n];
+            let k1 = point_key(p1);
+            let k2 = point_key(p2);
+            if k1 == k2 {
+                continue;
+            }
+            if let (Some(&a), Some(&b)) = (topo.vertex_slots.get(&k1), topo.vertex_slots.get(&k2)) {
                 if let Some(&(edge_slot, fwd_v1)) = topo.edges.get(&(a.min(b), a.max(b))) {
                     chain.edge_slots.push(edge_slot);
                     chain.edge_senses.push(u8::from(fwd_v1 != a));
@@ -1098,31 +1339,39 @@ impl ArchiveWriter {
             let edge_slot = self.new_of_known_class("CEdge", 2);
             self.preamble(None, false);
             self.drawbase(0, 0, flags.hidden, flags);
-            for idx in [v1, v2] {
-                match point_slots[idx] {
+            for (pt, key) in [(p1, k1), (p2, k2)] {
+                match topo.vertex_slots.get(&key).copied() {
                     Some(slot) => self.backref(slot),
                     None => {
-                        let slot = self.write_vertex(points[idx]);
-                        point_slots[idx] = Some(slot);
-                        topo.vertex_slots.insert(point_key(points[idx]), slot);
+                        let slot = self.write_vertex(pt);
+                        topo.vertex_slots.insert(key, slot);
                     }
                 }
             }
-            match (curve_slot, curve) {
-                (Some(slot), _) => self.backref(slot),
-                (None, ChainCurve::Arc(params)) => curve_slot = Some(self.write_arc_curve(params)),
-                (None, ChainCurve::Polyline { num_edges }) => {
-                    curve_slot = Some(self.write_curve(num_edges))
+            match spec {
+                None => self.write_null(),
+                Some(SegCurveSpec::Arc(sub_params, rid)) => {
+                    if let Some(&slot) = run_curve_slots.get(rid) {
+                        self.backref(slot);
+                    } else {
+                        let slot = self.write_arc_curve(sub_params);
+                        run_curve_slots.insert(*rid, slot);
+                    }
                 }
-                (None, ChainCurve::None) => self.write_null(),
+                Some(SegCurveSpec::Polyline(num_edges, rid)) => {
+                    if let Some(&slot) = run_curve_slots.get(rid) {
+                        self.backref(slot);
+                    } else {
+                        let slot = self.write_curve(*num_edges);
+                        run_curve_slots.insert(*rid, slot);
+                    }
+                }
             }
             chain.edge_slots.push(edge_slot);
             chain.edge_senses.push(0);
             chain.new_entities += 1;
-            let (a, b) = (
-                point_slots[v1].unwrap_or_default(),
-                point_slots[v2].unwrap_or_default(),
-            );
+            let a = topo.vertex_slots[&k1];
+            let b = topo.vertex_slots[&k2];
             topo.edges.insert((a.min(b), a.max(b)), (edge_slot, a));
         }
         chain
@@ -1150,18 +1399,8 @@ impl ArchiveWriter {
         closed: bool,
         flags: EdgeFlags,
     ) -> i32 {
-        let n = points.len();
-        let num_edges = if closed { n } else { n - 1 };
-        self.write_edge_chain(
-            points,
-            topo,
-            closed,
-            flags,
-            ChainCurve::Polyline {
-                num_edges: num_edges as u32,
-            },
-        )
-        .new_entities
+        self.write_edge_chain(points, topo, closed, flags, ChainCurve::Polyline)
+            .new_entities
     }
 
     /// One planar face. Returns the number of new entity-list entries (newly declared edges of

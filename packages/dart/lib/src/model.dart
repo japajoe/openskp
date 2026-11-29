@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'curves.dart' as curves;
+
 class Vertex {
   final int id;
   final double x, y, z;
@@ -21,6 +23,14 @@ class Edge {
   /// were drawn as one continuous multi-segment line or arc; if the curve is
   /// an arc, [Definition.arcs] has it under the same id.
   final int? curveId;
+
+  /// SketchUp's persistent entity ID (`0` when the file predates SketchUp
+  /// 2017 persistent IDs). Matches entries in [Page.hiddenEntityIds].
+  final int persistentId;
+
+  /// Name of the layer (tag) this edge is assigned to, or `""` when the edge
+  /// carries no explicit layer reference.
+  final String layer;
   Edge({
     required this.id,
     required this.v1Id,
@@ -29,6 +39,8 @@ class Edge {
     this.smooth = false,
     this.hidden = false,
     this.curveId,
+    this.persistentId = 0,
+    this.layer = '',
   });
 }
 
@@ -109,6 +121,14 @@ class Face {
   /// not a layer/tag visibility toggle).
   final bool hidden;
 
+  /// SketchUp's persistent entity ID (`0` when the file predates SketchUp
+  /// 2017 persistent IDs). Matches entries in [Page.hiddenEntityIds].
+  final int persistentId;
+
+  /// Name of the layer (tag) this face is assigned to, or `""` when the face
+  /// carries no explicit layer reference (default layer).
+  final String layer;
+
   Face({
     required this.id,
     this.loops = const [],
@@ -120,6 +140,8 @@ class Face {
     this.uvProjected = false,
     this.uvProjectedBack = false,
     this.hidden = false,
+    this.persistentId = 0,
+    this.layer = '',
   });
 }
 
@@ -127,19 +149,20 @@ class Layer {
   final String name;
   final int colorR, colorG, colorB;
 
-  /// Whether the layer's visibility is switched off. Only populated for
-  /// legacy (pre-2021 MFC) files, where the byte is read directly from the
-  /// layer record - modern (VFF) files derive layers from
-  /// Layer_<name>-prefixed materials, which carry no visibility data, so
-  /// this is always false there.
+  /// Whether the layer's visibility is switched off.
   final bool hidden;
+
+  /// Name of the tag's line style (e.g. `"Dash"`, `"Dot"`), or `""` when the
+  /// tag has no line style.
+  final String lineStyle;
 
   Layer(
       {required this.name,
       this.colorR = 200,
       this.colorG = 200,
       this.colorB = 200,
-      this.hidden = false});
+      this.hidden = false,
+      this.lineStyle = ''});
 }
 
 class Style {
@@ -191,6 +214,7 @@ class Material {
 }
 
 class Instance {
+  final int? id;
   final String name;
   final int? refIdx;
   final String guid;
@@ -217,6 +241,7 @@ class Instance {
   final bool hidden;
 
   Instance({
+    this.id,
     this.name = '',
     this.refIdx,
     this.guid = '',
@@ -245,26 +270,39 @@ class SectionPlane {
 class TextEntity {
   final String text;
   final bool hidden;
+  final String layer;
+  final (double, double, double)? point;
+  final (double, double, double)? labelPoint;
+  final (double, double)? screenPosition;
+  final int leaderType;
+  final int arrowType;
+  final bool displayLeader;
 
   const TextEntity({
     this.text = '',
     this.hidden = false,
+    this.layer = '',
+    this.point,
+    this.labelPoint,
+    this.screenPosition,
+    this.leaderType = 2,
+    this.arrowType = 3,
+    this.displayLeader = true,
   });
 }
 
 /// A linear dimension (SketchUp's Dimension tool).
 ///
-/// The legacy (pre-2021) reader recovers only [text]/[hidden]. The VFF
-/// reader (2021+) recovers the full geometry - see [SkpModel.dimensions]
-/// for the model-level, world-space list.
+/// Both VFF (2021+) and legacy (pre-2021) readers expose owner-local geometry
+/// and drawing properties on `root.dimensions` and `Definition.dimensions`;
+/// [SkpModel.dimensions] also retains the world-space VFF compatibility list.
 class Dimension {
   /// The displayed text. Empty when the dimension shows its auto-computed
   /// measured value (the caller formats `|b - a|`).
   final String text;
   final bool hidden;
 
-  /// First measured point (x, y, z) in inches (world space), or null when
-  /// only the text was recovered.
+  /// First measured point (x, y, z) in inches, or null when unresolved.
   final (double, double, double)? a;
 
   /// Second measured point.
@@ -275,12 +313,21 @@ class Dimension {
   final double offset;
 
   /// Historical name: for a VFF dimension this is tag 5BCF, which is the plane
-  /// NORMAL (SketchUp's SUDimensionLinearGetNormal equals it), or null.
+  /// NORMAL (SketchUp's SUDimensionLinearGetNormal equals it); for a legacy
+  /// dimension this is the plane's X axis, or null.
   final (double, double, double)? planeX;
 
   /// Historical name: for a VFF dimension this is tag 5BD0, the plane's X
-  /// axis, or null.
+  /// axis; for a legacy dimension this is the plane normal, or null.
   final (double, double, double)? normal;
+
+  /// Explicit offset vector (inches) for legacy or VFF dimensions constrained
+  /// to a plane axis, preserving the side of the line independently of
+  /// endpoint ordering, or null.
+  final (double, double, double)? offsetVector;
+
+  /// Explicit tag name, or empty string for the default tag (Layer0).
+  final String layer;
 
   const Dimension({
     this.text = '',
@@ -290,6 +337,8 @@ class Dimension {
     this.offset = 0.0,
     this.planeX,
     this.normal,
+    this.offsetVector,
+    this.layer = '',
   });
 }
 
@@ -319,11 +368,20 @@ class ConstructionLine {
   /// The bounded segment's end point, or null if unbounded.
   final (double, double, double)? end;
 
+  /// Name of the layer (tag) the guide is assigned to, or "" for the
+  /// default layer (Layer0).
+  final String layer;
+
+  /// Whether the guide itself is hidden.
+  final bool hidden;
+
   const ConstructionLine({
     this.point = (0.0, 0.0, 0.0),
     this.direction = (1.0, 0.0, 0.0),
     this.start,
     this.end,
+    this.layer = '',
+    this.hidden = false,
   });
 }
 
@@ -333,8 +391,31 @@ class ConstructionPoint {
   /// The point's position, in inches (world space).
   final (double, double, double) position;
 
-  const ConstructionPoint({this.position = (0.0, 0.0, 0.0)});
+  /// Name of the layer (tag) the guide is assigned to, or "" for the
+  /// default layer (Layer0).
+  final String layer;
+
+  /// Whether the guide itself is hidden.
+  final bool hidden;
+
+  const ConstructionPoint({
+    this.position = (0.0, 0.0, 0.0),
+    this.layer = '',
+    this.hidden = false,
+  });
 }
+
+/// Bits of [Page.captureFlags], named after SketchUp's public Ruby API
+/// (`Sketchup::Page#use_camera?` and so on).
+const int pageUseCamera = 0x001;
+const int pageUseRenderingOptions = 0x002;
+const int pageUseShadowInfo = 0x004;
+const int pageUseAxes = 0x008;
+const int pageUseHidden = 0x010; // before SketchUp 2020.1: geometry + objects
+const int pageUseHiddenLayers = 0x020;
+const int pageUseSectionPlanes = 0x040;
+const int pageUseHiddenGeometry = 0x080;
+const int pageUseHiddenObjects = 0x100;
 
 /// A saved scene (SketchUp's "Scenes" tabs; "pages" in the SDK).
 class Page {
@@ -363,6 +444,14 @@ class Page {
   /// Names of the layers this scene hides.
   final List<String> hiddenLayers;
 
+  /// Persistent entity IDs of the entities this scene hides (matching
+  /// [Instance.id], [Edge.persistentId] and [Face.persistentId]).
+  final List<int> hiddenEntityIds;
+
+  /// Which properties the scene saves ("Properties to save" in SketchUp's
+  /// Scenes panel), as the u32 the file stores, or null when unknown.
+  final int? captureFlags;
+
   const Page({
     this.name = '',
     this.eye,
@@ -372,7 +461,87 @@ class Page {
     this.parallel = false,
     this.orthoHeight = 0.0,
     this.hiddenLayers = const [],
+    this.hiddenEntityIds = const [],
+    this.captureFlags,
   });
+
+  bool? _flag(int bit) {
+    final flags = captureFlags;
+    if (flags == null) return null;
+    return (flags & bit) != 0;
+  }
+
+  /// The scene saves its camera ("Camera Location"), `0x001`.
+  bool? get useCamera => _flag(pageUseCamera);
+
+  /// The scene saves its style ("Style and Fog"), `0x002`.
+  bool? get useRenderingOptions => _flag(pageUseRenderingOptions);
+
+  /// The scene saves its shadows ("Shadow Settings"), `0x004`.
+  bool? get useShadowInfo => _flag(pageUseShadowInfo);
+
+  /// The scene saves the axes ("Axes Location"), `0x008`.
+  bool? get useAxes => _flag(pageUseAxes);
+
+  /// The scene saves which layers it hides ("Visible Tags"), `0x020`.
+  bool? get useHiddenLayers => _flag(pageUseHiddenLayers);
+
+  /// The scene saves the active section ("Active Section Planes"), `0x040`.
+  bool? get useSectionPlanes => _flag(pageUseSectionPlanes);
+
+  bool? _hidden(int bit) {
+    final flags = captureFlags;
+    if (flags == null) return null;
+    if ((flags & (pageUseHiddenGeometry | pageUseHiddenObjects)) != 0) {
+      return (flags & bit) != 0;
+    }
+    return (flags & pageUseHidden) != 0;
+  }
+
+  /// The scene saves which edges and faces it hides ("Hidden Geometry"), `0x080`.
+  bool? get useHiddenGeometry => _hidden(pageUseHiddenGeometry);
+
+  /// The scene saves which groups and components it hides ("Hidden Objects"), `0x100`.
+  bool? get useHiddenObjects => _hidden(pageUseHiddenObjects);
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! Page) return false;
+    if (name != other.name ||
+        eye != other.eye ||
+        target != other.target ||
+        up != other.up ||
+        fov != other.fov ||
+        parallel != other.parallel ||
+        orthoHeight != other.orthoHeight ||
+        captureFlags != other.captureFlags ||
+        hiddenLayers.length != other.hiddenLayers.length ||
+        hiddenEntityIds.length != other.hiddenEntityIds.length) {
+      return false;
+    }
+    for (var i = 0; i < hiddenLayers.length; i++) {
+      if (hiddenLayers[i] != other.hiddenLayers[i]) return false;
+    }
+    for (var i = 0; i < hiddenEntityIds.length; i++) {
+      if (hiddenEntityIds[i] != other.hiddenEntityIds[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        name,
+        eye,
+        target,
+        up,
+        fov,
+        parallel,
+        orthoHeight,
+        captureFlags,
+        Object.hashAll(hiddenLayers),
+        Object.hashAll(hiddenEntityIds),
+      );
 }
 
 class Definition {
@@ -406,6 +575,10 @@ class Definition {
   /// placed.
   final bool isGroup;
 
+  /// Native definition attribute dictionaries from VFF and classic pre-2021
+  /// files, preserving typed values.
+  final Map<String, Map<String, Object?>> attributeDictionaries;
+
   Definition({
     this.id = 0,
     this.guid = '',
@@ -414,7 +587,13 @@ class Definition {
     this.shadowsFaceSun = false,
     this.isImage = false,
     this.isGroup = false,
-  });
+    Map<String, Map<String, Object?>>? attributeDictionaries,
+  }) : attributeDictionaries = attributeDictionaries ?? {};
+
+  /// Groups this definition's LOOSE edges (edges no face uses) into ordered
+  /// polyline runs, using the file's own `Edge#curve` ([Edge.curveId])
+  /// grouping.
+  List<curves.LooseEdgeRun> looseEdgeRuns() => curves.looseEdgeRuns(this);
 }
 
 /// Complete parsed representation of a SketchUp file, mirroring the shape
@@ -456,4 +635,36 @@ class SkpModel {
   final Map<int, Material> materialsById = {};
 
   final List<Style> styles = [];
+
+  /// The colour SketchUp shows on the front side of a face with no paint on
+  /// that side, `(r, g, b)` 0-255: the model's current rendering options, which
+  /// is what SketchUp displays even when the style was changed and not saved
+  /// (so it can differ from every entry in [styles]). Read from 2021+ files and
+  /// from classic files of SketchUp 4 to 2020; null when the file does not give
+  /// it (SketchUp 3).
+  (int, int, int)? faceFrontColor;
+
+  /// The same for the back side of a face.
+  (int, int, int)? faceBackColor;
+
+  /// Whether SketchUp's "Color by Tag" (`DisplayColorByLayer`) style setting is
+  /// enabled in the model's active rendering options. Read from 2021+ files and
+  /// from classic files of SketchUp 4 to 2020; `false` when off or when the
+  /// file does not give it (SketchUp 3).
+  bool colorByTag = false;
+
+  /// Every attribute dictionary attached to the model itself (Ruby's
+  /// `Sketchup::Model#attribute_dictionaries`), keyed by the dictionary's own
+  /// declared name, preserving native value types. Populated for both modern
+  /// (VFF) and classic (pre-2021 MFC) files, and shared on
+  /// `root.attributeDictionaries`.
+  Map<String, Map<String, Object?>> attributeDictionaries = {};
+
+  /// How many top-level entities of a classic (pre-2021) file the reader
+  /// couldn't read. It keeps what it read before the first root record it
+  /// can't parse and drops that record and everything after it, so a nonzero
+  /// count means the model lost geometry, components, groups, text or
+  /// dimensions. Phantom entries the root count includes but the file never
+  /// writes are not counted. Always 0 for VFF files.
+  int unreadRootEntities = 0;
 }

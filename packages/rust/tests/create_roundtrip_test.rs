@@ -10,11 +10,11 @@ use std::f64::consts::PI;
 
 use openskp::create::{
     create, ArcOptions, AttributeDict, AttributeValue, CircleOptions, DefinitionOptions,
-    FaceOptions, GroupInstanceOptions, GroupOptions, GuideOptions, ImageOptions, InstanceOptions,
-    LayerOptions, Point3, PolylineOptions, SkpBuilder, UvCorrespondence, DEFAULT_DIMENSION_OFFSET,
-    DEFAULT_TEXT_LEADER,
+    DimensionOptions, FaceOptions, GroupInstanceOptions, GroupOptions, GuideOptions, ImageOptions,
+    InstanceOptions, LayerOptions, Point3, PolylineOptions, SkpBuilder, TextOptions,
+    UvCorrespondence, DEFAULT_DIMENSION_OFFSET, DEFAULT_TEXT_LEADER,
 };
-use openskp::{AttributeKind, ParseOptions, SkpFile, SkpModel};
+use openskp::{AttributeKind, Definition, ParseOptions, SkpFile, SkpModel};
 
 const PNG: &str = "tests/fixtures/create_reference/fake.png";
 
@@ -676,9 +676,9 @@ fn each_nested_level_keeps_its_own_instance_name_in_mesh_index() {
         .build_scene(&ParseOptions::default())
         .expect("scene");
     let mut names: Vec<String> = scene
-        .mesh_index
-        .values()
-        .map(|meta| meta.name.clone())
+        .surface_primitives()
+        .iter()
+        .map(|p| scene.mesh_index[&p.geom_name].name.clone())
         .collect();
     names.sort();
     assert_eq!(names, ["LeafInstance", "MiddleInstance", "OuterInstance"]);
@@ -1509,4 +1509,622 @@ fn guide_options_reject_a_foreign_layer_handle() {
     assert!(b
         .add_construction_line([0.0; 3], Some([1.0, 0.0, 0.0]), None, &foreign)
         .is_err());
+}
+
+#[test]
+fn attribute_strings_cross_mfc_length_boundaries() {
+    for length in [254usize, 255, 256, 65_533, 65_534, 65_535, 65_536] {
+        let mut b = create();
+        let mut def = b
+            .add_component_definition("TextCarrier", &DefinitionOptions::default())
+            .unwrap();
+        def.add_face(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &FaceOptions::default(),
+        )
+        .unwrap();
+        let def = def.close().unwrap();
+        let ascii = "x".repeat(length);
+        let unicode = format!("{}\u{1F600}", "x".repeat(length - 2));
+        b.add_instance(
+            def,
+            &InstanceOptions {
+                attributes: attrs(&[
+                    ("ascii", ascii.as_str().into()),
+                    ("unicode", unicode.as_str().into()),
+                ]),
+                attribute_dict_name: "RoundTrip".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let model = round_trip(&mut b);
+        assert_eq!(model.root().instances.len(), 1);
+        let dict = &model.root().instances[0].attribute_dictionaries["RoundTrip"];
+        assert_eq!(dict["ascii"].text(), ascii);
+        assert_eq!(dict["unicode"].text(), unicode);
+    }
+}
+
+#[test]
+fn malformed_utf16_attribute_strings_use_replacement_characters() {
+    let mut b = create();
+    let mut def = b
+        .add_component_definition("TextCarrier", &DefinitionOptions::default())
+        .unwrap();
+    def.add_face(
+        &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        &FaceOptions::default(),
+    )
+    .unwrap();
+    let def = def.close().unwrap();
+    b.add_instance(
+        def,
+        &InstanceOptions {
+            attributes: attrs(&[
+                ("damaged", "WXYZQ".into()),
+                ("intact", "still readable".into()),
+            ]),
+            attribute_dict_name: "RoundTrip".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut bytes = b.to_bytes().unwrap();
+    let original: [u8; 10] = [b'W', 0, b'X', 0, b'Y', 0, b'Z', 0, b'Q', 0];
+    let malformed: [u8; 10] = [0x00, 0xDC, 0x00, 0xD8, b'Y', 0, 0x3D, 0xD8, 0x00, 0xDE];
+    let start = bytes
+        .windows(original.len())
+        .position(|w| w == original)
+        .expect("find WXYZQ");
+    bytes[start..start + malformed.len()].copy_from_slice(&malformed);
+
+    let parsed = SkpFile::from_buffer(bytes.clone())
+        .parse(&ParseOptions::default())
+        .unwrap();
+    assert_eq!(parsed.root().instances.len(), 1);
+    let dict = &parsed.root().instances[0].attribute_dictionaries["RoundTrip"];
+    assert_eq!(dict["damaged"].text(), "\u{FFFD}\u{FFFD}Y\u{1F600}");
+    assert_eq!(dict["intact"].text(), "still readable");
+
+    // A trailing high surrogate cannot read into the next archive field.
+    bytes[start + 9] = 0xD8;
+    let trailing = SkpFile::from_buffer(bytes)
+        .parse(&ParseOptions::default())
+        .unwrap();
+    assert_eq!(trailing.root().instances.len(), 1);
+    assert_eq!(
+        trailing.root().instances[0].attribute_dictionaries["RoundTrip"]["damaged"].text(),
+        "\u{FFFD}\u{FFFD}Y\u{FFFD}\u{FFFD}"
+    );
+}
+
+#[test]
+fn opaque_textured_material_uses_alpha_255_and_single_quad_counter_27() {
+    let mut single = create();
+    single.add_face(&square(), &FaceOptions::default()).unwrap();
+    let single_bytes = single.to_bytes().unwrap();
+    let next_pid = u64::from_le_bytes(single_bytes[1987..1995].try_into().unwrap());
+    assert_eq!(next_pid, 27);
+
+    let mut b = create();
+    let brick = b
+        .add_texture_material("Brick", PNG, None, None, None)
+        .unwrap();
+    b.add_face(
+        &square(),
+        &FaceOptions {
+            material: Some(brick),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let model = round_trip(&mut b);
+    assert_eq!(model.materials.len(), 1);
+    assert_eq!(model.materials[0].color, [255, 255, 255, 255]);
+    assert!(!model.materials[0].colorized);
+}
+
+#[test]
+fn model_guid_is_unique_per_builder_and_stable_across_writes() {
+    let mut first = create();
+    let mut second = create();
+    first.add_face(&square(), &FaceOptions::default()).unwrap();
+    second.add_face(&square(), &FaceOptions::default()).unwrap();
+    let a = first.to_bytes().unwrap();
+    let b = second.to_bytes().unwrap();
+    let again = first.to_bytes().unwrap();
+    assert!(a.len() >= 68);
+    assert!(b.len() >= 68);
+    assert!(again.len() >= 68);
+    let guid = &a[52..68];
+    assert_ne!(guid, &b[52..68]);
+    assert_eq!(guid, &again[52..68]);
+    assert_eq!(guid[7] & 0xf0, 0x40);
+    assert_eq!(guid[8] & 0xc0, 0x80);
+}
+
+#[test]
+fn explicit_model_guid_uses_native_byte_order() {
+    let mut b = create();
+    b.add_face(&square(), &FaceOptions::default()).unwrap();
+    let native = [
+        0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x46, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    for guid in [
+        "00112233-4455-4677-8899-aabbccddeeff",
+        "00112233445546778899AABBCCDDEEFF",
+    ] {
+        b.set_guid(guid).unwrap();
+        let data = b.to_bytes().unwrap();
+        assert!(data.len() >= 68);
+        assert_eq!(&data[52..68], &native);
+    }
+    assert!(b.set_guid("not-a-guid").is_err());
+    assert!(b.set_guid("00112233445546778899AABBCCDDEEFZ").is_err());
+    assert!(b.set_guid("00112233-4455-4677-8899a-abbccddeeff").is_err());
+    let unchanged = b.to_bytes().unwrap();
+    assert_eq!(&unchanged[52..68], &native);
+    b.set_guid("").unwrap();
+    let reset = b.to_bytes().unwrap();
+    assert_ne!(&reset[52..68], &native);
+}
+
+#[test]
+fn definition_guid_preserved_in_archive_and_public_model() {
+    let native = [
+        0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x46, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    for guid in [
+        "00112233-4455-4677-8899-aabbccddeeff",
+        "00112233445546778899AABBCCDDEEFF",
+    ] {
+        let mut b = create();
+        let opts = DefinitionOptions {
+            guid: guid.to_owned(),
+            ..Default::default()
+        };
+        let def = {
+            let mut d = b.add_component_definition("Identified", &opts).unwrap();
+            d.add_face(&square(), &FaceOptions::default()).unwrap();
+            d.close().unwrap()
+        };
+        b.add_instance(def, &InstanceOptions::default()).unwrap();
+        let data = b.to_bytes().unwrap();
+        assert!(data.windows(native.len()).any(|w| w == native));
+        let model = SkpFile::from_buffer(data)
+            .parse(&ParseOptions::default())
+            .unwrap();
+        assert_eq!(model.definitions.len(), 1);
+        let only_def = model.definitions.values().next().unwrap();
+        assert_eq!(only_def.guid, "00112233445546778899AABBCCDDEEFF");
+        assert_eq!(model.root().instances.len(), 1);
+        let ref_idx = model.root().instances[0].ref_idx.unwrap();
+        assert_eq!(
+            model.definitions[&ref_idx].guid,
+            "00112233445546778899AABBCCDDEEFF"
+        );
+    }
+}
+
+#[test]
+fn invalid_definition_guid_does_not_partially_add_definition() {
+    let mut b = create();
+    let bad = DefinitionOptions {
+        guid: "not-a-guid".to_owned(),
+        ..Default::default()
+    };
+    assert!(b.add_component_definition("Invalid", &bad).is_err());
+    let good = {
+        let mut d = b
+            .add_component_definition("Valid", &DefinitionOptions::default())
+            .unwrap();
+        d.add_face(&square(), &FaceOptions::default()).unwrap();
+        d.close().unwrap()
+    };
+    b.add_instance(good, &InstanceOptions::default()).unwrap();
+    let model = round_trip(&mut b);
+    assert_eq!(model.definitions.len(), 1);
+    assert_eq!(model.definitions.values().next().unwrap().name, "Valid");
+}
+
+#[test]
+fn default_definition_guids_are_distinct_and_stable() {
+    let mut b = create();
+    let def_a = {
+        let mut d = b
+            .add_component_definition("Same name", &DefinitionOptions::default())
+            .unwrap();
+        d.add_face(&square(), &FaceOptions::default()).unwrap();
+        d.close().unwrap()
+    };
+    let def_b = {
+        let mut d = b
+            .add_component_definition("Same name", &DefinitionOptions::default())
+            .unwrap();
+        d.add_face(&square(), &FaceOptions::default()).unwrap();
+        d.close().unwrap()
+    };
+    b.add_instance(def_a, &InstanceOptions::default()).unwrap();
+    b.add_instance(def_b, &InstanceOptions::default()).unwrap();
+    let first = round_trip(&mut b);
+    let second = round_trip(&mut b);
+    assert_eq!(first.definitions.len(), 2);
+    let defs: Vec<_> = first.definitions.values().collect();
+    assert_ne!(defs[0].guid, defs[1].guid);
+    for (id, defn) in &first.definitions {
+        assert_eq!(defn.guid, second.definitions[id].guid);
+    }
+}
+
+#[test]
+fn annotation_drawing_properties_round_trip() {
+    let mut b = create();
+    let layer = b
+        .add_layer("Annotations", &LayerOptions::default())
+        .unwrap();
+    let dim_options = DimensionOptions {
+        layer: Some(layer),
+        hidden: true,
+    };
+    let mut text_options = TextOptions {
+        layer: Some(layer),
+        hidden: true,
+        screen_position: Some([0.23, 0.67]),
+        ..Default::default()
+    };
+    let nested = {
+        let mut def = b
+            .add_component_definition("TextOnly", &DefinitionOptions::default())
+            .unwrap();
+        def.add_text("Screen label", [0.0; 3], [0.0; 3], &text_options)
+            .unwrap();
+        def.close().unwrap()
+    };
+    b.add_instance(nested, &InstanceOptions::default()).unwrap();
+    text_options.screen_position = None;
+    let root_pt = [2.0, 3.0, 4.0];
+    b.add_text_with_options("Root label", root_pt, [0.0, 0.0, 5.0], &text_options)
+        .unwrap();
+    b.add_dimension_with_options([0.0; 3], [10.0, 0.0, 0.0], [0.0, 3.0, 0.0], &dim_options)
+        .unwrap();
+
+    let model = round_trip(&mut b);
+    assert_eq!(model.root().dimensions.len(), 1);
+    assert_eq!(model.root().dimensions[0].layer, "Annotations");
+    assert!(model.root().dimensions[0].hidden);
+    assert_eq!(model.root().texts.len(), 1);
+    let text = &model.root().texts[0];
+    assert_eq!(text.layer, "Annotations");
+    assert!(text.hidden);
+    assert_eq!(text.point, Some([2.0, 3.0, 4.0]));
+    assert_eq!(text.label_point, Some([2.0, 3.0, 9.0]));
+    let def = model
+        .definitions
+        .values()
+        .find(|d| d.name == "TextOnly")
+        .expect("TextOnly");
+    assert_eq!(def.texts.len(), 1);
+    let screen = &def.texts[0];
+    assert_eq!(screen.layer, "Annotations");
+    assert!(screen.hidden);
+    assert_eq!(screen.leader_type, 0);
+    assert_eq!(screen.screen_position, Some([0.23, 0.67]));
+}
+
+#[test]
+fn leaderless_model_text_retains_both_points_and_visibility() {
+    let mut b = create();
+    let nested = {
+        let mut def = b
+            .add_component_definition("Leader visibility", &DefinitionOptions::default())
+            .unwrap();
+        for ltype in [0, 1, 2] {
+            for display in [false, true] {
+                let options = TextOptions {
+                    leader_type: ltype,
+                    display_leader: display,
+                    ..Default::default()
+                };
+                def.add_text("Model label", [5.0, 6.0, 7.0], [2.0, 3.0, 4.0], &options)
+                    .unwrap();
+            }
+        }
+        let screen = TextOptions {
+            screen_position: Some([0.23, 0.67]),
+            ..Default::default()
+        };
+        def.add_text("Screen label", [0.0; 3], [0.0; 3], &screen)
+            .unwrap();
+        def.close().unwrap()
+    };
+    b.add_instance(nested, &InstanceOptions::default()).unwrap();
+    for ltype in [0, 1, 2] {
+        for display in [false, true] {
+            let options = TextOptions {
+                leader_type: ltype,
+                display_leader: display,
+                ..Default::default()
+            };
+            b.add_text_with_options("Model label", [5.0, 6.0, 7.0], [2.0, 3.0, 4.0], &options)
+                .unwrap();
+        }
+    }
+    let screen = TextOptions {
+        screen_position: Some([0.23, 0.67]),
+        ..Default::default()
+    };
+    b.add_text_with_options("Screen label", [0.0; 3], [0.0; 3], &screen)
+        .unwrap();
+
+    let model = round_trip(&mut b);
+    let verify = |owner: &Definition| {
+        assert_eq!(owner.texts.len(), 7);
+        for (i, text) in owner.texts.iter().take(6).enumerate() {
+            assert_eq!(text.point, Some([5.0, 6.0, 7.0]));
+            assert_eq!(text.label_point, Some([7.0, 9.0, 11.0]));
+            assert_ne!(text.leader_type, 0);
+            assert_eq!(text.display_leader, i == 3 || i == 5);
+        }
+        assert_eq!(owner.texts[6].leader_type, 0);
+        assert_eq!(owner.texts[6].screen_position, Some([0.23, 0.67]));
+    };
+    verify(model.root());
+    assert_eq!(model.definitions.len(), 1);
+    verify(model.definitions.values().next().unwrap());
+}
+
+#[test]
+fn invalid_annotation_options_leave_archive_usable() {
+    let mut b = create();
+    let bad_dim = DimensionOptions {
+        layer: Some(999),
+        hidden: false,
+    };
+    assert!(b
+        .add_dimension_with_options([0.0; 3], [10.0, 0.0, 0.0], [0.0, 3.0, 0.0], &bad_dim)
+        .is_err());
+    assert!(b.add_dimension([0.0; 3], [0.0; 3], 10.0).is_err());
+    assert!(b
+        .add_dimension_with_offset_vector([0.0; 3], [10.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0])
+        .is_err());
+    let bad_layer = TextOptions {
+        layer: Some(999),
+        ..Default::default()
+    };
+    assert!(b
+        .add_text_with_options("Bad layer", [0.0; 3], [1.0, 0.0, 0.0], &bad_layer)
+        .is_err());
+    let bad_pos = TextOptions {
+        screen_position: Some([-1.0, 0.5]),
+        ..Default::default()
+    };
+    assert!(b
+        .add_text_with_options("Bad position", [0.0; 3], [1.0, 0.0, 0.0], &bad_pos)
+        .is_err());
+    assert!(b
+        .add_text("NaN", [f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0])
+        .is_err());
+    assert!(b
+        .add_text("Inf", [0.0; 3], [f64::INFINITY, 0.0, 0.0])
+        .is_err());
+    let after_layer = b
+        .add_layer("AfterReject", &LayerOptions::default())
+        .unwrap();
+    let valid_opts = TextOptions {
+        layer: Some(after_layer),
+        ..Default::default()
+    };
+    b.add_text_with_options("Valid", [0.0; 3], [1.0, 0.0, 0.0], &valid_opts)
+        .unwrap();
+    let model = round_trip(&mut b);
+    assert!(model.root().dimensions.is_empty());
+    assert_eq!(model.root().texts.len(), 1);
+    assert_eq!(model.root().texts[0].text, "Valid");
+    assert_eq!(model.root().texts[0].layer, "AfterReject");
+}
+
+#[test]
+fn face_with_uv_and_attributes_writes_dictionaries_before_texture_coords() {
+    let mut b = create();
+    let tex = b
+        .add_texture_material("Brick", PNG, None, None, None)
+        .unwrap();
+    let opts = FaceOptions {
+        material: Some(tex),
+        front_uv: pins([
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([50.0, 0.0, 0.0], [1.0, 0.0]),
+            ([0.0, 50.0, 0.0], [0.0, 1.0]),
+        ]),
+        attribute_dicts: vec![
+            (
+                "attributes".to_owned(),
+                [("d".to_owned(), AttributeValue::Int32(1))]
+                    .into_iter()
+                    .collect(),
+            ),
+            (
+                "second".to_owned(),
+                [("k".to_owned(), AttributeValue::String("v".to_owned()))]
+                    .into_iter()
+                    .collect(),
+            ),
+        ],
+        ..Default::default()
+    };
+    b.add_face(&square(), &opts).unwrap();
+    let raw = b.to_bytes().unwrap();
+    let first_utf16: Vec<u8> = "attributes"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let second_utf16: Vec<u8> = "second"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let ftc_ascii = b"CFaceTextureCoords";
+    let first_pos = raw
+        .windows(first_utf16.len())
+        .position(|w| w == first_utf16.as_slice())
+        .expect("attributes dict present");
+    let dict_pos = raw
+        .windows(second_utf16.len())
+        .position(|w| w == second_utf16.as_slice())
+        .expect("second dict present");
+    let ftc_pos = raw
+        .windows(ftc_ascii.len())
+        .position(|w| w == ftc_ascii)
+        .expect("CFaceTextureCoords present");
+    assert!(
+        first_pos < dict_pos && dict_pos < ftc_pos,
+        "CAttributeNamed dictionaries must precede CFaceTextureCoords"
+    );
+    let model = SkpFile::from_buffer(raw)
+        .parse(&ParseOptions::default())
+        .unwrap();
+    let face = model.root().faces.values().next().unwrap();
+    assert!(face.uv_transform.is_some());
+}
+
+#[test]
+fn circle_pins_scale_by_applied_size_matching_face() {
+    let mut b = create();
+    let tex = b
+        .add_texture_material("Brick", PNG, Some(20.0), Some(10.0), None)
+        .unwrap();
+    let back_tex = b
+        .add_texture_material("BackBrick", PNG, Some(8.0), Some(4.0), None)
+        .unwrap();
+    let front_pins = pins([
+        ([0.0, 0.0, 0.0], [0.0, 0.0]),
+        ([50.0, 0.0, 0.0], [1.0, 0.0]),
+        ([0.0, 40.0, 0.0], [0.0, 1.0]),
+    ]);
+    let back_pins = pins([
+        ([0.0, 0.0, 0.0], [0.0, 0.0]),
+        ([20.0, 0.0, 0.0], [1.0, 0.0]),
+        ([0.0, 16.0, 0.0], [0.0, 1.0]),
+    ]);
+    let fopts = FaceOptions {
+        material: Some(tex),
+        back_material: Some(back_tex),
+        front_uv: front_pins.clone(),
+        back_uv: back_pins.clone(),
+        ..Default::default()
+    };
+    let copts = CircleOptions {
+        material: Some(tex),
+        back_material: Some(back_tex),
+        front_uv: front_pins,
+        back_uv: back_pins,
+        ..Default::default()
+    };
+    let def = {
+        let mut d = b
+            .add_component_definition("DiscDef", &DefinitionOptions::default())
+            .unwrap();
+        d.add_face(&square(), &fopts).unwrap();
+        d.add_circle([200.0, 0.0, 0.0], [0.0, 0.0, 1.0], 30.0, &copts)
+            .unwrap();
+        d.close().unwrap()
+    };
+    b.add_instance(def, &InstanceOptions::default()).unwrap();
+    b.add_face(&square(), &fopts).unwrap();
+    b.add_circle([200.0, 0.0, 0.0], [0.0, 0.0, 1.0], 30.0, &copts)
+        .unwrap();
+
+    let model = round_trip(&mut b);
+    for owner in [model.root(), model.definitions.values().next().unwrap()] {
+        let faces: Vec<_> = owner.faces.values().collect();
+        assert_eq!(faces.len(), 2);
+        let quad_f = faces[0].uv_transform.unwrap();
+        let disc_f = faces[1].uv_transform.unwrap();
+        let quad_b = faces[0].uv_transform_back.unwrap();
+        let disc_b = faces[1].uv_transform_back.unwrap();
+        for i in 0..9 {
+            assert!((quad_f[i] - disc_f[i]).abs() < 1e-9);
+            assert!((quad_b[i] - disc_b[i]).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn curves_over_existing_and_retracing_edges_omit_shared_edges() {
+    let sq = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ];
+
+    let mut b1 = create();
+    b1.add_face(&sq, &FaceOptions::default()).unwrap();
+    b1.add_polyline(
+        &sq,
+        &PolylineOptions {
+            closed: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let raw1 = b1.to_bytes().unwrap();
+    assert!(!raw1.windows(6).any(|w| w == b"CCurve"));
+    let m1 = SkpFile::from_buffer(raw1)
+        .parse(&ParseOptions::default())
+        .unwrap();
+    assert_eq!(m1.root().edges.len(), 4);
+    assert!(m1.root().edges.values().all(|e| e.curve_id.is_none()));
+
+    let mut b2 = create();
+    b2.add_face(&sq, &FaceOptions::default()).unwrap();
+    b2.add_polyline(
+        &[
+            [20.0, -10.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [20.0, 10.0, 0.0],
+            [20.0, 20.0, 0.0],
+        ],
+        &PolylineOptions::default(),
+    )
+    .unwrap();
+    b2.add_polyline(
+        &[
+            [0.0, 30.0, 0.0],
+            [10.0, 30.0, 0.0],
+            [0.0, 30.0, 0.0],
+            [10.0, 30.0, 0.0],
+        ],
+        &PolylineOptions::default(),
+    )
+    .unwrap();
+    let m2 = round_trip(&mut b2);
+    assert_eq!(m2.root().edges.len(), 9);
+    let curve_ids: Vec<_> = m2
+        .root()
+        .edges
+        .values()
+        .filter_map(|e| e.curve_id)
+        .collect();
+    assert_eq!(curve_ids.len(), 4);
+    let unique_curves: std::collections::BTreeSet<_> = curve_ids.into_iter().collect();
+    assert_eq!(unique_curves.len(), 2);
+
+    let mut b3 = create();
+    let c8 = CircleOptions {
+        num_segments: 8,
+        ..Default::default()
+    };
+    b3.add_circle([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, &c8)
+        .unwrap();
+    b3.add_circle([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, &c8)
+        .unwrap();
+    let m3 = round_trip(&mut b3);
+    assert_eq!(m3.root().edges.len(), 8);
+    assert_eq!(m3.root().arcs.len(), 1);
 }

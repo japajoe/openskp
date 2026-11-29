@@ -1,9 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:openskp/openskp.dart';
 import 'package:test/test.dart';
+
+double _srgbToLinear(double c) =>
+    c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4).toDouble();
 
 Scene _triangleScene() {
   return Scene(
@@ -85,7 +89,10 @@ void main() {
 
       final materials = json['materials'] as List;
       final pbr = materials[0]['pbrMetallicRoughness'] as Map<String, dynamic>;
-      expect(pbr['baseColorFactor'][0], 0.25);
+      expect(pbr['baseColorFactor'][0], closeTo(_srgbToLinear(0.25), 1e-9));
+      expect(pbr['baseColorFactor'][1], closeTo(_srgbToLinear(0.5), 1e-9));
+      expect(pbr['baseColorFactor'][2], closeTo(_srgbToLinear(0.75), 1e-9));
+      expect(pbr['baseColorFactor'][3], 1.0);
       expect(pbr['metallicFactor'], 0.1);
       expect(pbr['roughnessFactor'], 0.9);
     });
@@ -198,6 +205,313 @@ void main() {
       final output = '${Directory.systemTemp.path}/openskp-missing-parent-${DateTime.now().microsecondsSinceEpoch}/asset.glb';
       expect(() => exportGlb(_triangleScene(), output), throwsA(anything));
       expect(Directory(output).parent.existsSync(), false);
+    });
+
+    test('converts sRGB baseColorFactor to linear in baked and instanced GLB while keeping scene materials sRGB (#650)', () {
+      final builder = create();
+      final specs = <(String, List<int>)>[
+        ('LayerRed', [255, 84, 84, 255]),
+        ('White', [255, 255, 255, 255]),
+        ('Black', [0, 0, 0, 255]),
+        ('MidGrey', [188, 188, 188, 255]),
+        ('DarkToe', [10, 10, 10, 128]),
+      ];
+      final handles = [
+        for (final (name, rgba) in specs) builder.addMaterial(name, rgba),
+      ];
+      for (var i = 0; i < handles.length; i++) {
+        final x = i * 10.0;
+        builder.addFace(
+          [(x, 0.0, 0.0), (x + 5.0, 0.0, 0.0), (x + 5.0, 5.0, 0.0), (x, 5.0, 0.0)],
+          material: handles[i],
+        );
+      }
+
+      final skp = SkpFile.fromBuffer(builder.toBytes());
+      final bakedScene = skp.buildScene();
+      final instancedScene = skp.buildInstancedScene();
+
+      for (final glbBytes in [toGlb(bakedScene), toInstancedGlb(instancedScene)]) {
+        final json = _parseGlb(glbBytes).json;
+        final factors = (json['materials'] as List)
+            .map((m) => (((m as Map)['pbrMetallicRoughness'] as Map)['baseColorFactor'] as List)
+                .cast<num>()
+                .map((e) => e.toDouble())
+                .toList())
+            .toList();
+
+        List<double>? findClose(List<double> target) {
+          for (final f in factors) {
+            var ok = true;
+            for (var k = 0; k < 4; k++) {
+              if ((f[k] - target[k]).abs() >= 1e-4) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) return f;
+          }
+          return null;
+        }
+
+        final red = findClose([1.0, _srgbToLinear(84 / 255), _srgbToLinear(84 / 255), 1.0]);
+        expect(red, isNotNull);
+        expect(red![0], 1.0);
+        expect(red[1], closeTo(0.0887, 1e-4));
+        expect(red[2], closeTo(0.0887, 1e-4));
+        expect(red[3], 1.0);
+
+        expect(findClose([1.0, 1.0, 1.0, 1.0]), equals([1.0, 1.0, 1.0, 1.0]));
+        expect(findClose([0.0, 0.0, 0.0, 1.0]), equals([0.0, 0.0, 0.0, 1.0]));
+
+        final mid = findClose([
+          _srgbToLinear(188 / 255),
+          _srgbToLinear(188 / 255),
+          _srgbToLinear(188 / 255),
+          1.0,
+        ]);
+        expect(mid, isNotNull);
+        expect(mid![0], closeTo(0.503, 1e-3));
+        expect(mid[0], closeTo(_srgbToLinear(188 / 255), 1e-9));
+
+        final toe = findClose([
+          (10 / 255) / 12.92,
+          (10 / 255) / 12.92,
+          (10 / 255) / 12.92,
+          128 / 255,
+        ]);
+        expect(toe, isNotNull);
+        expect(toe![0], closeTo((10 / 255) / 12.92, 1e-9));
+        expect(toe[3], closeTo(128 / 255, 1e-6));
+      }
+
+      // Scene gltfMaterials remain sRGB.
+      final sceneFactors = bakedScene.gltfMaterials
+          .map((m) => ((m['pbrMetallicRoughness'] as Map)['baseColorFactor'] as List).cast<num>().toList())
+          .toList();
+      expect(sceneFactors.any((f) => f[0] == 1.0 && (f[1] - 84 / 255).abs() < 1e-6), isTrue);
+      expect(sceneFactors.any((f) => (f[0] - 188 / 255).abs() < 1e-6), isTrue);
+
+      // Embedded non-colorized textures write [1, 1, 1, alpha], while scene
+      // gltfMaterials keeps average colours and colorized materials stay tinted (#657).
+      final capillaSkp = SkpFile.open(
+          '${Directory.current.path}/test/fixtures/capilla_quiroz_v17.skp');
+      final capillaScene = capillaSkp.buildScene();
+      final capillaInstanced = capillaSkp.buildInstancedScene();
+      final sceneTexFactors = capillaScene.gltfMaterials
+          .map((m) => m['pbrMetallicRoughness'] as Map<String, dynamic>)
+          .where((p) => p.containsKey('baseColorTexture'))
+          .map((p) => (p['baseColorFactor'] as List).cast<num>().map((e) => e.toDouble()).toList())
+          .toList();
+      expect(sceneTexFactors.any((f) => f[0] < 0.6 && f[2] < 0.2), isTrue);
+      final expectedWhiteFactors = [
+        for (final f in sceneTexFactors) <double>[1.0, 1.0, 1.0, f[3]],
+      ];
+      for (final capillaBytes in [
+        toGlb(capillaScene, textures: true),
+        toInstancedGlb(capillaInstanced, textures: true),
+      ]) {
+        final capillaJson = _parseGlb(capillaBytes).json;
+        final actualTexFactors = (capillaJson['materials'] as List)
+            .map((m) =>
+                (m as Map)['pbrMetallicRoughness'] as Map<String, dynamic>)
+            .where((p) => p.containsKey('baseColorTexture'))
+            .map((p) => (p['baseColorFactor'] as List)
+                .cast<num>()
+                .map((e) => e.toDouble())
+                .toList())
+            .toList();
+        expect(actualTexFactors, equals(expectedWhiteFactors));
+      }
+
+      // End-to-end model -> scene -> GLB on a real .skp containing one plain and one
+      // colorized material sharing the same RGB (200, 80, 60) and PNG image (#657).
+      final bothSkp = SkpFile.open(
+        '${Directory.current.path}/../cpp/tests/fixtures/colorized_and_plain_texture.skp',
+      );
+      final bothBaked = bothSkp.buildScene();
+      final bothInstanced = bothSkp.buildInstancedScene();
+      for (final mats in [
+        bothBaked.gltfMaterials,
+        bothInstanced.gltfMaterials
+      ]) {
+        expect(mats, hasLength(2));
+        final plainMat = mats.firstWhere((m) => !m.containsKey('extras'));
+        final colMat = mats.firstWhere((m) => m.containsKey('extras'));
+        expect(
+          colMat['extras'],
+          equals(<String, dynamic>{
+            'sketchup': <String, dynamic>{
+              'colorized': true,
+              'colorize_type': 1
+            },
+          }),
+        );
+        expect(
+          (plainMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
+          equals([200 / 255, 80 / 255, 60 / 255, 1.0]),
+        );
+        expect(
+          (colMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
+          equals([200 / 255, 80 / 255, 60 / 255, 1.0]),
+        );
+      }
+
+      for (final withTexBytes in [
+        toGlb(bothBaked, textures: true),
+        toInstancedGlb(bothInstanced, textures: true),
+      ]) {
+        final withTexJson = _parseGlb(withTexBytes).json;
+        expect(withTexJson['images'], hasLength(2));
+        expect(withTexJson['textures'], hasLength(2));
+        final mats =
+            (withTexJson['materials'] as List).cast<Map<String, dynamic>>();
+        expect(mats, hasLength(2));
+        final plainGlbMat = mats.firstWhere((m) => !m.containsKey('extras'));
+        final colGlbMat = mats.firstWhere((m) => m.containsKey('extras'));
+        final plainTexIdx = ((plainGlbMat['pbrMetallicRoughness'] as Map)['baseColorTexture']
+            as Map)['index'] as int;
+        final colTexIdx = ((colGlbMat['pbrMetallicRoughness'] as Map)['baseColorTexture']
+            as Map)['index'] as int;
+        expect(plainTexIdx, inInclusiveRange(0, 1));
+        expect(colTexIdx, inInclusiveRange(0, 1));
+        expect(plainTexIdx, isNot(equals(colTexIdx)));
+        expect((plainGlbMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
+            equals([1.0, 1.0, 1.0, 1.0]));
+        expect(
+          colGlbMat['extras'],
+          equals(<String, dynamic>{
+            'sketchup': <String, dynamic>{
+              'colorized': true,
+              'colorize_type': 1
+            },
+          }),
+        );
+        expect(
+          (colGlbMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
+          equals([1.0, 1.0, 1.0, 1.0]),
+        );
+      }
+
+      final expectedLinearTint = [
+        _srgbToLinear(200 / 255),
+        _srgbToLinear(80 / 255),
+        _srgbToLinear(60 / 255),
+        1.0,
+      ];
+      for (final noTexBytes in [
+        toGlb(bothBaked, textures: false),
+        toInstancedGlb(bothInstanced, textures: false),
+      ]) {
+        final noTexJson = _parseGlb(noTexBytes).json;
+        expect(noTexJson.containsKey('textures'), isFalse);
+        final mats =
+            (noTexJson['materials'] as List).cast<Map<String, dynamic>>();
+        expect(mats, hasLength(2));
+        for (final m in mats) {
+          final pbr = m['pbrMetallicRoughness'] as Map<String, dynamic>;
+          expect(pbr.containsKey('baseColorTexture'), isFalse);
+          final bcf = (pbr['baseColorFactor'] as List)
+              .cast<num>()
+              .map((e) => e.toDouble())
+              .toList();
+          for (var c = 0; c < 4; c++) {
+            expect(bcf[c], closeTo(expectedLinearTint[c], 1e-9));
+          }
+        }
+      }
+    });
+
+    test(
+        'preserves SketchUp material names on scenes and GLB and keeps same-colour materials separate (#285)',
+        () {
+      const png1x1 = <int>[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+        0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff,
+        0x00, 0xdc, 0x28, 0x1e, 0x03, 0x06, 0x01, 0x23, 0xe0, 0x4f, 0x0f, 0xcc,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+      ];
+
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_285_');
+      try {
+        final pngPath = '${tmpDir.path}${Platform.pathSeparator}brick.png';
+        File(pngPath).writeAsBytesSync(png1x1);
+
+        final b = create();
+        final coralA = b.addMaterial('Coral A', [200, 80, 60]);
+        final coralB = b.addMaterial('Coral B', [200, 80, 60]);
+        final brickTex = b.addTextureMaterial('Brick Tex', pngPath);
+        b.addFace(
+          [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)],
+          material: coralA,
+        );
+        b.addFace(
+          [(15, 0, 0), (25, 0, 0), (25, 10, 0), (15, 10, 0)],
+          material: coralB,
+        );
+        b.addFace(
+          [(30, 0, 0), (40, 0, 0), (40, 10, 0), (30, 10, 0)],
+          material: brickTex,
+        );
+        b.addFace([(45, 0, 0), (55, 0, 0), (55, 10, 0), (45, 10, 0)]);
+
+        final skp = SkpFile.fromBuffer(b.toBytes());
+        final baked = skp.buildScene();
+        final instanced = skp.buildInstancedScene();
+
+        for (final mats in [baked.gltfMaterials, instanced.gltfMaterials]) {
+          expect(mats, hasLength(5));
+          final named = mats.where((m) => m.containsKey('name')).toList();
+          final unnamed = mats.where((m) => !m.containsKey('name')).toList();
+          final names = named.map((m) => m['name'] as String).toList()..sort();
+          expect(names, equals(['Brick Tex', 'Coral A', 'Coral B']));
+          expect(unnamed, hasLength(2));
+          for (final solidName in ['Coral A', 'Coral B']) {
+            final sm = named.firstWhere((m) => m['name'] == solidName);
+            expect(
+              (sm['pbrMetallicRoughness'] as Map)['baseColorFactor'],
+              equals([200 / 255, 80 / 255, 60 / 255, 1.0]),
+            );
+          }
+          final tm = named.firstWhere((m) => m['name'] == 'Brick Tex');
+          expect(
+            (tm['pbrMetallicRoughness'] as Map)['baseColorTexture'],
+            equals({'index': 0}),
+          );
+        }
+
+        for (final embedTex in [false, true]) {
+          for (final glbBytes in [
+            toGlb(baked, textures: embedTex),
+            toInstancedGlb(instanced, textures: embedTex),
+          ]) {
+            final json = _parseGlb(glbBytes).json;
+            final mats =
+                (json['materials'] as List).cast<Map<String, dynamic>>();
+            expect(mats, hasLength(5));
+            final named = mats.where((m) => m.containsKey('name')).toList();
+            final unnamed = mats.where((m) => !m.containsKey('name')).toList();
+            final names = named.map((m) => m['name'] as String).toList()
+              ..sort();
+            expect(names, equals(['Brick Tex', 'Coral A', 'Coral B']));
+            expect(unnamed, hasLength(2));
+            final tm = named.firstWhere((m) => m['name'] == 'Brick Tex');
+            final pbr = tm['pbrMetallicRoughness'] as Map<String, dynamic>;
+            expect(pbr.containsKey('baseColorTexture'), equals(embedTex));
+            final used = <int>{};
+            for (final mesh in (json['meshes'] as List).cast<Map>()) {
+              for (final prim in (mesh['primitives'] as List).cast<Map>()) {
+                used.add(prim['material'] as int);
+              }
+            }
+            expect(used, hasLength(5));
+          }
+        }
+      } finally {
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      }
     });
   });
 }

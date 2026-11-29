@@ -23,6 +23,18 @@ namespace OpenSkp.Tests
         private static string FixturePath(string name) =>
             Path.Combine(AppContext.BaseDirectory, "fixtures", name);
 
+        private static string CppFixturePath(string name)
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null)
+            {
+                var candidate = Path.Combine(dir.FullName, "packages", "cpp", "tests", "fixtures", name);
+                if (File.Exists(candidate)) return candidate;
+                dir = dir.Parent;
+            }
+            throw new FileNotFoundException($"Could not locate C++ fixture {name}");
+        }
+
         private static Scene TriangleScene()
         {
             return new Scene
@@ -93,7 +105,12 @@ namespace OpenSkp.Tests
 
             var materials = json.GetProperty("materials");
             var pbr = materials[0].GetProperty("pbrMetallicRoughness");
-            Assert.Equal(0.25, pbr.GetProperty("baseColorFactor")[0].GetDouble());
+            static double SrgbToLinear(double c) =>
+                c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+            Assert.Equal(SrgbToLinear(0.25), pbr.GetProperty("baseColorFactor")[0].GetDouble(), 9);
+            Assert.Equal(SrgbToLinear(0.5), pbr.GetProperty("baseColorFactor")[1].GetDouble(), 9);
+            Assert.Equal(SrgbToLinear(0.75), pbr.GetProperty("baseColorFactor")[2].GetDouble(), 9);
+            Assert.Equal(1.0, pbr.GetProperty("baseColorFactor")[3].GetDouble(), 9);
             Assert.Equal(0.1, pbr.GetProperty("metallicFactor").GetDouble());
             Assert.Equal(0.9, pbr.GetProperty("roughnessFactor").GetDouble());
         }
@@ -199,6 +216,287 @@ namespace OpenSkp.Tests
         {
             var output = Path.Combine(Path.GetTempPath(), "openskp-missing-parent-" + Guid.NewGuid(), "asset.glb");
             Assert.ThrowsAny<Exception>(() => GlbExport.ExportGlb(TriangleScene(), output));
+        }
+
+        [Fact]
+        public void ConvertsSrgbBaseColorFactorToLinearWhileKeepingSceneSrgb()
+        {
+            static double SrgbToLinear(double c) =>
+                c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+
+            var builder = SkpCreate.NewFile();
+            var specs = new (string Name, byte R, byte G, byte B, byte A)[]
+            {
+                ("LayerRed", 255, 84, 84, 255),
+                ("White", 255, 255, 255, 255),
+                ("Black", 0, 0, 0, 255),
+                ("MidGrey", 188, 188, 188, 255),
+                ("DarkToe", 10, 10, 10, 128),
+            };
+            var handles = specs.Select(s => builder.AddMaterial(s.Name, (s.R, s.G, s.B, s.A))).ToArray();
+            for (int i = 0; i < handles.Length; i++)
+            {
+                double x = i * 10.0;
+                builder.AddFace(
+                    new[] { (x, 0.0, 0.0), (x + 5.0, 0.0, 0.0), (x + 5.0, 5.0, 0.0), (x, 5.0, 0.0) },
+                    material: handles[i]);
+            }
+
+            var skpBytes = builder.ToBytes();
+            var bakedScene = SkpFile.BuildScene(skpBytes);
+            var instancedScene = SkpFile.BuildInstancedScene(skpBytes);
+
+            foreach (var glbBytes in new[] { GlbExport.ToGlb(bakedScene), InstancedGlbExport.ToInstancedGlb(instancedScene) })
+            {
+                var (json, _) = ParseGlb(glbBytes);
+                var factors = json.GetProperty("materials")
+                    .EnumerateArray()
+                    .Select(m => m.GetProperty("pbrMetallicRoughness")
+                        .GetProperty("baseColorFactor")
+                        .EnumerateArray()
+                        .Select(e => e.GetDouble())
+                        .ToArray())
+                    .ToList();
+
+                double[]? FindClose(double[] target) =>
+                    factors.FirstOrDefault(f => target.Select((v, idx) => Math.Abs(f[idx] - v) < 1e-4).All(ok => ok));
+
+                var red = FindClose(new[] { 1.0, SrgbToLinear(84.0 / 255.0), SrgbToLinear(84.0 / 255.0), 1.0 });
+                Assert.NotNull(red);
+                Assert.Equal(1.0, red![0]);
+                Assert.Equal(0.0887, red[1], 4);
+                Assert.Equal(0.0887, red[2], 4);
+                Assert.Equal(1.0, red[3]);
+
+                Assert.Equal(new[] { 1.0, 1.0, 1.0, 1.0 }, FindClose(new[] { 1.0, 1.0, 1.0, 1.0 }));
+                Assert.Equal(new[] { 0.0, 0.0, 0.0, 1.0 }, FindClose(new[] { 0.0, 0.0, 0.0, 1.0 }));
+
+                var mid = FindClose(new[] { SrgbToLinear(188.0 / 255.0), SrgbToLinear(188.0 / 255.0), SrgbToLinear(188.0 / 255.0), 1.0 });
+                Assert.NotNull(mid);
+                Assert.Equal(0.503, mid![0], 3);
+                Assert.Equal(SrgbToLinear(188.0 / 255.0), mid[0], 9);
+
+                var toe = FindClose(new[] { (10.0 / 255.0) / 12.92, (10.0 / 255.0) / 12.92, (10.0 / 255.0) / 12.92, 128.0 / 255.0 });
+                Assert.NotNull(toe);
+                Assert.Equal((10.0 / 255.0) / 12.92, toe![0], 9);
+                Assert.Equal(128.0 / 255.0, toe[3], 6);
+            }
+
+            // Scene GltfMaterials stay sRGB.
+            var sceneFactors = bakedScene.GltfMaterials
+                .Cast<System.Collections.Generic.IDictionary<string, object>>()
+                .Select(m => (double[])((System.Collections.Generic.IDictionary<string, object>)m["pbrMetallicRoughness"])["baseColorFactor"])
+                .ToList();
+            Assert.Contains(sceneFactors, f => f[0] == 1.0 && Math.Abs(f[1] - 84.0 / 255.0) < 1e-6);
+            Assert.Contains(sceneFactors, f => Math.Abs(f[0] - 188.0 / 255.0) < 1e-6);
+
+            // Embedded non-colorized textures write [1, 1, 1, alpha], while scene
+            // GltfMaterials keeps average colours and colorized materials stay tinted (#657).
+            var capillaScene = SkpFile.BuildScene(FixturePath("capilla_quiroz_v17.skp"));
+            var capillaInstanced = SkpFile.BuildInstancedScene(FixturePath("capilla_quiroz_v17.skp"));
+            var sceneTexFactors = capillaScene.GltfMaterials
+                .Cast<System.Collections.Generic.IDictionary<string, object>>()
+                .Select(m => (System.Collections.Generic.IDictionary<string, object>)m["pbrMetallicRoughness"])
+                .Where(p => p.ContainsKey("baseColorTexture"))
+                .Select(p => (double[])p["baseColorFactor"])
+                .ToList();
+            Assert.Contains(sceneTexFactors, f => f[0] < 0.6 && f[2] < 0.2);
+            var expectedWhiteFactors = sceneTexFactors.Select(f => new[] { 1.0, 1.0, 1.0, f[3] }).ToList();
+
+            foreach (var capillaGlb in new[]
+            {
+                GlbExport.ToGlb(capillaScene, new GlbOptions { Textures = true }),
+                InstancedGlbExport.ToInstancedGlb(capillaInstanced, new InstancedGlbOptions { Textures = true }),
+            })
+            {
+                var (capillaJson, _) = ParseGlb(capillaGlb);
+                var actualTexFactors = capillaJson.GetProperty("materials")
+                    .EnumerateArray()
+                    .Select(m => m.GetProperty("pbrMetallicRoughness"))
+                    .Where(p => p.TryGetProperty("baseColorTexture", out _))
+                    .Select(p => p.GetProperty("baseColorFactor").EnumerateArray().Select(e => e.GetDouble()).ToArray())
+                    .ToList();
+                Assert.Equal(expectedWhiteFactors.Count, actualTexFactors.Count);
+                for (int i = 0; i < expectedWhiteFactors.Count; i++)
+                {
+                    for (int c = 0; c < 4; c++)
+                    {
+                        Assert.Equal(expectedWhiteFactors[i][c], actualTexFactors[i][c], 9);
+                    }
+                }
+            }
+
+            // End-to-end model -> scene -> GLB on a real .skp containing one plain and one
+            // colorized material sharing the same RGB (200, 80, 60) and PNG image (#657).
+            var bothPath = CppFixturePath("colorized_and_plain_texture.skp");
+            var bothBaked = SkpFile.BuildScene(bothPath);
+            var bothInstanced = SkpFile.BuildInstancedScene(bothPath);
+            foreach (var rawMats in new[] { bothBaked.GltfMaterials, bothInstanced.GltfMaterials })
+            {
+                var mats = rawMats.Cast<System.Collections.Generic.IDictionary<string, object>>().ToList();
+                Assert.Equal(2, mats.Count);
+                var plainMat = Assert.Single(mats, m => !m.ContainsKey("extras"));
+                var colMat = Assert.Single(mats, m => m.ContainsKey("extras"));
+                var skpExtras = (System.Collections.Generic.IDictionary<string, object>)
+                    ((System.Collections.Generic.IDictionary<string, object>)colMat["extras"])["sketchup"];
+                Assert.Equal(true, skpExtras["colorized"]);
+                Assert.Equal(1, skpExtras["colorize_type"]);
+                foreach (var m in mats)
+                {
+                    var bcf = (double[])((System.Collections.Generic.IDictionary<string, object>)m["pbrMetallicRoughness"])["baseColorFactor"];
+                    Assert.Equal(200.0 / 255.0, bcf[0], 9);
+                    Assert.Equal(80.0 / 255.0, bcf[1], 9);
+                    Assert.Equal(60.0 / 255.0, bcf[2], 9);
+                    Assert.Equal(1.0, bcf[3], 9);
+                }
+            }
+
+            foreach (var withTexGlb in new[]
+            {
+                GlbExport.ToGlb(bothBaked, new GlbOptions { Textures = true }),
+                InstancedGlbExport.ToInstancedGlb(bothInstanced, new InstancedGlbOptions { Textures = true }),
+            })
+            {
+                var (withTexJson, _) = ParseGlb(withTexGlb);
+                Assert.Equal(2, withTexJson.GetProperty("images").GetArrayLength());
+                Assert.Equal(2, withTexJson.GetProperty("textures").GetArrayLength());
+                var mats = withTexJson.GetProperty("materials").EnumerateArray().ToList();
+                Assert.Equal(2, mats.Count);
+                var plainGlb = Assert.Single(mats, m => !m.TryGetProperty("extras", out _));
+                var colGlb = Assert.Single(mats, m => m.TryGetProperty("extras", out _));
+                int plainTexIdx = plainGlb.GetProperty("pbrMetallicRoughness").GetProperty("baseColorTexture").GetProperty("index").GetInt32();
+                int colTexIdx = colGlb.GetProperty("pbrMetallicRoughness").GetProperty("baseColorTexture").GetProperty("index").GetInt32();
+                Assert.InRange(plainTexIdx, 0, 1);
+                Assert.InRange(colTexIdx, 0, 1);
+                Assert.NotEqual(plainTexIdx, colTexIdx);
+                var plainBcf = plainGlb.GetProperty("pbrMetallicRoughness").GetProperty("baseColorFactor").EnumerateArray().Select(e => e.GetDouble()).ToArray();
+                Assert.Equal(new[] { 1.0, 1.0, 1.0, 1.0 }, plainBcf);
+
+                var colExtras = colGlb.GetProperty("extras").GetProperty("sketchup");
+                Assert.True(colExtras.GetProperty("colorized").GetBoolean());
+                Assert.Equal(1, colExtras.GetProperty("colorize_type").GetInt32());
+                var colBcf = colGlb.GetProperty("pbrMetallicRoughness").GetProperty("baseColorFactor").EnumerateArray().Select(e => e.GetDouble()).ToArray();
+                Assert.Equal(new[] { 1.0, 1.0, 1.0, 1.0 }, colBcf);
+            }
+
+            var expectedLinearTint = new[]
+            {
+                SrgbToLinear(200.0 / 255.0),
+                SrgbToLinear(80.0 / 255.0),
+                SrgbToLinear(60.0 / 255.0),
+                1.0,
+            };
+            foreach (var noTexGlb in new[]
+            {
+                GlbExport.ToGlb(bothBaked, new GlbOptions { Textures = false }),
+                InstancedGlbExport.ToInstancedGlb(bothInstanced, new InstancedGlbOptions { Textures = false }),
+            })
+            {
+                var (noTexJson, _) = ParseGlb(noTexGlb);
+                Assert.False(noTexJson.TryGetProperty("textures", out _));
+                var mats = noTexJson.GetProperty("materials").EnumerateArray().ToList();
+                Assert.Equal(2, mats.Count);
+                foreach (var m in mats)
+                {
+                    var pbr = m.GetProperty("pbrMetallicRoughness");
+                    Assert.False(pbr.TryGetProperty("baseColorTexture", out _));
+                    var bcf = pbr.GetProperty("baseColorFactor").EnumerateArray().Select(e => e.GetDouble()).ToArray();
+                    for (int c = 0; c < 4; c++)
+                    {
+                        Assert.Equal(expectedLinearTint[c], bcf[c], 9);
+                    }
+                }
+            }
+        }
+
+        [Fact]
+        public void PreservesMaterialNamesAndSeparatesSameColorMaterialsInScenesAndGlb()
+        {
+            byte[] png1x1 = new byte[]
+            {
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+                0xde, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff,
+                0x00, 0xdc, 0x28, 0x1e, 0x03, 0x06, 0x01, 0x23, 0xe0, 0x4f, 0x0f, 0xcc, 0x00, 0x00, 0x00, 0x00,
+                0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            };
+
+            string dir = Path.Combine(Path.GetTempPath(), "openskp_285_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string pngPath = Path.Combine(dir, "brick.png");
+                File.WriteAllBytes(pngPath, png1x1);
+
+                var b = SkpCreate.NewFile();
+                int coralA = b.AddMaterial("Coral A", (200, 80, 60));
+                int coralB = b.AddMaterial("Coral B", (200, 80, 60));
+                int brickTex = b.AddTextureMaterial("Brick Tex", pngPath);
+                b.AddFace(new[] { (0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0) }, material: coralA);
+                b.AddFace(new[] { (15.0, 0.0, 0.0), (25.0, 0.0, 0.0), (25.0, 10.0, 0.0), (15.0, 10.0, 0.0) }, material: coralB);
+                b.AddFace(new[] { (30.0, 0.0, 0.0), (40.0, 0.0, 0.0), (40.0, 10.0, 0.0), (30.0, 10.0, 0.0) }, material: brickTex);
+                b.AddFace(new[] { (45.0, 0.0, 0.0), (55.0, 0.0, 0.0), (55.0, 10.0, 0.0), (45.0, 10.0, 0.0) });
+
+                byte[] skpBytes = b.ToBytes();
+                var baked = SkpFile.BuildScene(skpBytes);
+                var instanced = SkpFile.BuildInstancedScene(skpBytes);
+
+                foreach (var rawMats in new[] { baked.GltfMaterials, instanced.GltfMaterials })
+                {
+                    var mats = rawMats.Cast<System.Collections.Generic.IDictionary<string, object>>().ToList();
+                    Assert.Equal(5, mats.Count);
+                    var named = mats.Where(m => m.ContainsKey("name")).ToList();
+                    var unnamed = mats.Where(m => !m.ContainsKey("name")).ToList();
+                    Assert.Equal(new[] { "Brick Tex", "Coral A", "Coral B" }, named.Select(m => (string)m["name"]).OrderBy(s => s, StringComparer.Ordinal).ToArray());
+                    Assert.Equal(2, unnamed.Count);
+                    foreach (var solidName in new[] { "Coral A", "Coral B" })
+                    {
+                        var sm = named.Single(m => (string)m["name"] == solidName);
+                        var bcf = (double[])((System.Collections.Generic.IDictionary<string, object>)sm["pbrMetallicRoughness"])["baseColorFactor"];
+                        Assert.Equal(new[] { 200.0 / 255.0, 80.0 / 255.0, 60.0 / 255.0, 1.0 }, bcf);
+                    }
+                    var tm = named.Single(m => (string)m["name"] == "Brick Tex");
+                    var texRef = (System.Collections.Generic.IDictionary<string, object>)
+                        ((System.Collections.Generic.IDictionary<string, object>)tm["pbrMetallicRoughness"])["baseColorTexture"];
+                    Assert.Equal(0, (int)texRef["index"]);
+                }
+
+                foreach (bool embedTex in new[] { false, true })
+                {
+                    foreach (var glbBytes in new[]
+                    {
+                        GlbExport.ToGlb(baked, new GlbOptions { Textures = embedTex }),
+                        InstancedGlbExport.ToInstancedGlb(instanced, new InstancedGlbOptions { Textures = embedTex }),
+                    })
+                    {
+                        var (json, _) = ParseGlb(glbBytes);
+                        var mats = json.GetProperty("materials").EnumerateArray().ToList();
+                        Assert.Equal(5, mats.Count);
+                        var named = mats.Where(m => m.TryGetProperty("name", out _)).ToList();
+                        var unnamed = mats.Where(m => !m.TryGetProperty("name", out _)).ToList();
+                        Assert.Equal(
+                            new[] { "Brick Tex", "Coral A", "Coral B" },
+                            named.Select(m => m.GetProperty("name").GetString()!).OrderBy(s => s, StringComparer.Ordinal).ToArray());
+                        Assert.Equal(2, unnamed.Count);
+                        var tm = named.Single(m => m.GetProperty("name").GetString() == "Brick Tex");
+                        var pbr = tm.GetProperty("pbrMetallicRoughness");
+                        Assert.Equal(embedTex, pbr.TryGetProperty("baseColorTexture", out _));
+                        var used = new System.Collections.Generic.HashSet<int>();
+                        foreach (var mesh in json.GetProperty("meshes").EnumerateArray())
+                        {
+                            foreach (var prim in mesh.GetProperty("primitives").EnumerateArray())
+                            {
+                                used.Add(prim.GetProperty("material").GetInt32());
+                            }
+                        }
+                        Assert.Equal(5, used.Count);
+                    }
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            }
         }
 
         private static (JsonElement Json, byte[] Binary) ParseGlb(byte[] bytes)

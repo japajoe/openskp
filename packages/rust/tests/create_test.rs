@@ -526,16 +526,16 @@ fn texture_positioning_validation() {
 }
 
 #[test]
-fn strings_over_254_utf16_units_are_rejected() {
-    let mut b = create();
-    assert!(b.add_material(&"x".repeat(255), [1, 2, 3], None).is_err());
-    let mut b = create();
-    assert!(b.add_material(&"x".repeat(254), [1, 2, 3], None).is_ok());
-    // An astral character is 2 UTF-16 code units.
-    let mut b = create();
-    assert!(b
-        .add_material(&"\u{1F600}".repeat(128), [1, 2, 3], None)
-        .is_err());
+fn strings_over_254_utf16_units_are_accepted() {
+    for s in [
+        "x".repeat(254),
+        "x".repeat(255),
+        "\u{1F600}".repeat(128),
+        "x".repeat(65_535),
+    ] {
+        let mut b = create();
+        assert!(b.add_material(&s, [1, 2, 3], None).is_ok());
+    }
 }
 
 #[test]
@@ -570,8 +570,10 @@ fn attribute_values_convert_from_plain_types() {
 #[test]
 fn builder_default_matches_create() {
     let mut b = SkpBuilder::default();
+    b.use_deterministic_ids(1_700_000_000);
     b.add_face(&square(), &FaceOptions::default()).unwrap();
     let mut c = create();
+    c.use_deterministic_ids(1_700_000_000);
     c.add_face(&square(), &FaceOptions::default()).unwrap();
     assert_eq!(b.to_bytes().unwrap(), c.to_bytes().unwrap());
 }

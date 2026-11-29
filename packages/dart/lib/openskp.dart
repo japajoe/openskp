@@ -3,23 +3,34 @@
 library openskp;
 
 export 'src/model.dart';
+export 'src/curves.dart' show LooseEdgeRun, CurveArc, looseEdgeRuns;
 export 'src/parser.dart' show SkpFile;
-export 'src/scene.dart' show Scene, InstanceNode, MeshMetadata, GlbPrimitive;
+export 'src/scene.dart' show Scene, InstanceNode, MeshMetadata, GlbPrimitive, CurveSetMetadata;
 export 'src/instanced_scene.dart'
-    show InstancedScene, InstancedNode, InstancedMeshResource, LocalPrimitive, SceneBounds;
+    show
+        InstancedScene,
+        InstancedNode,
+        InstancedMeshResource,
+        InstancedCurveResource,
+        LocalPrimitive,
+        LocalCurve,
+        SceneBounds;
 export 'src/glb.dart' show toGlb, exportGlb;
+export 'src/glb_textures.dart' show SkpImageCodec;
 export 'src/instanced_glb.dart' show toInstancedGlb, exportInstancedGlb;
 export 'src/json_export.dart' show toJson;
 export 'src/obj_export.dart' show toObj, toMtl, exportObj;
 export 'src/stl_export.dart' show toStlAscii, toStlBinary, exportStl;
 export 'src/ply_export.dart' show toPlyAscii, toPlyBinary, exportPly;
 export 'src/dxf_export.dart' show toDxf, exportDxf, metresToInches;
-export 'src/ifc_export.dart' show toIfc, exportIfc, generateIfcGuid, classifyElement;
+export 'src/ifc_export.dart'
+    show toIfc, exportIfc, generateIfcGuid, classifyElement, metresToMm, stepText;
 export 'src/errors.dart' show SkpParseException;
 export 'src/observability.dart' show SkpLogLevel, ParseProgress, ParseOptions;
 export 'src/create.dart'
     show
         create,
+        DocumentOptions,
         SkpBuilder,
         ComponentDefinitionBuilder,
         GeometryHost,

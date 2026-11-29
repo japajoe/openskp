@@ -17,16 +17,10 @@
 //! Coordinates are in **inches**, SketchUp's native internal unit. Every file opens to the
 //! standard "Iso" view (parallel projection, from the (1, -1, 1) octant).
 //!
-//! **The blank scaffold, and why it's there.** Every legacy `.skp` carries a header/material-
-//! manager/style-and-font-manager region that is only understood well enough to preserve it
-//! byte-for-byte and renumber the few internal references that shift when geometry is inserted.
-//! So rather than synthesize it, new files are built by splicing genuinely-written records into
-//! a bundled minimal empty document (see `scaffold_blank_v17`). Those template bytes came from
-//! Trimble's own SDK (`SUModelCreate` + a bare save) - SketchUp's built-in empty-document
-//! boilerplate (default style, Layer0, system font references), the same bytes any new
-//! SketchUp document contains. Everything else - the entity encoding, the object-graph protocol,
-//! the flag bytes real SketchUp silently requires, the tail renumbering - is independently
-//! reverse-engineered.
+//! **Empty-document construction.** `blank_document::build_blank_v17` synthesizes the entire
+//! classic v17 empty document field by field in Rust and returns both the serialized bytes and the
+//! named offsets and MFC store-map slots where this module splices new records and renumbers
+//! downstream object references. No SketchUp-written file or byte blob is bundled.
 //!
 //! ```no_run
 //! use openskp::create::{create, FaceOptions};
@@ -41,8 +35,8 @@
 //! ```
 
 mod archive;
+pub(crate) mod blank_document;
 mod geometry;
-mod scaffold_blank_v17;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -52,16 +46,62 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use archive::{
-    detect_image_subtype, shift_ref, write_u32_at, ArcCurveParams, ArchiveWriter,
+    archive_uuid, detect_image_subtype, shift_ref, write_u32_at, ArcCurveParams, ArchiveWriter,
     AttributeDictList, EdgeFlags, FaceSpec, IdSource, Placement, PutLe, TextureSource, Topology,
+};
+use blank_document::uuid_to_bytes_le;
+#[doc(hidden)]
+pub use blank_document::{
+    build_blank_v17, pack_camera_body, BlankDocument, CameraBodyParams, SCAFFOLD_SHA256,
+    VERSION_MAP_V17,
 };
 use geometry::{
     arc_points, circle_basis, circle_points, is_coplanar, newell_plane, normalize3,
     plane_from_polygon, resolve_matrix3x3,
 };
-use scaffold_blank_v17 as scaffold;
+
+pub(super) fn blank_doc() -> &'static BlankDocument {
+    static DOC: OnceLock<BlankDocument> = OnceLock::new();
+    DOC.get_or_init(build_blank_v17)
+}
+
+struct IsoOverrides {
+    camera_prefix_offset: usize,
+    camera_prefix_patch: Vec<u8>,
+    saved_style_guid: [u8; 16],
+    working_style_guid_prefix: [u8; 15],
+}
+
+fn iso_overrides() -> &'static IsoOverrides {
+    static ISO: OnceLock<IsoOverrides> = OnceLock::new();
+    ISO.get_or_init(|| {
+        let doc = blank_doc();
+        let body = pack_camera_body(&CameraBodyParams {
+            eye: [100.0, -100.0, 100.0],
+            target: [0.0, 0.0, 0.0],
+            up: [-0.4082482904638631, 0.4082482904638631, 0.8164965809277261],
+            clip_near: 1.0,
+            clip_far: 1000.0,
+            perspective: false,
+            fov: 30.0,
+            ortho_height: 92.82032302755093,
+            ..CameraBodyParams::default()
+        });
+        let saved = uuid_to_bytes_le("6169a8d0-443c-472d-99a4-667d1adfa836");
+        let working_full = uuid_to_bytes_le("44c8534e-0277-4692-bba9-5827bba7e261");
+        let mut working_prefix = [0u8; 15];
+        working_prefix.copy_from_slice(&working_full[..15]);
+        IsoOverrides {
+            camera_prefix_offset: doc.camera_body_offset + 6,
+            camera_prefix_patch: body[6..104].to_vec(),
+            saved_style_guid: saved,
+            working_style_guid_prefix: working_prefix,
+        }
+    })
+}
 
 /// A 3D point (x, y, z) in inches.
 pub type Point3 = [f64; 3];
@@ -187,6 +227,9 @@ pub struct DocumentOptions {
     /// Native style item ids and scalar values (colours are packed ABGR u32 values). Only items
     /// present in the bundled legacy style are updated; newer items are ignored.
     pub style_items: BTreeMap<i32, f64>,
+    /// The model's own scale-grip suppression mask (see
+    /// [`DefinitionOptions::no_scale_mask`]), used when the file is placed as a component.
+    pub no_scale_mask: u32,
 }
 
 impl Default for DocumentOptions {
@@ -195,6 +238,7 @@ impl Default for DocumentOptions {
             length_unit: 0,
             length_precision: 3,
             style_items: BTreeMap::new(),
+            no_scale_mask: 0,
         }
     }
 }
@@ -209,10 +253,15 @@ fn style_u32(v: f64) -> u32 {
     v as i64 as u32
 }
 
-/// Patches the scaffold's style item table at `pos` (one of the two: working and saved style).
-/// Patched before archive references are widened, so every offset still refers to the scaffold.
-fn patch_style_items(tail: &mut [u8], mut pos: usize, options: &DocumentOptions) {
-    for _ in 0..56 {
+/// Patches the blank document's style item table at `pos` (saved or working style).
+/// Patched before archive references are widened, so every offset still refers to the blank tail.
+fn patch_style_items(
+    tail: &mut [u8],
+    mut pos: usize,
+    item_count: usize,
+    options: &DocumentOptions,
+) {
+    for _ in 0..item_count {
         let id = read_u32_le(tail, pos) as i32;
         let valid = read_u32_le(tail, pos + 4) != 0;
         pos += 8;
@@ -239,62 +288,21 @@ fn patch_style_items(tail: &mut [u8], mut pos: usize, options: &DocumentOptions)
     }
 }
 
-/// Current rendering options, also stored outside the style manager. These scaffold offsets
-/// were cross-checked (upstream) by changing one option at a time with the SketchUp 2026 C API,
-/// saving as v17, and reading the result with that API: (style item id, offset, is boolean).
-const RENDERING_OPTION_FIELDS: [(i32, usize, bool); 41] = [
-    (1000, 3173, false),
-    (1001, 3279, false),
-    (1002, 3197, false),
-    (1004, 3201, true),
-    (1005, 3202, false),
-    (1006, 3206, true),
-    (1007, 3207, false),
-    (1008, 3211, true),
-    (1009, 3212, false),
-    (1010, 3216, true),
-    (1011, 3217, false),
-    (1012, 3172, true),
-    (1014, 3181, false),
-    (1015, 3353, true),
-    (2001, 3166, false),
-    (2002, 3227, false),
-    (2003, 3231, false),
-    (2004, 3170, true),
-    (2005, 3171, true),
-    (2006, 3326, false),
-    (2007, 3196, true),
-    (4000, 3177, false),
-    (4001, 3287, false),
-    (4002, 3299, true),
-    (4003, 3295, false),
-    (4004, 3300, true),
-    (4005, 3302, false),
-    (4006, 3301, true),
-    (4007, 3291, false),
-    (5000, 3344, true),
-    (7000, 3185, false),
-    (7001, 3340, false),
-    (7002, 3189, false),
-    (7003, 3306, false),
-    (7004, 3310, false),
-    (7005, 3314, false),
-    (7008, 3283, true),
-    (7010, 3222, true),
-    (7011, 3195, true),
-    (7012, 3286, true),
-    (7014, 3318, false),
-];
-
-/// Applies `options` to the scaffold prefix: the native named UnitsOptions and the current
-/// rendering options, at fixed offsets in the immutable v17 scaffold.
-fn patch_document_prefix(prefix: &mut [u8], options: &DocumentOptions) {
-    write_u32_at(prefix, 2327, options.length_precision as u32);
-    write_u32_at(prefix, 2360, 0); // LengthFormat: decimal
-    write_u32_at(prefix, 2389, options.length_unit as u32);
-    write_u32_at(prefix, 2689, options.length_unit as u32); // AreaUnit
-    write_u32_at(prefix, 2718, options.length_unit as u32); // VolumeUnit
-    for (id, offset, boolean) in RENDERING_OPTION_FIELDS {
+/// Applies `options` to the blank document prefix using the offsets recorded by `build_blank_v17`.
+fn patch_document_prefix(prefix: &mut [u8], doc: &BlankDocument, options: &DocumentOptions) {
+    // the root CComponentBehavior's scale mask
+    write_u32_at(prefix, doc.no_scale_mask_offset, options.no_scale_mask);
+    let u = &doc.unit_option_offsets;
+    write_u32_at(
+        prefix,
+        u["LengthPrecision"],
+        options.length_precision as u32,
+    );
+    write_u32_at(prefix, u["LengthFormat"], 0); // LengthFormat: decimal
+    write_u32_at(prefix, u["LengthUnit"], options.length_unit as u32);
+    write_u32_at(prefix, u["AreaUnit"], options.length_unit as u32);
+    write_u32_at(prefix, u["VolumeUnit"], options.length_unit as u32);
+    for &(id, offset, boolean) in &doc.rendering_option_fields {
         let Some(&v) = options.style_items.get(&id) else {
             continue;
         };
@@ -314,6 +322,41 @@ pub struct GuideOptions {
     pub layer: Option<i32>,
     /// Hides the guide itself (SketchUp's "Hide" on this specific guide).
     pub hidden: bool,
+}
+
+/// Drawing properties for linear dimensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DimensionOptions {
+    /// Layer handle (from `add_layer`); `None` = Layer0.
+    pub layer: Option<i32>,
+    pub hidden: bool,
+}
+
+/// Text placement and drawing properties; point/leader are in owner-local inches.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextOptions {
+    pub layer: Option<i32>,
+    pub hidden: bool,
+    /// Zero with no screen position writes model text with a hidden leader (native type 2).
+    pub leader_type: i32,
+    pub arrow_type: i32,
+    /// Normalized screen fractions for screen text; overrides the leader type.
+    pub screen_position: Option<[f64; 2]>,
+    /// Hide the leader without turning owner-local text into screen text.
+    pub display_leader: bool,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self {
+            layer: None,
+            hidden: false,
+            leader_type: 2,
+            arrow_type: 3,
+            screen_position: None,
+            display_leader: true,
+        }
+    }
 }
 
 /// Options for `add_face`.
@@ -339,6 +382,9 @@ pub struct FaceOptions {
     /// Custom metadata, written under a dictionary named `attribute_dict_name`.
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
+    /// Ordered sequence of `(dict_name, entries)` attribute dictionaries (mutually exclusive with
+    /// `attributes`).
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
     /// Fan-triangulate a non-coplanar polygon from `points[0]` into real triangles instead of
     /// failing. Already-planar input is still written as one face. Not compatible with
     /// `front_uv`/`back_uv`; ignored when `holes` is non-empty.
@@ -361,6 +407,7 @@ impl Default for FaceOptions {
             back_uv: None,
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
             auto_triangulate: false,
             holes: Vec::new(),
         }
@@ -376,12 +423,12 @@ pub struct CircleOptions {
     pub layer: Option<i32>,
     pub back_material: Option<i32>,
     pub hidden: bool,
-    /// Explicit texture positioning. Unlike `FaceOptions`, these pins are NOT scaled by the
-    /// material's applied size (matching the C++ writer).
+    /// Explicit texture positioning, scaled by the material's applied size like `FaceOptions`.
     pub front_uv: Option<UvCorrespondence>,
     pub back_uv: Option<UvCorrespondence>,
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
 }
 
 impl Default for CircleOptions {
@@ -396,6 +443,7 @@ impl Default for CircleOptions {
             back_uv: None,
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
         }
     }
 }
@@ -437,6 +485,12 @@ pub struct DefinitionOptions {
     /// Custom metadata on the definition itself, under `attribute_dict_name`.
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
+    /// Canonical UUID: 32 hex digits or 8-4-4-4-12, case-insensitive. Empty creates a new identity.
+    pub guid: String,
+    /// SketchUp's native scale-grip suppression mask: bits 0-6 hide the X, Y, Z, XZ, YZ, XY and
+    /// XYZ scale handles of the definition's instances. Unknown bits are written as given.
+    pub no_scale_mask: u32,
 }
 
 impl Default for DefinitionOptions {
@@ -444,6 +498,9 @@ impl Default for DefinitionOptions {
         DefinitionOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
+            guid: String::new(),
+            no_scale_mask: 0,
         }
     }
 }
@@ -475,6 +532,7 @@ pub struct InstanceOptions {
     /// Custom metadata on this placement (not its definition), under `attribute_dict_name`.
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
     /// Hides this placement; its contents still exist in the file.
     pub hidden: bool,
 }
@@ -490,6 +548,7 @@ impl Default for InstanceOptions {
             layer: None,
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
             hidden: false,
         }
     }
@@ -509,6 +568,7 @@ pub struct GroupOptions {
     /// (openskp#261).
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
     pub hidden: bool,
 }
 
@@ -523,6 +583,7 @@ impl Default for GroupOptions {
             layer: None,
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
             hidden: false,
         }
     }
@@ -540,6 +601,7 @@ pub struct GroupInstanceOptions {
     pub layer: Option<i32>,
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
     pub hidden: bool,
 }
 
@@ -554,13 +616,24 @@ impl Default for GroupInstanceOptions {
             layer: None,
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
             hidden: false,
         }
     }
 }
 
+/// Options for [`SkpBuilder::add_texture_material_with_options`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextureMaterialOptions {
+    pub applied_height: Option<f64>,
+    pub applied_width: Option<f64>,
+    pub opacity: Option<f64>,
+    /// Stored `CTexture` path; `None` keeps `image_path`.
+    pub filename: Option<String>,
+}
+
 /// Options for [`SkpBuilder::add_image`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImageOptions {
     pub translation: Point3,
     /// Rotation/scale (identity if unset). At most one of `matrix3x3`/`rotation`.
@@ -568,6 +641,8 @@ pub struct ImageOptions {
     pub rotation: Option<Rotation>,
     pub layer: Option<i32>,
     pub hidden: bool,
+    /// Stored `CTexture` path; `None` keeps `image_path`.
+    pub filename: Option<String>,
 }
 
 /// A reference to a component/group definition of one [`SkpBuilder`], used to place it
@@ -593,6 +668,8 @@ struct GroupPlacement {
 struct DefinitionState {
     slot: i32,
     name: String,
+    guid: Option<[u8; 16]>,
+    no_scale_mask: u32,
     count_patch_pos: usize,
     topology: Topology,
     new_entity_count: i32,
@@ -653,6 +730,7 @@ pub struct SkpBuilder {
     face_count: i32,
     /// Display units and style values from `set_document_options`, applied in `to_bytes`.
     document_options: Option<DocumentOptions>,
+    model_guid: Option<[u8; 16]>,
 }
 
 impl Default for SkpBuilder {
@@ -666,12 +744,20 @@ pub fn create() -> SkpBuilder {
     SkpBuilder::new()
 }
 
-fn single_dict(name: &str, attributes: &AttributeDict) -> AttributeDictList {
-    if attributes.is_empty() {
-        Vec::new()
-    } else {
-        vec![(name.to_owned(), attributes.clone())]
+fn resolve_attribute_dicts(
+    attributes: &AttributeDict,
+    name: &str,
+    attribute_dicts: &[(String, AttributeDict)],
+) -> Result<AttributeDictList, SkpWriteError> {
+    if !attributes.is_empty() && !attribute_dicts.is_empty() {
+        return Err(SkpWriteError::new(
+            "pass either attributes/attribute_dict_name or attribute_dicts, not both",
+        ));
     }
+    if !attributes.is_empty() {
+        return Ok(vec![(name.to_owned(), attributes.clone())]);
+    }
+    Ok(attribute_dicts.to_vec())
 }
 
 fn check_segments(num_segments: u32) -> Result<(), SkpWriteError> {
@@ -778,7 +864,11 @@ fn add_face_to(
     for hole in options.holes.iter() {
         check_finite_points(hole, "hole")?;
     }
-    let dicts = single_dict(&options.attribute_dict_name, &options.attributes);
+    let dicts = resolve_attribute_dicts(
+        &options.attributes,
+        &options.attribute_dict_name,
+        &options.attribute_dicts,
+    )?;
     let front_uv = scale_pins(
         options.front_uv.as_deref(),
         applied_sizes,
@@ -811,6 +901,7 @@ fn add_face_to(
 fn add_circle_to(
     writer: &mut ArchiveWriter,
     topo: &mut Topology,
+    applied_sizes: &HashMap<i32, (f64, f64)>,
     center: Point3,
     normal: Point3,
     radius: f64,
@@ -834,15 +925,29 @@ fn add_circle_to(
         num_segments: options.num_segments,
     };
     let points = circle_points(center, radius, options.num_segments, u, w);
-    let dicts = single_dict(&options.attribute_dict_name, &options.attributes);
+    let dicts = resolve_attribute_dicts(
+        &options.attributes,
+        &options.attribute_dict_name,
+        &options.attribute_dicts,
+    )?;
+    let front_uv = scale_pins(
+        options.front_uv.as_deref(),
+        applied_sizes,
+        options.material.unwrap_or(0),
+    );
+    let back_uv = scale_pins(
+        options.back_uv.as_deref(),
+        applied_sizes,
+        options.back_material.unwrap_or(0),
+    );
     let spec = FaceSpec {
         material: options.material.unwrap_or(0),
         layer: options.layer.unwrap_or(0),
         back_material: options.back_material.unwrap_or(0),
         hidden: options.hidden,
         edges: EdgeFlags::default(),
-        front_uv: options.front_uv.as_deref(),
-        back_uv: options.back_uv.as_deref(),
+        front_uv: front_uv.as_deref(),
+        back_uv: back_uv.as_deref(),
         attribute_dicts: &dicts,
         curve: Some(&params),
         holes: &[],
@@ -924,15 +1029,18 @@ fn add_polyline_to(
 impl SkpBuilder {
     /// An empty builder. See also [`create`].
     pub fn new() -> Self {
+        let doc = blank_doc();
+        let mut ids = IdSource::Random;
+        let model_guid = Some(archive_uuid("", &mut ids).expect("empty guid is valid"));
         SkpBuilder {
             id: NEXT_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
             materials_by_name: BTreeMap::new(),
             layers_by_name: BTreeMap::new(),
-            ids: IdSource::Random,
+            ids,
             material_writer: ArchiveWriter::new(
-                scaffold::BASE,
+                doc.material_base_slot,
                 HashMap::new(),
-                scaffold::FIRST_NEW_PID,
+                doc.next_pid,
             ),
             material_count: 0,
             applied_sizes: HashMap::new(),
@@ -950,6 +1058,7 @@ impl SkpBuilder {
             new_entity_count: 0,
             face_count: 0,
             document_options: None,
+            model_guid,
         }
     }
 
@@ -969,6 +1078,14 @@ impl SkpBuilder {
     #[doc(hidden)]
     pub fn use_deterministic_ids(&mut self, timestamp: u32) {
         self.ids = IdSource::Deterministic { next: 0, timestamp };
+        self.model_guid = None;
+    }
+
+    /// Set the file/model UUID (also its identity when imported as a component). Accepts 32 hex
+    /// digits or 8-4-4-4-12, case-insensitive; empty generates a new UUID.
+    pub fn set_guid(&mut self, guid: &str) -> Result<(), SkpWriteError> {
+        self.model_guid = Some(archive_uuid(guid, &mut self.ids)?);
+        Ok(())
     }
 
     /// Set decimal display units and basic working/saved style values, without scaling geometry.
@@ -1042,12 +1159,16 @@ impl SkpBuilder {
     }
 
     fn material_shift(&self) -> i32 {
-        self.material_writer.next_slot - scaffold::BASE
+        self.material_writer.next_slot - blank_doc().material_base_slot
     }
 
     fn material_shifted_class_slot(&self) -> HashMap<&'static str, i32> {
-        // CLayer is the scaffold's only pre-declared class that new sections reuse.
-        HashMap::from([("CLayer", scaffold::BASE + self.material_shift())])
+        let shift = self.material_shift();
+        blank_doc()
+            .scaffold_class_slot
+            .iter()
+            .map(|(&cls, &slot)| (cls, slot + shift))
+            .collect()
     }
 
     fn layer_shift(&self) -> i32 {
@@ -1106,7 +1227,7 @@ impl SkpBuilder {
                 self.definitions[open].name
             )));
         }
-        let start = scaffold::SCAFFOLD_NEXT_SLOT
+        let start = blank_doc().scaffold_next_slot
             + self.material_shift()
             + self.layer_shift()
             + self.definition_shift();
@@ -1179,6 +1300,26 @@ impl SkpBuilder {
         applied_width: Option<f64>,
         opacity: Option<f64>,
     ) -> Result<i32, SkpWriteError> {
+        self.add_texture_material_with_options(
+            name,
+            image_path,
+            &TextureMaterialOptions {
+                applied_height,
+                applied_width,
+                opacity,
+                filename: None,
+            },
+        )
+    }
+
+    /// Register an image-textured material with full [`TextureMaterialOptions`] (including an
+    /// optional stored `filename` overriding `image_path`).
+    pub fn add_texture_material_with_options(
+        &mut self,
+        name: &str,
+        image_path: impl AsRef<Path>,
+        options: &TextureMaterialOptions,
+    ) -> Result<i32, SkpWriteError> {
         self.check_material_order("add_texture_material")?;
         if let Some(&slot) = self.materials_by_name.get(name) {
             return Ok(slot);
@@ -1188,22 +1329,26 @@ impl SkpBuilder {
         let bytes = fs::read(path).map_err(|e| {
             SkpWriteError::new(format!("cannot open texture image file: {path_str}: {e}"))
         })?;
+        let stored_path = options.filename.as_deref().unwrap_or(&path_str);
         let image = TextureSource {
             bytes: &bytes,
-            path: &path_str,
+            path: stored_path,
             subtype: detect_image_subtype(&bytes)?,
         };
         let slot = self.material_writer.write_textured_material(
             name,
             &image,
-            applied_height,
-            applied_width,
-            opacity,
+            options.applied_height,
+            options.applied_width,
+            options.opacity,
         )?;
         self.materials_by_name.insert(name.to_owned(), slot);
         self.applied_sizes.insert(
             slot,
-            (applied_width.unwrap_or(1.0), applied_height.unwrap_or(1.0)),
+            (
+                options.applied_width.unwrap_or(1.0),
+                options.applied_height.unwrap_or(1.0),
+            ),
         );
         self.material_count += 1;
         Ok(slot)
@@ -1226,7 +1371,7 @@ impl SkpBuilder {
             return Ok(slot);
         }
         if self.layer_writer.is_none() {
-            self.layer_writer_start = scaffold::LAYER_WRITER_BASE + self.material_shift();
+            self.layer_writer_start = blank_doc().layer_writer_base_slot + self.material_shift();
             self.layer_writer = Some(ArchiveWriter::new(
                 self.layer_writer_start,
                 self.material_shifted_class_slot(),
@@ -1263,7 +1408,7 @@ impl SkpBuilder {
         }
         if self.definition_writer.is_none() {
             self.definition_writer_start =
-                scaffold::SCAFFOLD_NEXT_SLOT + self.material_shift() + self.layer_shift();
+                blank_doc().scaffold_next_slot + self.material_shift() + self.layer_shift();
             let next_pid = self
                 .layer_writer
                 .as_ref()
@@ -1284,11 +1429,15 @@ impl SkpBuilder {
         &mut self,
         (slot, count_patch_pos): (i32, usize),
         name: String,
+        guid: Option<[u8; 16]>,
+        no_scale_mask: u32,
         group_placement: Option<GroupPlacement>,
     ) -> ComponentDefinitionBuilder<'_> {
         self.definitions.push(DefinitionState {
             slot,
             name,
+            guid,
+            no_scale_mask,
             count_patch_pos,
             topology: Topology::default(),
             new_entity_count: 0,
@@ -1309,9 +1458,18 @@ impl SkpBuilder {
         name: &str,
         options: &DefinitionOptions,
     ) -> Result<ComponentDefinitionBuilder<'_>, SkpWriteError> {
-        let dicts = single_dict(&options.attribute_dict_name, &options.attributes);
+        let guid = if !options.guid.is_empty() || matches!(self.ids, IdSource::Random) {
+            Some(archive_uuid(&options.guid, &mut self.ids)?)
+        } else {
+            None
+        };
+        let dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         let header = self.begin_definition_header("add_component_definition", &dicts)?;
-        Ok(self.push_definition(header, name.to_owned(), None))
+        Ok(self.push_definition(header, name.to_owned(), guid, options.no_scale_mask, None))
     }
 
     /// Start a group: add its geometry through the returned builder; `close()` places it at
@@ -1324,17 +1482,22 @@ impl SkpBuilder {
         self.check_material_handle(options.material, "material")?;
         self.check_layer_handle(options.layer)?;
         let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
+        let attribute_dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         let header = self.begin_definition_header("add_group", &[])?;
         let placement = GroupPlacement {
             translation: options.translation,
             matrix3x3,
             material: options.material.unwrap_or(0),
             layer: options.layer.unwrap_or(0),
-            attribute_dicts: single_dict(&options.attribute_dict_name, &options.attributes),
+            attribute_dicts,
             hidden: options.hidden,
         };
         let name = options.name.clone().unwrap_or_else(|| "Group".to_owned());
-        Ok(self.push_definition(header, name, Some(placement)))
+        Ok(self.push_definition(header, name, None, 0, Some(placement)))
     }
 
     /// Reopen the builder of one of this builder's definitions (e.g. to `close()` it later).
@@ -1362,8 +1525,12 @@ impl SkpBuilder {
             )));
         }
         let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
+        let dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         self.ensure_geometry_writer()?;
-        let dicts = single_dict(&options.attribute_dict_name, &options.attributes);
         let def = &self.definitions[index];
         let placement = Placement {
             definition_slot: def.slot,
@@ -1401,7 +1568,14 @@ impl SkpBuilder {
     ) -> Result<(), SkpWriteError> {
         self.check_layer_handle(options.layer)?;
         let material_name = format!("__openskp_image_{}", self.material_count);
-        let mat = self.add_texture_material(&material_name, image_path, None, None, None)?;
+        let mat = self.add_texture_material_with_options(
+            &material_name,
+            image_path,
+            &TextureMaterialOptions {
+                filename: options.filename.clone(),
+                ..Default::default()
+            },
+        )?;
         let definition_name = format!("Image{}", self.definition_count);
         let image_def = {
             let mut def =
@@ -1458,6 +1632,11 @@ impl SkpBuilder {
         if points.len() < 3 {
             return Err(SkpWriteError::new("a face needs at least 3 points"));
         }
+        resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         self.new_entity_count += add_face_to(
@@ -1483,11 +1662,17 @@ impl SkpBuilder {
         self.check_material_handle(options.material, "material")?;
         self.check_material_handle(options.back_material, "back_material")?;
         self.check_layer_handle(options.layer)?;
+        resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         self.new_entity_count += add_circle_to(
             writer,
             &mut self.root_topology,
+            &self.applied_sizes,
             center,
             normal,
             radius,
@@ -1548,14 +1733,10 @@ impl SkpBuilder {
         p2: Point3,
         offset: f64,
     ) -> Result<(), SkpWriteError> {
-        check_finite_point(p1, "dimension point")?;
-        check_finite_point(p2, "dimension point")?;
-        if !offset.is_finite() {
-            return Err(SkpWriteError::new("dimension offset must be finite"));
-        }
+        ArchiveWriter::prepare_dimension(p1, p2, offset, None)?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
-        writer.write_dimension(p1, p2, offset, None)?;
+        writer.write_dimension(p1, p2, offset, None, &DimensionOptions::default())?;
         self.new_entity_count += 1;
         self.face_count += 1;
         Ok(())
@@ -1571,9 +1752,22 @@ impl SkpBuilder {
         p2: Point3,
         offset_vector: Point3,
     ) -> Result<(), SkpWriteError> {
+        self.add_dimension_with_options(p1, p2, offset_vector, &DimensionOptions::default())
+    }
+
+    /// Add a linear dimension placed by an offset vector, with optional tag and hidden state.
+    pub fn add_dimension_with_options(
+        &mut self,
+        p1: Point3,
+        p2: Point3,
+        offset_vector: Point3,
+        options: &DimensionOptions,
+    ) -> Result<(), SkpWriteError> {
+        self.check_layer_handle(options.layer)?;
+        ArchiveWriter::prepare_dimension(p1, p2, 0.0, Some(offset_vector))?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
-        writer.write_dimension(p1, p2, 0.0, Some(offset_vector))?;
+        writer.write_dimension(p1, p2, 0.0, Some(offset_vector), options)?;
         self.new_entity_count += 1;
         self.face_count += 1;
         Ok(())
@@ -1587,11 +1781,22 @@ impl SkpBuilder {
         point: Point3,
         leader: Point3,
     ) -> Result<(), SkpWriteError> {
-        check_finite_point(point, "text point")?;
-        check_finite_point(leader, "text leader")?;
+        self.add_text_with_options(text, point, leader, &TextOptions::default())
+    }
+
+    /// Add leader or screen text with explicit placement and drawing options.
+    pub fn add_text_with_options(
+        &mut self,
+        text: &str,
+        point: Point3,
+        leader: Point3,
+        options: &TextOptions,
+    ) -> Result<(), SkpWriteError> {
+        self.check_layer_handle(options.layer)?;
+        ArchiveWriter::prepare_text(text, point, leader, options)?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
-        writer.write_text(text, point, leader)?;
+        writer.write_text(text, point, leader, options)?;
         self.new_entity_count += 1;
         self.face_count += 1;
         Ok(())
@@ -1616,6 +1821,7 @@ impl SkpBuilder {
             check_finite_point(d, "construction line direction")?;
         }
         self.check_layer_handle(options.layer)?;
+        ArchiveWriter::resolve_construction_line(point, point2, direction)?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         writer.write_construction_line(point, point2, direction, options)?;
@@ -1671,36 +1877,40 @@ impl SkpBuilder {
         }
         let geometry = self.geometry_writer.as_ref().expect("root geometry exists");
 
+        let doc = blank_doc();
+        let iso_cfg = iso_overrides();
         let mshift = self.material_shift();
         let lshift = self.layer_shift();
         let dshift = self.definition_shift();
         let geometry_shift =
-            geometry.next_slot - (scaffold::SCAFFOLD_NEXT_SLOT + mshift + lshift + dshift);
-        let data: &[u8] = scaffold::SCAFFOLD_BLANK_V17;
+            geometry.next_slot - (doc.scaffold_next_slot + mshift + lshift + dshift);
+        let data: &[u8] = &doc.data;
 
         let mut out =
             Vec::with_capacity(data.len() + self.material_writer.buf.len() + geometry.buf.len());
-        out.extend_from_slice(&data[..scaffold::MATERIAL_INSERT_POS - 4]);
-        if let Some(options) = &self.document_options {
-            patch_document_prefix(&mut out, options);
+        out.extend_from_slice(&data[..doc.material_count_pos]);
+        if let Some(guid) = &self.model_guid {
+            out[doc.model_guid_offset..doc.model_guid_offset + 16].copy_from_slice(guid);
         }
-        let pid_at = scaffold::PID_COUNTER_POS;
+        if let Some(options) = &self.document_options {
+            patch_document_prefix(&mut out, doc, options);
+        }
+        let pid_at = doc.pid_counter_offset;
         out[pid_at..pid_at + 8].copy_from_slice(&geometry.next_pid.to_le_bytes());
-        let iso = scaffold::ISO_CAMERA_PREFIX_OFFSET;
-        out[iso..iso + scaffold::ISO_CAMERA_PREFIX_PATCH.len()]
-            .copy_from_slice(&scaffold::ISO_CAMERA_PREFIX_PATCH);
+        let iso = iso_cfg.camera_prefix_offset;
+        out[iso..iso + iso_cfg.camera_prefix_patch.len()]
+            .copy_from_slice(&iso_cfg.camera_prefix_patch);
         out.put_u32(self.material_count as u32);
         out.extend_from_slice(&self.material_writer.buf);
 
         // material_insert_pos..layer_insert_pos: Layer0 plus the layer-count field; only the
         // count changes.
-        let layer_count_pos =
-            out.len() + (scaffold::LAYER_COUNT_POS - scaffold::MATERIAL_INSERT_POS);
-        out.extend_from_slice(&data[scaffold::MATERIAL_INSERT_POS..scaffold::LAYER_INSERT_POS]);
+        let layer_count_pos = out.len() + (doc.layer_count_pos - doc.material_insert_pos);
+        out.extend_from_slice(&data[doc.material_insert_pos..doc.layer_insert_pos]);
         write_u32_at(
             &mut out,
             layer_count_pos,
-            (scaffold::ORIG_LAYER_COUNT + self.layer_count) as u32,
+            (doc.orig_layer_count as i32 + self.layer_count) as u32,
         );
         if let Some(w) = &self.layer_writer {
             out.extend_from_slice(&w.buf);
@@ -1708,35 +1918,54 @@ impl SkpBuilder {
 
         // layer_insert_pos..def_count_pos: just the active-layer anchor, shifted by the material
         // shift only - Layer0 never moves because more layers are appended after it.
-        let mut anchor = data[scaffold::LAYER_INSERT_POS..scaffold::DEF_COUNT_POS].to_vec();
+        let mut anchor = data[doc.layer_insert_pos..doc.def_count_pos].to_vec();
         if mshift != 0 {
-            shift_ref(&mut anchor, scaffold::ACTIVE_LAYER_ANCHOR_REL, mshift);
+            let anchor_rel = doc.active_layer_ref_pos - doc.layer_insert_pos;
+            shift_ref(&mut anchor, anchor_rel, mshift);
         }
         out.extend_from_slice(&anchor);
 
-        out.put_u32((scaffold::ORIG_DEF_COUNT + self.definition_count) as u32);
+        out.put_u32((doc.orig_def_count as i32 + self.definition_count) as u32);
         if let Some(w) = &self.definition_writer {
             out.extend_from_slice(&w.buf);
         }
-        out.extend_from_slice(&data[scaffold::DEF_COUNT_POS + 4..scaffold::ROOT_COUNT_POS]);
-        out.put_u32((scaffold::ORIG_ROOT_COUNT + self.new_entity_count) as u32);
-        out.extend_from_slice(&data[scaffold::ROOT_COUNT_POS + 4..scaffold::TAIL_POS]);
+        out.extend_from_slice(&data[doc.def_count_pos + 4..doc.root_count_pos]);
+        out.put_u32((doc.orig_root_count as i32 + self.new_entity_count) as u32);
+        out.extend_from_slice(&data[doc.root_count_pos + 4..doc.tail_pos]);
         out.extend_from_slice(&geometry.buf);
 
         // The tail-ref shifts and iso-camera patches both index this tail. A shift that widens
         // to the 6-byte escape form grows it, pushing every later position forward, so all are
         // applied in ascending original offset while tracking that growth.
-        let mut tail = data[scaffold::TAIL_POS..].to_vec();
+        let mut tail = data[doc.tail_pos..].to_vec();
         if let Some(options) = &self.document_options {
-            patch_style_items(&mut tail, 4070 - scaffold::TAIL_POS, options);
-            patch_style_items(&mut tail, 4951 - scaffold::TAIL_POS, options);
+            patch_style_items(
+                &mut tail,
+                doc.saved_style_items_tail_rel,
+                doc.style_item_count,
+                options,
+            );
+            patch_style_items(
+                &mut tail,
+                doc.working_style_items_tail_rel,
+                doc.style_item_count,
+                options,
+            );
         }
         let total_tail_shift = mshift + lshift + dshift + geometry_shift;
-        let mut actions: Vec<(usize, Option<&[u8]>)> = scaffold::TAIL_REF_POSITIONS
+        let iso_tail_patches: [(usize, &[u8]); 2] = [
+            (doc.saved_style_guid_tail_rel, &iso_cfg.saved_style_guid),
+            (
+                doc.working_style_guid_tail_rel,
+                &iso_cfg.working_style_guid_prefix,
+            ),
+        ];
+        let mut actions: Vec<(usize, Option<&[u8]>)> = doc
+            .tail_ref_positions
             .iter()
             .map(|&pos| (pos, None))
             .chain(
-                scaffold::ISO_CAMERA_TAIL_PATCHES
+                iso_tail_patches
                     .iter()
                     .map(|&(pos, bytes)| (pos, Some(bytes))),
             )
@@ -1884,9 +2113,21 @@ impl ComponentDefinitionBuilder<'_> {
         self.skp
             .check_material_handle(options.back_material, "back_material")?;
         self.skp.check_layer_handle(options.layer)?;
-        let (writer, def) = self.parts();
-        def.new_entity_count +=
-            add_circle_to(writer, &mut def.topology, center, normal, radius, options)?;
+        let skp = &mut *self.skp;
+        let writer = skp
+            .definition_writer
+            .as_mut()
+            .expect("a definition always has a writer");
+        let def = &mut skp.definitions[self.index];
+        def.new_entity_count += add_circle_to(
+            writer,
+            &mut def.topology,
+            &skp.applied_sizes,
+            center,
+            normal,
+            radius,
+            options,
+        )?;
         Ok(())
     }
 
@@ -1942,7 +2183,7 @@ impl ComponentDefinitionBuilder<'_> {
         }
         self.check_writable("dimensions")?;
         let (writer, def) = self.parts();
-        writer.write_dimension(p1, p2, offset, None)?;
+        writer.write_dimension(p1, p2, offset, None, &DimensionOptions::default())?;
         def.new_entity_count += 1;
         Ok(())
     }
@@ -1955,9 +2196,37 @@ impl ComponentDefinitionBuilder<'_> {
         p2: Point3,
         offset_vector: Point3,
     ) -> Result<(), SkpWriteError> {
+        self.add_dimension_with_options(p1, p2, offset_vector, &DimensionOptions::default())
+    }
+
+    /// Add a linear dimension placed by an offset vector, with optional tag and hidden state.
+    pub fn add_dimension_with_options(
+        &mut self,
+        p1: Point3,
+        p2: Point3,
+        offset_vector: Point3,
+        options: &DimensionOptions,
+    ) -> Result<(), SkpWriteError> {
+        self.skp.check_layer_handle(options.layer)?;
         self.check_writable("dimensions")?;
         let (writer, def) = self.parts();
-        writer.write_dimension(p1, p2, 0.0, Some(offset_vector))?;
+        writer.write_dimension(p1, p2, 0.0, Some(offset_vector), options)?;
+        def.new_entity_count += 1;
+        Ok(())
+    }
+
+    /// Add owner-local leader or screen text, with optional tag and hidden state.
+    pub fn add_text(
+        &mut self,
+        text: &str,
+        point: Point3,
+        leader: Point3,
+        options: &TextOptions,
+    ) -> Result<(), SkpWriteError> {
+        self.check_writable("text")?;
+        self.skp.check_layer_handle(options.layer)?;
+        let (writer, def) = self.parts();
+        writer.write_text(text, point, leader, options)?;
         def.new_entity_count += 1;
         Ok(())
     }
@@ -2068,7 +2337,11 @@ impl ComponentDefinitionBuilder<'_> {
         self.skp.check_layer_handle(options.layer)?;
         let target = self.nested_target(definition, "an instance")?;
         let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
-        let dicts = single_dict(&options.attribute_dict_name, &options.attributes);
+        let dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         let nested = NestedPlacement {
             name: options.name.as_deref(),
             translation: options.translation,
@@ -2096,7 +2369,11 @@ impl ComponentDefinitionBuilder<'_> {
         self.skp.check_layer_handle(options.layer)?;
         let target = self.nested_target(definition, "a group instance")?;
         let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
-        let dicts = single_dict(&options.attribute_dict_name, &options.attributes);
+        let dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+        )?;
         let nested = NestedPlacement {
             name: options.name.as_deref(),
             translation: options.translation,
@@ -2137,9 +2414,22 @@ impl ComponentDefinitionBuilder<'_> {
             def.count_patch_pos,
             def.new_entity_count as u32,
         );
+        let guid = match def.guid {
+            Some(g) => g,
+            None => match skp.ids {
+                IdSource::Random => archive_uuid("", &mut skp.ids)?,
+                IdSource::Deterministic { .. } => skp.ids.guid(),
+            },
+        };
         let is_group = def.group_placement.is_some();
-        def.group_flag_pos =
-            Some(writer.write_definition_tail(&def.name, is_group, &mut skp.ids)?);
+        let flag_pos = writer.write_definition_tail(
+            &def.name,
+            &guid,
+            def.no_scale_mask,
+            is_group,
+            &mut skp.ids,
+        )?;
+        def.group_flag_pos = Some(flag_pos);
         def.closed = true;
         skp.open_definition = None;
         if let Some(placement) = &def.group_placement {

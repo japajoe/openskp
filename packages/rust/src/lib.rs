@@ -49,6 +49,8 @@ pub mod earcut;
 #[doc(hidden)]
 pub mod face_groups;
 #[doc(hidden)]
+pub mod glb_textures;
+#[doc(hidden)]
 pub mod instanced_scene_build;
 #[doc(hidden)]
 pub mod internal;
@@ -62,11 +64,12 @@ pub use dxf_export::{export_dxf, to_dxf, DxfError};
 pub use edit::{open_existing, OpenExistingError, OpenExistingResult};
 pub use errors::SkpParseError;
 pub use fragments::{
-    export_fragments, from_fragments, read_fragments, to_fragments, FragmentsError,
+    export_fragments, from_fragments, from_fragments_with_options, read_fragments,
+    read_fragments_with_options, to_fragments, FragmentsError,
 };
-pub use glb::{export_glb, to_glb, GlbError, GlbOptions, GlbResult};
+pub use glb::{export_glb, to_glb, DecodedRgbaImage, GlbError, GlbOptions, GlbResult, ImageCodec};
 pub use ifc_export::{
-    classify_element, export_ifc, generate_ifc_guid, to_ifc, IfcClassifier, METRES_TO_MM,
+    classify_element, export_ifc, generate_ifc_guid, to_ifc, IfcClassifier, IfcError, METRES_TO_MM,
 };
 pub use instanced_glb::{export_instanced_glb, to_instanced_glb, InstancedGlbOptions};
 pub use instanced_scene::{
@@ -80,6 +83,9 @@ pub use model::{
     Edge, EntityId, Face, Instance, Layer, LooseEdgeRun, Material, Page, ParsedAttrDict,
     ParsedAttrDictionaries, ParsedAttribute, SectionPlane, SkpModel, StringDictionaries, Style,
     StyleItem, StyleWatermark, TextEntity, Texture, Vec3, Vertex, ViewCamera, METRES_TO_INCHES,
+    PAGE_USE_AXES, PAGE_USE_CAMERA, PAGE_USE_HIDDEN, PAGE_USE_HIDDEN_GEOMETRY,
+    PAGE_USE_HIDDEN_LAYERS, PAGE_USE_HIDDEN_OBJECTS, PAGE_USE_RENDERING_OPTIONS,
+    PAGE_USE_SECTION_PLANES, PAGE_USE_SHADOW_INFO,
 };
 pub use obj_export::{export_obj, to_mtl, to_obj};
 pub use observability::{
@@ -96,7 +102,7 @@ pub use triangulator::{compute_face_normal, triangulate_face_3d};
 
 pub use create::{
     create, ArcOptions, AttributeDict, AttributeValue, CircleOptions, ComponentDefinitionBuilder,
-    DefinitionHandle, DefinitionOptions, DocumentOptions, FaceOptions, GroupInstanceOptions,
-    GroupOptions, GuideOptions, ImageOptions, InstanceOptions, LayerOptions, PolylineOptions,
-    SkpBuilder, SkpWriteError,
+    DefinitionHandle, DefinitionOptions, DimensionOptions, DocumentOptions, FaceOptions,
+    GroupInstanceOptions, GroupOptions, GuideOptions, ImageOptions, InstanceOptions, LayerOptions,
+    PolylineOptions, SkpBuilder, SkpWriteError, TextOptions, TextureMaterialOptions,
 };

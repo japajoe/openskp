@@ -1268,11 +1268,44 @@ class TestVffConstructionGeometry:
 
         assert len(builder.construction_points) == 1
         assert builder.construction_points[0]['position'] == pytest.approx((1.0, 2.0, 3.0))
+        assert builder.construction_points[0]['hidden'] is False
+        assert builder.construction_points[0]['layer_id'] is None
         assert len(builder.construction_lines) == 2
         assert builder.construction_lines[0]['end'][0] == pytest.approx(12.0)
+        assert builder.construction_lines[0]['hidden'] is False
+        assert builder.construction_lines[0]['layer_id'] is None
         assert builder.construction_lines[1]['start'] is None
         assert builder.construction_lines[1]['end'] is None
         assert builder.construction_lines[1]['point'][2] == pytest.approx(4.0)
+
+    def test_reads_vff_guide_hidden_flag_and_layer(self) -> None:
+        from openskp import _core
+
+        def f64s(*vals: float) -> bytes:
+            return struct.pack('<' + 'd' * len(vals), *vals)
+
+        def drawbase(flags: int, layer_id: int | None = None) -> bytes:
+            d007 = self._tlv('D307', bytes([flags]))
+            if layer_id is not None:
+                d007 = self._tlv('D207', bytes([layer_id])) + d007
+            return self._tlv('6842', self._tlv('D007', d007))
+
+        p1 = self._tlv('6C42', drawbase(0x07) + self._tlv('6D42', f64s(1, 2, 3)))
+        p2 = self._tlv('6C42', drawbase(0x06, 4) + self._tlv('6D42', f64s(4, 5, 6)))
+        cl = self._tlv('6942', drawbase(0x07, 3) + self._tlv('6A42', f64s(0, 0, 0, 1, 0, 0, 0, 12)))
+        buf = self._tlv('9213', p1 + p2) + self._tlv('9113', cl)
+        elements = _core.parse_tlv_recursive(buf, 0, len(buf))
+        builder = _core._GeometryBuilder()
+        _core._extract_geometry_from_nodes(elements, builder)
+
+        assert len(builder.construction_points) == 2
+        assert builder.construction_points[0]['hidden'] is True
+        assert builder.construction_points[0]['layer_id'] is None
+        assert builder.construction_points[1]['hidden'] is False
+        assert builder.construction_points[1]['layer_id'] == 4
+        assert len(builder.construction_lines) == 1
+        assert builder.construction_lines[0]['hidden'] is True
+        assert builder.construction_lines[0]['layer_id'] == 3
 
 
 # ── Style tests ──────────────────────────────────────────────────────────
@@ -2107,16 +2140,14 @@ class TestModernRealFile:
         # VFF files carry no known layer-visibility tag - always False here.
         assert all(not layer.hidden for layer in model.layers)
 
-        # 3. Materials
-        assert len(model.materials) == 15
-        mat_layer0 = next(m for m in model.materials if m.name == "Layer_Layer0")
+        # 3. Materials (tag colour records under materials/Layer_* are excluded; #551)
+        assert [m.name for m in model.materials] == ["*"]
+        mat_default = model.materials[0]
         # Real data: none of this fixture's materials have useTrans="1" set,
         # so all correctly read fully opaque.
-        assert mat_layer0.transparency == 1.0
-        assert mat_layer0.id is None
-        assert mat_layer0.texture is None
-        assert mat_layer0.colorized is False
-        assert mat_layer0.colorize_type == 0
+        assert mat_default.transparency == 1.0
+        assert mat_default.colorized is False
+        assert mat_default.colorize_type == 0
 
         # Real join: TLV material ID 26180 resolves to the default "*"
         # material, and the resolved object is the SAME instance held in
@@ -2284,8 +2315,7 @@ class TestModernRealFile:
         assert len(model.layers) == 1
         assert model.layers[0].name == "Layer0"
 
-        assert len(model.materials) == 1
-        assert model.materials[0].name == "Layer_Layer0"
+        assert model.materials == []
 
         # Only ROOT holds geometry in this fixture, so the numeric
         # definitions map (which excludes ROOT) is empty.
@@ -2295,7 +2325,9 @@ class TestModernRealFile:
         assert scene.scene_hierarchy.name == "ROOT"
         assert scene.scene_hierarchy.definition_name == "ROOT_MODEL"
 
-        assert len(scene.mesh_index) == 1
+        # its faces have no paint: a front and a back copy (#533)
+        assert len(scene.surface_primitives) == 1
+        assert len(scene.mesh_index) == 2
         first_mesh = next(iter(scene.mesh_index.values()))
         assert first_mesh.definition_name == "ROOT_MODEL"
 
@@ -2463,6 +2495,46 @@ class TestVffAttributeDictionaries:
         d007 = self._d007(self._dict('fbd-einfo', entries))
         assert _core.extract_attribute_dictionaries(d007) == {'fbd-einfo': {'angle': -7}}
 
+    def test_boolean_with_wrong_payload_size_is_none(self) -> None:
+        # A bool is exactly one byte; any other size is not guessed at.
+        from openskp import _core
+        entries = self._entry('bool', self._value(self._tlv('AA38', b'\x01\x02')))
+        d007 = self._d007(self._dict('fbd-einfo', entries))
+        assert _core.extract_attribute_dictionaries(d007) == {'fbd-einfo': {'bool': None}}
+
+    def test_boolean_stringifies_like_the_classic_reader(self) -> None:
+        # The classic reader decodes its 0x07 bool as a u8 int, so the VFF
+        # stringified view must render True/False as "1"/"0" to match.
+        from openskp import _core
+        from openskp.legacy import _stringify_attr_value
+        assert _core._stringify_vff_attr_value(True) == '1'
+        assert _core._stringify_vff_attr_value(False) == '0'
+        assert _core._stringify_vff_attr_value(True) == _stringify_attr_value(1)
+        assert _core._stringify_vff_attr_value(False) == _stringify_attr_value(0)
+
+    def test_time_value_round_trips(self) -> None:
+        # AC38 is the VFF counterpart of legacy's 0x09 time_t: u32 seconds.
+        from openskp import _core
+        entries = self._entry(
+            'timestamp', self._value(self._tlv('AC38', struct.pack('<I', 1700000000))))
+        d007 = self._d007(self._dict('fbd-einfo', entries))
+        assert _core.extract_attribute_dictionaries(d007) == {
+            'fbd-einfo': {'timestamp': 1700000000}}
+
+    def test_time_value_stays_unsigned_above_int32(self) -> None:
+        from openskp import _core
+        entries = self._entry(
+            'timestamp', self._value(self._tlv('AC38', struct.pack('<I', 0xFFFFFFFF))))
+        d007 = self._d007(self._dict('fbd-einfo', entries))
+        assert _core.extract_attribute_dictionaries(d007) == {
+            'fbd-einfo': {'timestamp': 4294967295}}
+
+    def test_time_with_wrong_payload_size_is_none(self) -> None:
+        from openskp import _core
+        entries = self._entry('timestamp', self._value(self._tlv('AC38', b'\x00\x00\x00')))
+        d007 = self._d007(self._dict('fbd-einfo', entries))
+        assert _core.extract_attribute_dictionaries(d007) == {'fbd-einfo': {'timestamp': None}}
+
     def test_null_value_round_trips(self) -> None:
         from openskp import _core
         entries = self._entry('child_thickness', self._value())  # A438 with no children
@@ -2579,8 +2651,9 @@ class TestBuildScene:
     def test_scene_matches_typescript_ground_truth(self) -> None:
         scene = self._scene()
 
-        assert len(scene.glb_primitives) == 21
-        assert len(scene.mesh_index) == 21
+        # 21 as before #533, plus the back copies of the unpainted faces
+        assert len(scene.surface_primitives) == 21
+        assert len(scene.glb_primitives) == len(scene.mesh_index) == 22
         assert len(scene.gltf_materials) == 13
 
         assert scene.scene_hierarchy.name == "ROOT"
@@ -2626,7 +2699,7 @@ class TestBuildScene:
         # at all) are emitted once with doubleSided=True instead of being
         # split - confirmed count from direct inspection of this fixture.
         double_sided = [m for m in scene.gltf_materials if m.get("doubleSided")]
-        assert len(double_sided) == 4
+        assert len(double_sided) == 3  # unpainted faces show a colour per side (#533)
 
     def test_independent_of_parse(self) -> None:
         """build_scene() must not require parse() to have been called
@@ -2634,7 +2707,7 @@ class TestBuildScene:
         from openskp.model import SkpFile
         skp = SkpFile.open(str(self.FIXTURE))
         scene = skp.build_scene()
-        assert len(scene.glb_primitives) == 21
+        assert len(scene.glb_primitives) == 22
 
 
 class TestBuildSceneRecursionGuard:
@@ -2849,8 +2922,10 @@ class TestBuildSceneMeshIndexPerInstanceMetadata:
         out.write_bytes(builder.to_bytes())
         scene = SkpFile.open(str(out)).build_scene()
 
-        names = sorted(m.name for m in scene.mesh_index.values())
+        names = sorted(scene.mesh_index[p.geom_name].name for p in scene.surface_primitives)
         assert names == ["LeafInstance", "MiddleInstance", "OuterInstance"]
+        # the back copies of the unpainted faces carry the same name
+        assert {m.name for m in scene.mesh_index.values()} == set(names)
 
 
 class TestBuildSceneAttributeDictionaries:
@@ -3138,7 +3213,8 @@ class TestGlbExport:
         # export() bakes via scene.build_scene() - faces with genuinely
         # different front/back materials split into two meshes each (30
         # such faces on this fixture).
-        assert metadata["total_meshes"] == 21
+        # One more since #533: the back copies of its unpainted faces.
+        assert metadata["total_meshes"] == 22
         # Regression: materials carry texture data as raw bytes internally,
         # which isn't JSON-serializable - export() must strip it before
         # writing, not embed it (or crash).
@@ -3369,7 +3445,7 @@ class TestGlbExport:
 
         assert len(materials) == 13
         double_sided = [m for m in materials if m.get("doubleSided")]
-        assert len(double_sided) == 4
+        assert len(double_sided) == 3  # unpainted faces show a colour per side (#533)
 
 
 # ── Observability: progress logging + structured error context ──────────

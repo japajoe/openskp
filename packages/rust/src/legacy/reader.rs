@@ -117,12 +117,6 @@ impl<'a> R<'a> {
     }
 
     fn attr_value_depth(&mut self, t: u8, depth: usize) -> Result<ParsedAttribute> {
-        const MAX_ATTR_DEPTH: usize = 32;
-        if depth > MAX_ATTR_DEPTH {
-            return Err(Error::runtime(
-                "legacy attribute nesting exceeds maximum depth",
-            ));
-        }
         Ok(match t {
             0 => ParsedAttribute::Null,
             4 => ParsedAttribute::Integer(i64::from(read_i32(self.raw(4)?, 0)?)),
@@ -132,6 +126,11 @@ impl<'a> R<'a> {
             10 => ParsedAttribute::String(self.utf16()?),
             12 => ParsedAttribute::Length(self.f64()?), // Length (a double, inches)
             11 => {
+                if depth >= super::archive::MAX_LEGACY_DEPTH {
+                    return Err(Error::depth_limit(
+                        "legacy attribute array nesting exceeds maximum depth (64)",
+                    ));
+                }
                 let mut n = self.u32()?;
                 if n > 100000 {
                     return Err(Error::runtime("attr array too large"));
@@ -154,9 +153,8 @@ impl<'a> R<'a> {
     }
 }
 
-/// UTF-16LE code units to UTF-8. The C++ converts unit by unit (no surrogate
-/// pairing); a Rust `String` must be valid UTF-8, so surrogate pairs are
-/// combined and a lone surrogate becomes U+FFFD. BMP text is identical.
+/// UTF-16LE code units to UTF-8: valid surrogate pairs are combined and any
+/// lone surrogate becomes U+FFFD, matching C++'s `decode_utf16le_range`.
 pub(crate) fn decode_utf16le(units: &[u8]) -> String {
     char::decode_utf16(
         units

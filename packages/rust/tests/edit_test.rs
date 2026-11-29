@@ -433,3 +433,274 @@ fn replays_guide_hidden_flag_and_layer() {
     assert!(lines[0].hidden);
     assert_eq!(lines[0].layer, "Guides");
 }
+
+#[test]
+fn skips_definitions_whose_only_guides_cannot_be_replayed() {
+    let path = temp_skp("half_zero_guides");
+    let mut builder = create();
+    let half = {
+        let mut def = builder
+            .add_component_definition("Half", &DefinitionOptions::default())
+            .unwrap();
+        def.add_construction_line(
+            [0.0; 3],
+            Some([12345.0, 0.0, 0.0]),
+            None,
+            &GuideOptions::default(),
+        )
+        .unwrap();
+        def.close().unwrap()
+    };
+    let zero = {
+        let mut def = builder
+            .add_component_definition("Zero", &DefinitionOptions::default())
+            .unwrap();
+        def.add_construction_line(
+            [0.0; 3],
+            Some([54321.0, 0.0, 0.0]),
+            None,
+            &GuideOptions::default(),
+        )
+        .unwrap();
+        def.close().unwrap()
+    };
+    let tri = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+    builder.add_face(&tri, &FaceOptions::default()).unwrap();
+    builder
+        .add_instance(half, &InstanceOptions::default())
+        .unwrap();
+    builder
+        .add_instance(zero, &InstanceOptions::default())
+        .unwrap();
+
+    let mut raw = builder.to_bytes().unwrap();
+    for (target, repl) in [(12345.0_f64, 1e30_f64), (54321.0_f64, 0.0_f64)] {
+        let needle = target.to_le_bytes();
+        let pos = raw
+            .windows(8)
+            .position(|w| w == needle)
+            .expect("f64 marker");
+        raw[pos..pos + 8].copy_from_slice(&repl.to_le_bytes());
+    }
+    std::fs::write(&path, &raw).unwrap();
+
+    let mut result = open_existing(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(!result.definitions.contains_key("Half"));
+    assert!(!result.definitions.contains_key("Zero"));
+    let warnings = &result.warnings;
+    assert!(warnings.iter().any(|w| w.contains("'Half': skipped")));
+    assert!(warnings.iter().any(|w| w.contains("'Zero': skipped")));
+    let rebuilt = parse(result.builder.to_bytes().unwrap());
+    assert_eq!(rebuilt.root().faces.len(), 1);
+    assert!(rebuilt.definitions.is_empty());
+}
+
+#[test]
+fn preserves_texture_filenames_including_empty_without_embedding_temp_path() {
+    use openskp::create::{ImageOptions, TextureMaterialOptions};
+
+    let temp_dir_str = std::env::temp_dir()
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    let ascii_needle = temp_dir_str.as_bytes().to_vec();
+    let utf16_needle: Vec<u8> = temp_dir_str
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let assert_no_temp_dir = |bytes: &[u8]| {
+        assert!(
+            !bytes.windows(ascii_needle.len()).any(|w| w == ascii_needle),
+            "saved bytes contain ASCII temp dir"
+        );
+        assert!(
+            !bytes.windows(utf16_needle.len()).any(|w| w == utf16_needle),
+            "saved bytes contain UTF-16LE temp dir"
+        );
+    };
+
+    let png_path =
+        std::env::temp_dir().join(format!("openskp_rs_667_tex_{}.png", std::process::id()));
+    std::fs::write(&png_path, fake_png_bytes()).unwrap();
+
+    let mut def_builder = create();
+    let def_mat = def_builder
+        .add_texture_material("DefaultMat", &png_path, None, None, None)
+        .unwrap();
+    def_builder
+        .add_face(
+            &square(10.0),
+            &FaceOptions {
+                material: Some(def_mat),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let def_model = parse(def_builder.to_bytes().unwrap());
+    assert_eq!(
+        def_model.materials[0].texture.as_ref().unwrap().filename,
+        png_path.to_string_lossy()
+    );
+
+    let src_path = temp_skp("tex_filenames_667");
+    {
+        let mut builder = create();
+        let m1 = builder
+            .add_texture_material_with_options(
+                "Concrete",
+                &png_path,
+                &TextureMaterialOptions {
+                    filename: Some("Polished Concrete Old.jpg".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let m2 = builder
+            .add_texture_material_with_options(
+                "Nameless",
+                &png_path,
+                &TextureMaterialOptions {
+                    filename: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        builder
+            .add_image(
+                &png_path,
+                20.0,
+                10.0,
+                &ImageOptions {
+                    filename: Some("Poster.png".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        builder
+            .add_face(
+                &square(100.0),
+                &FaceOptions {
+                    material: Some(m1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        builder
+            .add_face(
+                &[
+                    [200.0, 0.0, 0.0],
+                    [300.0, 0.0, 0.0],
+                    [300.0, 100.0, 0.0],
+                    [200.0, 100.0, 0.0],
+                ],
+                &FaceOptions {
+                    material: Some(m2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        builder.save(&src_path).unwrap();
+    }
+    let orig = SkpFile::open(&src_path)
+        .unwrap()
+        .parse(&ParseOptions::default())
+        .unwrap();
+    let orig_names: std::collections::BTreeMap<_, _> = orig
+        .materials
+        .iter()
+        .map(|m| (m.name.clone(), m.texture.as_ref().unwrap().filename.clone()))
+        .collect();
+    assert_eq!(orig_names["__openskp_image_2"], "Poster.png");
+    assert_eq!(orig_names["Nameless"], "Nameless.png");
+
+    let mut edited = open_existing(&src_path).unwrap();
+    let saved_bytes = edited.builder.to_bytes().unwrap();
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&png_path);
+
+    assert_no_temp_dir(&saved_bytes);
+    let rebuilt = parse(saved_bytes);
+    let rebuilt_names: std::collections::BTreeMap<_, _> = rebuilt
+        .materials
+        .iter()
+        .map(|m| (m.name.clone(), m.texture.as_ref().unwrap().filename.clone()))
+        .collect();
+    assert_eq!(rebuilt_names, orig_names);
+}
+
+#[test]
+fn preserves_non_unit_texture_applied_size_and_pinned_uvs() {
+    let png_path = std::env::temp_dir().join("openskp_edit_test_scaled_uv_rs.png");
+    std::fs::write(&png_path, fake_png_bytes()).unwrap();
+    let path = temp_skp("scaled_uv_edit_rs");
+    {
+        let mut builder = create();
+        let front = builder
+            .add_texture_material("FrontTex", &png_path, Some(20.0), Some(10.0), None)
+            .unwrap();
+        let back = builder
+            .add_texture_material("BackTex", &png_path, Some(8.0), Some(4.0), None)
+            .unwrap();
+        let opts = FaceOptions {
+            material: Some(front),
+            back_material: Some(back),
+            front_uv: Some(vec![
+                ([0.0, 0.0, 0.0], [0.0, 0.0]),
+                ([50.0, 0.0, 0.0], [2.5, 0.0]),
+                ([0.0, 40.0, 0.0], [0.0, 1.0]),
+            ]),
+            back_uv: Some(vec![
+                ([0.0, 0.0, 0.0], [0.25, 0.5]),
+                ([50.0, 0.0, 0.0], [2.75, 0.5]),
+                ([0.0, 40.0, 0.0], [0.25, 2.5]),
+            ]),
+            ..Default::default()
+        };
+        builder
+            .add_face(
+                &[
+                    [50.0, 0.0, 0.0],
+                    [50.0, 40.0, 0.0],
+                    [0.0, 40.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                ],
+                &opts,
+            )
+            .unwrap();
+        builder.save(&path).unwrap();
+    }
+    let _ = std::fs::remove_file(&png_path);
+
+    let orig = SkpFile::open(&path)
+        .unwrap()
+        .parse(&ParseOptions::default())
+        .unwrap();
+    let mut edited = open_existing(&path).unwrap();
+    let rebuilt = parse(edited.builder.to_bytes().unwrap());
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(rebuilt.materials.len(), 2);
+    let by_name: std::collections::BTreeMap<_, _> = rebuilt
+        .materials
+        .iter()
+        .map(|m| {
+            let t = m.texture.as_ref().unwrap();
+            (m.name.as_str(), (t.width, t.height))
+        })
+        .collect();
+    assert_eq!(by_name["FrontTex"], (10.0, 20.0));
+    assert_eq!(by_name["BackTex"], (4.0, 8.0));
+
+    let orig_face = orig.root().faces.values().next().unwrap();
+    let rebuilt_face = rebuilt.root().faces.values().next().unwrap();
+    let of = orig_face.uv_transform.unwrap();
+    let rf = rebuilt_face.uv_transform.unwrap();
+    let ob = orig_face.uv_transform_back.unwrap();
+    let rb = rebuilt_face.uv_transform_back.unwrap();
+    for i in 0..9 {
+        assert!((rf[i] - of[i]).abs() < 1e-6);
+        assert!((rb[i] - ob[i]).abs() < 1e-6);
+    }
+}

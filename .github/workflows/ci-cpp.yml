@@ -2,6 +2,7 @@ name: C++ CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
@@ -55,7 +56,7 @@ jobs:
         if: matrix.compiler == 'clang'
         run: echo "CXX=clang++" >> "$GITHUB_ENV" && echo "CC=clang" >> "$GITHUB_ENV"
       - run: cmake -S packages/cpp -B build -DOPENSKP_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/prefix
-      - run: cmake --build build --config Release --parallel
+      - run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
       - run: cmake --install build --config Release
       - name: Configure installed-package consumer
@@ -74,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cmake -S packages/cpp -B build -DOPENSKP_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=address,undefined'
-      - run: cmake --build build --parallel
+      - run: cmake --build build --parallel 2
       - run: ctest --test-dir build --output-on-failure
 
   # Single stable check name for branch protection to require, regardless of

@@ -1,17 +1,22 @@
 import { extractSkpContents, readMetaUnits } from './vff';
 import { iterTopLevelLazy, readU32, parseVarInt, TlvNode } from './parser';
 import { SkpParseError } from './errors';
-import { ParseOptions, PROGRESS_INTERVAL, emitLog, emitProgress } from './observability';
+import { LogLevel, ParseOptions, PROGRESS_INTERVAL, emitLog, emitProgress } from './observability';
+import { resolveGltfTextures } from './glb-textures';
+import type { ImageCodec } from './glb-textures';
 import {
   GeometryBuilder,
   collectLayers,
+  collectLineStyles,
   collectDefs,
   extractGeometryFromNodes,
+  entityAttributeDictionaries,
   parseMaterialXml,
   parseStyleXml,
   resolveTextureBytes,
   findChildTag,
   ParsedDefinition,
+  VffAttrValue,
 } from './geometry';
 import {
   SkpModel,
@@ -29,18 +34,31 @@ import {
   SceneOptions,
 } from './model';
 import { isLegacy, parseLegacyToRaw } from './legacy';
-import { scanVertexPositions, scanInstanceTransforms, findPageNode, parsePages, parseDimensions } from './pages-dimensions';
+import {
+  scanVertexPositions,
+  findPageNode,
+  parsePages,
+  assignVffAnnotations,
+  RawDimension,
+} from './pages-dimensions';
 import { encodeIndices } from './gltf-indices';
+import { createGlb } from './instanced-glb';
 import { buildInstancedSceneFromParsed, InstancedScene } from './instanced';
 import { extractThumbnail, SkpThumbnail } from './thumbnail';
 import { toFragments, FragmentExportOptions } from './fragments';
+import { nodeFs, nodePath } from './node-builtins';
+import { BinaryInput, toUint8ArrayView } from './binary-input';
 
+export type { BinaryInput } from './binary-input';
 export * from './model';
+export type { VffAttrValue } from './geometry';
 export type {
   InstancedScene,
   InstancedNode,
   InstancedMeshResource,
+  InstancedCurveResource,
   LocalPrimitive,
+  LocalCurve,
 } from './instanced';
 export { toInstancedGLB } from './instanced-glb';
 export { toFragments, fromFragments } from './fragments';
@@ -48,13 +66,14 @@ export type { FragmentExportOptions } from './fragments';
 export { extractThumbnail } from './thumbnail';
 export type { SkpThumbnail } from './thumbnail';
 export type { InstancedGlbOptions } from './instanced-glb';
+export type { ImageCodec, RawRgbaImage } from './glb-textures';
 export * from './errors';
 export * from './observability';
 export { toOBJ, toMTL, exportOBJ } from './obj';
 export * from './stl';
 export * from './ply';
 export * from './dxf';
-export { toIFC, exportIFC, generateIFCGUID, classifyElement } from './ifc';
+export { toIFC, exportIFC, generateIFCGUID, classifyElement, METRES_TO_MM, stepText } from './ifc';
 export { toTypeScriptCode } from './codegen';
 export {
   create,
@@ -69,20 +88,24 @@ export type {
   Rotation,
   AttributeValue,
   AttributeDict,
+  DocumentOptions,
   AddFaceOptions,
   AddCircleOptions,
   AddArcOptions,
   AddPolylineOptions,
+  GuideOptions,
+  AddConstructionLineOptions,
   AddInstanceOptions,
   AddGroupInstanceOptions,
   AddComponentDefinitionOptions,
   AddGroupOptions,
   AddImageOptions,
+  DimensionOptions,
+  TextOptions,
 } from './create';
 export { openExisting } from './edit';
 
 declare const process: any;
-declare const require: any;
 
 /**
  * Parse a SketchUp (.skp) file from an ArrayBuffer into its raw,
@@ -93,9 +116,9 @@ declare const require: any;
  * Transparently handles both the modern VFF/ZIP container (SketchUp 2021+)
  * and the classic pre-2021 MFC CArchive container (SketchUp 2013-2020).
  */
-function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData {
+function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData {
   const t0 = Date.now();
-  const data = new Uint8Array(buffer);
+  const data = toUint8ArrayView(buffer);
   emitLog(options, 'info', `Parsing buffer (${data.length} bytes)`);
 
   // Both the legacy (pre-2021 MFC) and modern (VFF/ZIP) containers share
@@ -141,6 +164,7 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
   const layerHidden = new Map<string, boolean>();
   const materialsMap = new Map<string, Material>();
   const materialsByFolder = new Map<string, Material>();
+  const rawMaterialEntries: [string, Material, [number, number, number]][] = [];
 
   for (const [name, xmlBytes] of Object.entries(materialFiles)) {
     const lowerName = name.toLowerCase();
@@ -179,14 +203,11 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
             colorized: parsedMat.colorized,
             colorizeType: parsedMat.colorizeType,
           };
-          materialsMap.set(parsedMat.name, matObj);
-          if (folderName) {
-            materialsByFolder.set(folderName, matObj);
-          }
-          if (parsedMat.name.startsWith('Layer_')) {
-            layerColors.set(parsedMat.name.slice(6), [parsedMat.r, parsedMat.g, parsedMat.b]);
-            layerHidden.set(parsedMat.name.slice(6), false);
-          }
+          rawMaterialEntries.push([
+            folderName,
+            matObj,
+            [parsedMat.r, parsedMat.g, parsedMat.b],
+          ]);
         }
       } catch (e) {
         emitLog(options, 'debug', `Failed to parse material.xml ${name}: ${(e as Error).message}`);
@@ -225,6 +246,7 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
   // simultaneously is what actually exhausts memory on large files - not
   // the (comparatively modest, ~1x) cost of decompressing model.dat itself.
   const layerIdToName = new Map<number, string>();
+  const layerFolderToName = new Map<string, string>();
   const materialIdToName = new Map<number, string>();
   function collectMaterialIds(nodes: any[]) {
     for (const el of nodes) {
@@ -261,21 +283,24 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
   const defsDict = new Map<number | string, ParsedDefinition>();
   const rootBuilder = new GeometryBuilder();
   const vertexPositions = new Map<string, [number, number, number]>();
-  const instanceWorld = new Map<string, number[] | null>();
+  const layerStyles = new Map<string, number>();
+  const lineStyles = new Map<number, string>();
   let pageNode: TlvNode | null = null;
+  let modelAttributeDictionaries: Record<string, Record<string, VffAttrValue>> = {};
 
   for (const { index, total, node: el } of iterTopLevelLazy(modelData, 0, modelData.length)) {
     try {
-      collectLayers([el], layerIdToName, options, layerHidden);
+      collectLayers([el], layerIdToName, options, layerHidden, layerStyles, layerFolderToName);
+      collectLineStyles([el], lineStyles);
       collectMaterialIds([el]);
       collectDefs([el], defsDict, options);
       scanVertexPositions(el, vertexPositions);
-      scanInstanceTransforms(el, instanceWorld);
       if (pageNode === null) {
         pageNode = findPageNode(el);
       }
       if (el.tag === 'F601') {
         extractGeometryFromNodes(el.children, rootBuilder, options);
+        modelAttributeDictionaries = entityAttributeDictionaries(el.children, options);
       }
     } catch (e) {
       throw new SkpParseError(`Failed while processing top-level record: ${(e as Error).message}`, {
@@ -300,6 +325,33 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
     `Parse complete: ${defsDict.size} defs (${((Date.now() - t0) / 1000).toFixed(2)}s)`
   );
 
+  const layerLineStyles = new Map<string, string>();
+  for (const [layerName, sid] of layerStyles.entries()) {
+    const lsName = lineStyles.get(sid);
+    if (lsName !== undefined) {
+      layerLineStyles.set(layerName, lsName);
+    }
+  }
+
+  const realMaterialFolders = new Set(materialIdToName.values());
+  for (const [folderName, matObj, rgb] of rawMaterialEntries) {
+    if (
+      (layerFolderToName.has(folderName) || matObj.name.startsWith('Layer_')) &&
+      !realMaterialFolders.has(folderName)
+    ) {
+      const tagName = layerFolderToName.get(folderName) ?? matObj.name.slice(6);
+      layerColors.set(tagName, rgb);
+      if (!layerHidden.has(tagName)) {
+        layerHidden.set(tagName, false);
+      }
+    } else {
+      materialsMap.set(matObj.name, matObj);
+      if (folderName) {
+        materialsByFolder.set(folderName, matObj);
+      }
+    }
+  }
+
   if (!layerIdToName.has(1)) {
     layerIdToName.set(1, 'Layer0');
   }
@@ -310,6 +362,9 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
     layerHidden.set('Layer0', false);
   }
 
+  const vffDimensions: RawDimension[] = [];
+  assignVffAnnotations(modelData, vertexPositions, rootBuilder, defsDict, vffDimensions);
+
   defsDict.set('ROOT', {
     guid: 'ROOT',
     name: 'ROOT_MODEL',
@@ -317,6 +372,7 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
     isGroup: false,
     alwaysFacesCamera: false,
     shadowsFaceSun: false,
+    attributeDictionaries: modelAttributeDictionaries,
     builder: rootBuilder,
   });
 
@@ -325,15 +381,80 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
     units,
     layerColors,
     layerHidden,
+    layerLineStyles,
     layerIdToName,
     pages: parsePages(pageNode),
-    dimensions: parseDimensions(modelData, vertexPositions, instanceWorld),
+    dimensions: vffDimensions,
     materialIdToName,
     materialsMap,
     materialsByFolder,
     styles,
+    faceColors: modelFaceColors(modelData),
+    colorByTag: modelColorByTag(modelData),
+    modelAttributeDictionaries,
     defsDict,
+    unreadRootEntities: 0,
   };
+}
+
+const FACE_FRONT_TAG = [0x5c, 0x73, 0x04, 0x00, 0x00, 0x00]; // 0x735C, 4 bytes
+const FACE_BACK_TAG = [0x5d, 0x73, 0x04, 0x00, 0x00, 0x00]; // 0x735D, 4 bytes
+
+function modelFaceColors(
+  modelData: Uint8Array
+): [[number, number, number], [number, number, number]] | null {
+  for (let at = 0; at + 20 <= modelData.length; at++) {
+    if (
+      modelData[at] === FACE_FRONT_TAG[0] &&
+      modelData[at + 1] === FACE_FRONT_TAG[1] &&
+      modelData[at + 2] === FACE_FRONT_TAG[2] &&
+      modelData[at + 3] === FACE_FRONT_TAG[3] &&
+      modelData[at + 4] === FACE_FRONT_TAG[4] &&
+      modelData[at + 5] === FACE_FRONT_TAG[5] &&
+      modelData[at + 10] === FACE_BACK_TAG[0] &&
+      modelData[at + 11] === FACE_BACK_TAG[1] &&
+      modelData[at + 12] === FACE_BACK_TAG[2] &&
+      modelData[at + 13] === FACE_BACK_TAG[3] &&
+      modelData[at + 14] === FACE_BACK_TAG[4] &&
+      modelData[at + 15] === FACE_BACK_TAG[5]
+    ) {
+      return [
+        [modelData[at + 6], modelData[at + 7], modelData[at + 8]],
+        [modelData[at + 16], modelData[at + 17], modelData[at + 18]],
+      ];
+    }
+  }
+  return null;
+}
+
+function modelColorByTag(modelData: Uint8Array): boolean {
+  const view = new DataView(modelData.buffer, modelData.byteOffset, modelData.byteLength);
+  for (let at = 0; at + 12 <= modelData.length; at++) {
+    if (
+      modelData[at] === 0xfb &&
+      modelData[at + 1] === 0x01 &&
+      modelData[at + 6] === 0x3c &&
+      modelData[at + 7] === 0x73
+    ) {
+      const outerLen = view.getUint32(at + 2, true);
+      const innerLen = view.getUint32(at + 8, true);
+      if (outerLen >= 6 && outerLen - 6 === innerLen && at + 12 + innerLen <= modelData.length) {
+        let p = at + 12;
+        const end = p + innerLen;
+        while (p + 6 <= end) {
+          const tag = view.getUint16(p, true);
+          const sz = view.getUint32(p + 2, true);
+          p += 6;
+          if (sz > end - p) break;
+          if (tag === 0x7347 && sz === 1 && modelData[p] <= 1) {
+            return modelData[p] === 1;
+          }
+          p += sz;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -349,11 +470,11 @@ function parseToRaw(buffer: ArrayBuffer, options?: ParseOptions): ParsedRawData 
  * step, since baking every placed instance can produce far more data than
  * the file's raw geometry.
  *
- * @param buffer - The raw file contents as an ArrayBuffer
+ * @param buffer - The raw file contents as an ArrayBuffer or Uint8Array (including Node.js Buffer)
  * @param options - Optional progress/log callbacks (see {@link ParseOptions})
  * @returns Parsed SkpModel with full geometry and metadata
  */
-export function parseSkp(buffer: ArrayBuffer, options?: ParseOptions): SkpModel {
+export function parseSkp(buffer: BinaryInput, options?: ParseOptions): SkpModel {
   return buildModelFromParsed(parseToRaw(buffer, options));
 }
 
@@ -368,10 +489,11 @@ export function parseSkp(buffer: ArrayBuffer, options?: ParseOptions): SkpModel 
  * keeping each call's memory footprint no larger than what it actually
  * needs.
  *
+ * @param buffer - The raw file contents as an ArrayBuffer or Uint8Array (including Node.js Buffer)
  * @param options - Optional progress/log callbacks (see {@link ParseOptions})
  */
 export function buildScene(
-  buffer: ArrayBuffer,
+  buffer: BinaryInput,
   options?: ParseOptions & SceneOptions
 ): SkpScene {
   return buildSceneFromParsed(parseToRaw(buffer, options), options);
@@ -403,53 +525,14 @@ export function buildScene(
  * raw TLV data, consistent with the existing two-tier API, so callers who
  * never ask for it never pay for it.
  *
- * @param buffer - The raw file contents as an ArrayBuffer
+ * @param buffer - The raw file contents as an ArrayBuffer or Uint8Array (including Node.js Buffer)
  * @param options - Optional progress/log callbacks (see {@link ParseOptions})
  */
 export function buildInstancedScene(
-  buffer: ArrayBuffer,
+  buffer: BinaryInput,
   options?: ParseOptions & SceneOptions
 ): InstancedScene {
   return buildInstancedSceneFromParsed(parseToRaw(buffer, options), options);
-}
-
-function createGlb(json: any, binaryBuffer: Uint8Array): Uint8Array {
-  let jsonString = JSON.stringify(json);
-  const jsonRemainder = jsonString.length % 4;
-  if (jsonRemainder !== 0) {
-    jsonString += ' '.repeat(4 - jsonRemainder);
-  }
-  const jsonBuffer = new TextEncoder().encode(jsonString);
-
-  let paddedBinaryBuffer = binaryBuffer;
-  const binaryRemainder = binaryBuffer.length % 4;
-  if (binaryRemainder !== 0) {
-    const padLength = 4 - binaryRemainder;
-    paddedBinaryBuffer = new Uint8Array(binaryBuffer.length + padLength);
-    paddedBinaryBuffer.set(binaryBuffer);
-  }
-
-  const totalLength = 12 + 8 + jsonBuffer.length + 8 + paddedBinaryBuffer.length;
-  const glb = new Uint8Array(totalLength);
-  const view = new DataView(glb.buffer);
-
-  // Magic 'glTF', version 2, total length
-  view.setUint32(0, 0x46546C67, true);
-  view.setUint32(4, 2, true);
-  view.setUint32(8, totalLength, true);
-
-  // JSON chunk
-  view.setUint32(12, jsonBuffer.length, true);
-  view.setUint32(16, 0x4E4F534A, true);
-  glb.set(jsonBuffer, 20);
-
-  // Binary chunk
-  const binHeaderOffset = 20 + jsonBuffer.length;
-  view.setUint32(binHeaderOffset, paddedBinaryBuffer.length, true);
-  view.setUint32(binHeaderOffset + 4, 0x004E4942, true);
-  glb.set(paddedBinaryBuffer, binHeaderOffset + 8);
-
-  return glb;
 }
 
 /**
@@ -471,37 +554,28 @@ export interface GlbOptions {
    * exporter has always produced.
    */
   textures?: boolean;
-}
-
-/**
- * Drops `baseColorTexture` from materials when the images are not being
- * embedded. The reference would otherwise dangle - `textures[0]` would not
- * exist - and a strict glTF reader rejects the file outright.
- */
-function stripTextureRefs(materials: unknown[]): unknown[] {
-  let needsCopy = false;
-  for (const mat of materials) {
-    if ((mat as any)?.pbrMetallicRoughness?.baseColorTexture) {
-      needsCopy = true;
-      break;
-    }
-  }
-  if (!needsCopy) return materials;
-  return materials.map((mat) => {
-    const pbr = (mat as any)?.pbrMetallicRoughness;
-    if (!pbr?.baseColorTexture) return mat;
-    const restPbr = { ...pbr };
-    delete restPbr.baseColorTexture;
-    return { ...(mat as any), pbrMetallicRoughness: restPbr };
-  });
+  /** Optional synchronous codec (`decode` / `encode`, e.g. `jpeg-js`) used to
+   * bake colorized JPEG textures when `textures: true` (PNG textures are baked
+   * natively via `fflate`). Without it, colorized JPEGs keep their source bytes
+   * and tinted material factor with one warning. */
+  imageCodec?: ImageCodec;
+  /** Optional log hook receiving warnings (e.g. when a non-PNG/JPEG texture
+   * kept via `originalTextures: true` is omitted from the GLB). */
+  onLog?: (level: LogLevel, message: string) => void;
 }
 
 export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
   const prims = scene.glbPrimitives || [];
-  const gltfMaterials = scene.gltfMaterials || [];
+  const rawMaterials = scene.gltfMaterials || [];
   // Off by default: embedding the images makes the export several times
   // larger, and a caller who only wants geometry should not pay for it.
-  const sceneTextures = options?.textures ? scene.textures || [] : [];
+  const { textures: sceneTextures, materials } = resolveGltfTextures(
+    scene.textures || [],
+    rawMaterials,
+    Boolean(options?.textures),
+    options?.onLog,
+    options?.imageCodec
+  );
 
   // Narrow each index buffer to UNSIGNED_SHORT where every index fits,
   // which is the overwhelmingly common case and halves the index data.
@@ -695,7 +769,7 @@ export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
       },
     ] : [],
     meshes: gltfMeshes,
-    materials: sceneTextures.length > 0 ? gltfMaterials : stripTextureRefs(gltfMaterials),
+    materials,
     buffers: [
       {
         byteLength: totalBinaryLength,
@@ -734,9 +808,9 @@ export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
  * time here), and they're always empty defaults in Python's/Dart's/
  * .NET's parsed model too (never assigned during parsing; only C++
  * actually populates layer/properties - see item 17). The *resolved*,
- * genuinely nested per-instance tree (with correct layer/properties) is
- * available via `scene_hierarchy` (pass the result of {@link buildScene}
- * as `scene`).
+ * genuinely nested per-instance tree (with correct layer/properties/
+ * attribute_dictionaries) is available via `scene_hierarchy` (pass the
+ * result of {@link buildScene} as `scene`).
  *
  * Export a parsed SkpModel to a metadata JSON object. Pass the result of
  * {@link buildScene} as `scene` to also include mesh/scene-hierarchy data;
@@ -790,13 +864,25 @@ export function toJSON(model: SkpModel, scene?: SkpScene): Record<string, unknow
     transparency: m.transparency,
   }));
 
+  const serializeAttributeDictionaries = (
+    dicts?: Record<string, Record<string, string>>
+  ): Record<string, Record<string, string>> => {
+    const out: Record<string, Record<string, string>> = {};
+    if (!dicts) return out;
+    for (const [dictName, entries] of Object.entries(dicts)) {
+      out[dictName] = { ...entries };
+    }
+    return out;
+  };
+
   const serializeInstanceNode = (node: InstanceNode): any => {
     return {
       name: node.name,
       definition_name: node.definitionName,
       layer: node.layer,
       position_mm: node.positionMm,
-      properties: node.properties,
+      properties: { ...node.properties },
+      attribute_dictionaries: serializeAttributeDictionaries(node.attributeDictionaries),
       children: node.children.map(serializeInstanceNode),
     };
   };
@@ -806,7 +892,8 @@ export function toJSON(model: SkpModel, scene?: SkpScene): Record<string, unknow
     definition_name: m.definitionName,
     layer: m.layer,
     position_mm: m.positionMm,
-    properties: m.properties,
+    properties: { ...m.properties },
+    attribute_dictionaries: serializeAttributeDictionaries(m.attributeDictionaries),
     path: m.path,
   });
 
@@ -837,20 +924,20 @@ export function toJSON(model: SkpModel, scene?: SkpScene): Record<string, unknow
  * SkpFile wrapper class.
  */
 export class SkpFile {
-  private buffer: ArrayBuffer;
+  private buffer: BinaryInput;
 
-  constructor(buffer: ArrayBuffer) {
+  constructor(buffer: BinaryInput) {
     this.buffer = buffer;
   }
 
-  static fromBuffer(buffer: ArrayBuffer): SkpFile {
+  static fromBuffer(buffer: BinaryInput): SkpFile {
     return new SkpFile(buffer);
   }
 
   static open(filePath: string): SkpFile {
     if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-      const fs = require('fs');
-      const path = require('path');
+      const fs = nodeFs();
+      const path = nodePath();
       if (!fs.existsSync(filePath)) {
         throw new Error(`File not found: ${filePath}`);
       }
@@ -858,9 +945,7 @@ export class SkpFile {
       if (ext.toLowerCase() !== '.skp') {
         throw new Error(`Expected a .skp file, got: ${ext}`);
       }
-      const buffer = fs.readFileSync(filePath);
-      const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-      return new SkpFile(arrayBuffer);
+      return new SkpFile(fs.readFileSync(filePath));
     } else {
       throw new Error('SkpFile.open is only supported in Node.js environment');
     }

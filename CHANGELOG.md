@@ -7,6 +7,690 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Python, TypeScript, .NET, Dart and Rust: tag line style name on `Layer` (#285)
+
+- `Layer` in Python (`Layer.line_style: str = ""`), TypeScript (`Layer.lineStyle: string`), .NET (`Layer.LineStyle` as `string`), Dart (`Layer.lineStyle` as `String`), and Rust (`Layer::line_style: String`) now exposes the assigned tag line style name (`"Dash"`, `"Dot"`, `"Solid Basic"`, custom copied styles, or `""` when unset) across both 2021+ VFF (`993A > 8C3C > 913C` resolved through `0802 > ... > 7640 > DC05 / 7740`) and classic 2019–2020 (`CCustomLineStyle`) files, matching `SULayerGetLineStyle` + `SULineStyleGetName`.
+- Fixed C++'s VFF tag line style reader (`collect_layers` in `geometry.cpp`), which previously inspected `903C` (the 4-byte zero tail) instead of `913C` (the var-int line style persistent ID) and therefore left `Layer::line_style` empty on 2021+ VFF files.
+### Fixed — all six languages: preserve whitespace, line breaks, and empty strings in attributes and entity names (#285)
+
+- TypeScript (`packages/typescript/src/geometry.ts`) no longer strips NUL bytes or outer whitespace (`.replace(/\0/g, '').trim()`) from 2021+ VFF string attribute values (`AD38`), attribute keys (`B636`), attribute dictionary names (`B436`), instance names (`6519`), layer/tag names (`8D3C`), or component/group definition names (`7E15`), and no longer drops empty (`""`) VFF attribute keys in `extractAttributeDictionaries` / `extractDynamicProperties`, matching `SUTypedValueGetString`, `SUAttributeDictionaryGetKeys`, `SUAttributeDictionaryGetName`, `SUComponentInstanceGetName`, `SULayerGetName`, and `SUComponentDefinitionGetName`.
+- C++ (`geometry.cpp`) and Rust (`internal/geometry.rs`) now track VFF `B636` attribute keys with `std::optional<std::string>` / `Option<String>` so empty (`""`) keys are preserved instead of skipped, and all six classic (pre-2021 MFC) readers (`legacy.py`, `legacy.ts`, `Legacy.cs`, `legacy.dart`, `legacy.cpp`, `legacy/mod.rs`) now keep `CAttributeNamed` dictionaries whose declared name is `""`, matching VFF and `SUAttributeDictionaryGetName`.
+- 2021+ VFF `materials/<folder>/material.xml` `name` attributes across all six ports now apply XML 1.0 §2.11 end-of-line normalization (`\r\n` / `\r` -> `\n`) and entity decoding without XML §3.3.3 whitespace folding (preserving `\t` and `\n` in Python, .NET, and Dart, normalizing `\r\n` -> `\n` in TypeScript, C++, and Rust, and keeping explicit `name=""` as `""` rather than `"unknown"` in TypeScript, C++, and Rust), matching `SUMaterialGetName`.
+- 2021+ VFF layer/tag resolution across all six ports now maps each `8C3C` layer record's `8F3C > C832 > CC32` material folder back to its exact `8D3C` name (falling back to `material.name[6:]` when `8F3C` is absent), so `SkpModel.layers` preserves `\r\n` and tabs identically to `SULayerGetName`, `layer_id_to_name`, and `layer_hidden`.
+- **Changed results:** 2021+ VFF attribute string values, keys, dictionary names, definition names, layer names, and instance names with leading or trailing spaces, tabs, or line breaks (such as render-plugin XML values ending in `\n`) are now returned verbatim in TypeScript instead of trimmed; empty (`""`) VFF attribute keys in TypeScript/C++/Rust and empty (`""`) classic dictionary names in all six ports are preserved instead of dropped; 2021+ material names in `material.xml` keep literal tabs and `\n` (with `\r\n` normalized to `\n` and `name=""` kept as `""`); and 2021+ layer names in `SkpModel.layers` keep exact `8D3C` bytes (including `\r\n`). Outputs on all 145 existing parseable test files in the repository are unchanged.
+### Changed — TypeScript, .NET, Dart, C++, and Rust: build the classic v17 blank document in code (#559)
+
+- `create` in TypeScript (`src/blank-document.ts`), .NET (`BlankDocument.cs`), Dart (`lib/src/blank_document.dart`), C++ (`src/blank_document.hpp`), and Rust (`src/create/blank_document.rs`) now constructs the empty SketchUp 2017 (`{17.0.1}`, `5,796` bytes) document field by field in code and takes every splice position, option offset, length, store-map slot, and Iso camera / style patch from that builder, matching Python (`openskp._blank_document.build_blank_v17()`).
+- Removed all embedded classic `.skp` template files and byte/base64 arrays from package sources (`packages/typescript/src/scaffold.ts`, `packages/dotnet/OpenSkp/_scaffold/blank_v17.skp` and its `EmbeddedResource` entry, `packages/dart/lib/src/scaffold_data.dart` and `packages/dart/lib/src/scaffold/blank_v17.skp`, `packages/cpp/src/scaffold_blank_v17.hpp`, and `packages/rust/src/create/scaffold_blank_v17.{rs,skp}`), so built packages ship no SDK-written bytes while keeping all written `.skp` output byte-identical.
+
+### Fixed — Python: the IFC attribute-count table was missing from installed packages
+
+- `export/ifc_attr_counts.json` is now part of the wheel and the source distribution. It was never listed as package data, so a pip-installed openskp (1.3.0 to 1.7.0) silently fell back to nine attributes for every IFC entity, and `IfcDoor` and `IfcWindow` (13 attributes in IFC4) were written malformed. A source checkout was not affected.
+- **Changed results:** IFC files written by an installed package now carry the full attribute list for every entity type, as the tests always checked.
+- A test now fails if any data file under `src/openskp/` is not listed as package data.
+### Added — Python, .NET, Dart and C++: per-instance `InstancedNode.hidden` flag (#285, #527)
+
+- `InstancedNode` in Python (`InstancedNode.hidden: Optional[bool] = None`), .NET (`InstancedNode.Hidden` as `bool?`), Dart (`InstancedNode.hidden` as `bool?`), and C++ (`InstancedNode::hidden` as `std::optional<bool>`) now carries each placed component instance's and group's own SketchUp *Hide* flag in `build_instanced_scene` (`BuildInstancedScene` / `buildInstancedScene`), matching TypeScript (`instanced.ts`) and Rust (`instanced_scene.rs`): `False` / `false` on the `ROOT` node, each placement's own `hidden` boolean on child nodes across classic (pre-2021) and 2021+ VFF files, and `None` / `null` / `std::nullopt` when unset or read back from `.frag` (`from_fragments` / `FromFragments` / `fromFragments`).
+
+### Added — TypeScript, .NET and Dart: classic `CViewPage` narrow-scan scene fallback (#285)
+
+- When the full classic (pre-2021) scene reader (`readPageList` / `LegacyPages.ReadPageList`) gives up on a `CViewPage` list with an unrecognized schema, layout, or capture-flags word, TypeScript (`scanPages` in `legacy.ts`), .NET (`LegacyPages.ScanPages` in `LegacyPages.cs`), and Dart (`scanPages` in `legacy_pages.dart`) now fall back to the same narrow tail scan as Python (`legacy._scan_pages`), C++ (`scan_pages_for_layers`), and Rust (`scan_pages_for_layers`), recovering scene `name` and `hidden_layers` (`hiddenLayers` / `HiddenLayers`) for baseline (`0x0c00`) and hidden-layers (`0x0c20`) records while leaving `capture_flags` unset.
+- `skip_typed_ref` in C++ (`legacy.cpp`) and Rust (`legacy/pages.rs`) now also learns prefix-declared `CCamera` / `CDib` class slots when scanning root-only models that carry no `CComponentDefinition` thumbnails, matching Python (`legacy._skip_typed_ref`).
+- **Changed results:** classic `.skp` files whose `CViewPage` records cannot be read in full by `readPageList` now return their narrow-scan scenes (`name` and `hidden_layers`) in TypeScript, .NET, and Dart instead of an empty `pages` list.
+
+### Added — TypeScript, .NET, Dart and C++: definition- and model-level attribute dictionaries across VFF and classic files (#285)
+
+- Classic (pre-2021 MFC) component and group definitions (`CComponentDefinition`) in TypeScript (`Definition.attributeDictionaries`), .NET (`Definition.AttributeDictionaries`), and Dart (`Definition.attributeDictionaries`) now preserve their `CAttributeContainer` dictionaries with native value types instead of discarding the preamble container, matching Python, C++, and Rust.
+- Model-level attribute dictionaries (`SkpModel.attributeDictionaries` / `SkpModel.AttributeDictionaries` / `SkpModel::attribute_dictionaries`) are now read in TypeScript, .NET, and Dart from both 2021+ VFF (`F601 > 8813 > D007`) and classic pre-2021 header `CAttributeContainer` records, and in C++ from classic pre-2021 headers as well (excluding SketchUp's internal `ModelProperties` record), and are shared on the implicit root definition (`model.root` / `model.Root` / `model.root()`) across all six languages (including VFF `root().parsed_dictionaries` in C++ and Rust).
+- `build_scene` (`buildScene` / `SkpFile.BuildScene` / `openskp::build_scene`) in TypeScript, .NET, Dart, and C++ now populates `InstanceNode.definitionAttributeDictionaries` / `DefinitionAttributeDictionaries` / `definition_attribute_dictionaries` with the placed definition's stringified dictionaries (including `dynamic_attributes` formulas and option definitions; empty on `ROOT`), matching Python and Rust.
+### Changed — Python: build the classic v17 blank document in code (#559)
+
+- `openskp.create` now constructs the empty SketchUp 2017 (`{17.0.1}`) document field by field in code via `openskp._blank_document.build_blank_v17()`, computing every splice position, option offset, length, and MFC store-map slot directly rather than reading a bundled `.skp` template or scanning for offsets at run time.
+- Removed `packages/python/src/openskp/_scaffold/blank_v17.skp` and the `_scaffold/*.skp` package-data rule from `packages/python/pyproject.toml`, so Python wheels ship no SketchUp-written `.skp` files while keeping written classic `.skp` output byte-identical.
+- Documented the classic MFC wire primitives and the complete 5,796-byte v17 blank document field by field in `docs/BINARY_FORMAT.md`.
+
+### Fixed — all six languages: unnamed painted materials and instanced inherited-material variant keys (#559)
+
+- TypeScript's `buildScene`, `buildInstancedScene`, and `parseSkp` now resolve painted materials on instances, groups, and faces when the material's name is empty (`""`) instead of treating `""` as absent and dropping the material's colour, opacity, texture, and UV tile scale (Python's `resolve_material` now checks `is not None` explicitly as well).
+- `build_instanced_scene` (`buildInstancedScene`, `InstancedSceneBuilder.Build`) across all six ports now includes every inherited-material property that affects local face groups (name, RGB, opacity/transparency, colorize state, texture byte content, and tile scale) in each `InstancedMeshResource`'s variant key, so placements of one definition painted with distinct materials sharing a name and colour no longer collide onto one mesh resource.
+### Added — TypeScript, .NET and Dart: `attribute_dictionaries` in JSON metadata export (#285)
+
+- `toJSON(model, scene)` in TypeScript, `JsonExport.ToDict(model, scene)` in .NET, and `toJson(model, scene)` in Dart now include `attribute_dictionaries` alongside `properties` on every `scene_hierarchy` node and `mesh_index` entry, matching Python (`json_export.py`, `glb.py`, `instanced_glb.py`), C++ (`json_export.cpp`), and Rust (`json_export.rs`).
+### Added — all six languages: face-anchored `TextEntity.point` resolution (`conn_kind == 7` / `0x5209 == 7`) (#559)
+
+- Classic (SketchUp 3–2020) `CText` annotations anchored on a `CFace` (`conn_kind == 7`) and 2021+ VFF `0x55F0` text annotations with connection kind `0x5209 == 7` now resolve `TextEntity.point` (`point` / `Point`) across Python, TypeScript, .NET, Dart, C++, and Rust to the same 3D coordinate returned by SketchUp's `SUTextGetPoint`: `P_0 + (c0 * du_span) * u_hat + (c1 * dv_span) * v_hat + c2 * n_hat` in the target face's outer-loop frame (where `P_0` is the first outer-loop vertex, `u_hat` is the unit edge vector to the first distinct outer-loop vertex, `v_hat = n_hat x u_hat`, and `(du_span, dv_span)` are the outer loop's projected spans along `(u_hat, v_hat)`), lifted into the owning definition or model root through any component or group instance path.
+- **Changed results:** face-anchored texts that previously returned `point = None` (`null` / `std::nullopt`) now carry their resolved 3D attachment point (for example `capilla_quiroz_v17.skp`'s `"4.06 m²"` resolves to `(19.346940925615975, 154.92910008345638, 112.92862002631385)`, matching `SUTextGetPoint`).
+
+### Fixed — all six languages: classic `CText` anchor and delimiter edge-case parity (#559)
+
+- Classic (pre-2021) `CText` vertex anchors (`conn_kind == 2`) in Python, TypeScript, .NET, and Dart now require `connection_paths.extra` (`paths[0]`) to be null alongside empty instance path lists before resolving `point` to a local `CVertex`, matching C++, Rust, and `_read_dimlinear`.
+- Classic `CText` delimiter scanning (`_text_delimiter` / `textDelimiter` / `TextDelimiter` / `_textDelimiter`) in Python, TypeScript, .NET, and Dart now requires the 11-byte arrow/leader block before `FF FE FF` to start at or after the post-font cursor (`idx >= r.pos + 11`), matching C++ and Rust, and the unanchored `ctype == 2` fallback scan across all six ports now checks `q + 34 <= idx - 63` before reading the 2-byte vertex slot so it never reads into `label_point`.
+### Changed — all six languages: SketchUp material names on scenes and GLB files (#285)
+
+- `build_scene` and `build_instanced_scene` in TypeScript (`buildScene` / `buildInstancedScene`), .NET (`SkpFile.BuildScene` / `BuildInstancedScene`), Dart (`buildScene` / `buildInstancedScene`), C++ (`openskp::build_scene` / `build_instanced_scene`), and Rust (`build_scene` / `build_instanced_scene`) now preserve each painted SketchUp material's `name` on `gltf_materials` (`gltfMaterials` / `GltfMaterials`) and include it in face-group and material deduplication keys, matching Python (`scene.py`, `instanced_scene.py`). Unpainted face materials continue to omit `name`.
+- Flat and instanced GLB exports across all six languages (`openskp.export.glb` / `instanced_glb`, `toGLB` / `toInstancedGLB`, `GlbExport.ToGlb` / `InstancedGlbExport.ToInstancedGlb`, `toGlb` / `toInstancedGlb`, `openskp::to_glb` / `to_instanced_glb`, and Rust `to_glb` / `to_instanced_glb`) now write each named material's `name` into glTF `materials[]` and keep differently named materials of the same colour separate in Python's `trimesh`-backed GLB exports as well.
+- **Changed results:** differently named SketchUp materials that share the same colour, opacity, and texture now stay separate primitives and materials in TypeScript, .NET, Dart, C++, and Rust scenes and GLB files (and in Python GLB files) instead of merging into one unnamed material, and OBJ/MTL exports in those five ports emit sanitized SketchUp material names on `.skp`-built scenes rather than `Material_0`, `Material_1`, …
+
+### Fixed — C++ and Rust: leading empty array elements in stringified attributes (#642)
+
+- `ParsedAttribute::to_string` in C++ and `Display for ParsedAttribute` in Rust now emit a comma before every element after index `0` instead of checking whether the output string is non-empty, so arrays starting with `null`, `""`, or `[]` (such as `[null, "x"]` -> `",x"` and `[null, null]` -> `","`) match Python, TypeScript, .NET, and Dart in `properties` and scene `attribute_dictionaries`.
+### Fixed — all six languages: valid IFC2X3 STEP export (#658)
+
+- `to_ifc(..., schema="IFC2X3")` (`toIFC`, `IfcExport.ToIfc`, `toIfc`, `openskp::to_ifc`) now emits `IFC2X3`-valid geometry and product attributes across all six ports without changing `IFC4` output:
+  - Surface meshes are written as `IfcFacetedBrep` over `IfcClosedShell` (`'Brep'` shape representation) when manifold and closed, or `IfcFaceBasedSurfaceModel` over `IfcConnectedFaceSet` (`'SurfaceModel'` shape representation) when open, using welded `IfcCartesianPoint` / `IfcPolyLoop` / `IfcFaceOuterBound` / `IfcFace` topology instead of the `IFC4`-only `IfcTriangulatedFaceSet` and `IfcCartesianPointList3D`.
+  - Loose circular arcs and circles are written as `IfcTrimmedCurve` over `IfcCircle` (single arc), `IfcCircle` (full 360° circle), or `IfcCompositeCurve` of `IfcCompositeCurveSegment`s (multi-segment arc), falling back to `IfcPolyline` when degenerate, instead of the `IFC4`-only `IfcIndexedPolyCurve` and `IfcArcIndex`.
+  - `IfcBuildingElementProxy`'s ninth attribute is written as `.ELEMENT.` (`CompositionType : OPTIONAL IfcElementCompositionEnum` in `IFC2X3`, rather than `IFC4`'s `.NOTDEFINED.`), and required `IFC2X3` enum ninth attributes such as `IfcRoof.ShapeType` default to `.NOTDEFINED.` instead of `$`.
+
+### Changed — Dart: colorized textures are baked into GLB files (#285)
+
+- `toGlb` / `exportGlb` and `toInstancedGlb` / `exportInstancedGlb` with `textures: true` bake colorized PNG textures out of the box (using the existing `package:archive` dependency, shift or tint within 1/255 of SketchUp's own result) with a white material factor, once per colour, with no new dependency.
+- Colorized JPEG textures are baked at quality 95 when a synchronous `SkpImageCodec` (`decode` / `encode`, for example `package:image`) is passed via `imageCodec:`; without `imageCodec`, JPEG textures are still embedded and colorized ones keep the tinted factor, with one warning.
+- JPEG textures lose their EXIF `APP1` block (orientation included) without being re-encoded, and textures above 178,956,970 pixels (read from the header before decoding) or ones that fail to decode keep their source bytes and the tinted factor, with one warning.
+### Fixed — all six languages: face sides with different materials of the same colour stay separate (#697)
+
+- `build_scene` and `build_instanced_scene` (and GLB / instanced GLB exports) merge a face's front and back into one `doubleSided` primitive only when both sides resolve to the same material, or both are unpainted with the same colour. Previously, matching RGB colours (and colorize modes) merged the two sides even when their materials differed, putting a front texture or material onto a plain or unpainted back of the same colour (and dropping a distinct back texture of the same colour).
+### Added — all six languages: `Model.color_by_tag` style setting (#697)
+
+- `SkpModel` now exposes SketchUp's *Color by Tag* (`DisplayColorByLayer`) style setting as `color_by_tag` (Python, C++, Rust), `colorByTag` (TypeScript, Dart), and `ColorByTag` (.NET), read from the active rendering options in `model.dat` (`0x01FB > 0x733C > 0x7347`) in 2021+ files and from `CRenderingOptions` after the model camera in classic SketchUp 4–2020 files (`false` when off or absent, with scene output unchanged).
+### Changed — Rust: colorized textures are baked into GLB files (#285)
+
+- `to_glb` / `export_glb` and `to_instanced_glb` / `export_instanced_glb` with `with_textures(true)` bake colorized PNG textures out of the box (using the in-tree `inflate` / `deflate` / `zip` modules, shift or tint within 1/255 of SketchUp's own result) with a white material factor, once per colour, keeping the crate dependency-free.
+- Colorized JPEG textures are baked at quality 95 when a synchronous `ImageCodec` (`decode` / `encode`) is passed via `GlbOptions::with_image_codec` or `InstancedGlbOptions::with_image_codec`; without a codec, JPEG textures are still embedded and colorized ones keep the tinted factor, with one warning.
+- JPEG textures lose their EXIF `APP1` block (orientation included) without being re-encoded, and textures above 178,956,970 pixels (read from the header before decoding) or ones that fail to decode keep their source bytes and the tinted factor, with one warning.
+
+### Changed — .NET: colorized textures are baked into GLB files (#285)
+
+- `GlbExport.ToGlb` / `ExportGlb` and `InstancedGlbExport.ToInstancedGlb` / `ExportInstancedGlb` with `Textures = true` bake colorized PNG textures out of the box (using the BCL's `DeflateStream` on `netstandard2.0`, shift or tint within 1/255 of SketchUp's own result) with a white material factor, once per colour, with no new dependency.
+- Colorized JPEG textures are baked at quality 95 when a synchronous `ISkpImageCodec` (`Decode` / `Encode`, for example `StbImageSharp` + `StbImageWriteSharp`) is passed on `GlbOptions.ImageCodec` or `InstancedGlbOptions.ImageCodec`; without `ImageCodec`, JPEG textures are still embedded and colorized ones keep the tinted factor, with one warning.
+- JPEG textures lose their EXIF `APP1` block (orientation included) without being re-encoded, and textures above 178,956,970 pixels (read from the header before decoding) or ones that fail to decode keep their source bytes and the tinted factor, with one warning.
+### Fixed — all six readers: SketchUp 3 curves, painted instances, fonts, guide lines and zero-material headers (#284)
+
+- SketchUp 3 (`{3.0.x}`) `CCurve` and `CArcCurve` records carry no `CAttributeContainer` preamble and open with two `CEdge` pointers (first and last edge of the curve), serializing the last edge inline when the curve is first reached from its starting edge. Reading them as post-V3 curves stopped inside the curve record and failed in face loops with `edge-use parent slot ... != current loop`.
+- Painted `CComponentInstance` and `CGroup` placements in SketchUp 3 open with their `CMaterial` pointer rather than a `CAttributeContainer` (just like `CFace`), preserving `Instance.material_id` across all six ports and fixing a `MaterialRec` cast failure in Dart.
+- SketchUp 3 `CSkFont` records carry no `CAttributeContainer` preamble and end with a 6-byte size/flags block rather than the 15-byte SketchUp 4+ block, fixing `CText` annotations in SketchUp 3 models (which previously failed or left root entities unread).
+- SketchUp 3 `CConstructionLine` records store only `point` and `direction` (infinite guides, with no `start`/`end` parameters or trailing block), and zero-material SketchUp 3 files step back 4 bytes before the first `CLayer` class declaration rather than 8.
+
+### Fixed — TypeScript, .NET and Dart: texture applied size on positioned faces and circles (#696)
+
+- `addFace`/`AddFace` and `addCircle`/`AddCircle` (at the model root and inside component definitions) now solve `frontUv`/`backUv` in SketchUp's normal-derived basis (`|Z x n| < 1e-3` horizontal tolerance, `(-1, 0, 0)` downward X axis) and scale pin coordinates by the material's `(appliedWidth, appliedHeight)`, matching Python, C++ and Rust.
+- `openExisting`/`OpenExisting` (including C++ and Rust) and `toTypeScriptCode`/`ToCSharpCode`/`toDartCode` preserve a textured material's real applied width and height instead of resetting `appliedHeight` to `1.0`, while keeping pinned and default-projected UVs intact.
+- **Changed results:** the scenes of TypeScript, .NET and Dart now project a face's texture in SketchUp's own basis, as Python does since 1.3.0 (a nearly horizontal face counts as horizontal, and a downward face uses the downward X axis). Texture coordinates in their GLB, OBJ and other exports change for such faces and now match Python and SketchUp.
+
+### Changed — TypeScript: colorized textures are baked into GLB files (#285)
+
+- `toGLB` and `toInstancedGLB` with `{ textures: true }` bake colorized PNG textures out of the box (using the existing `fflate` dependency, shift or tint within 1/255 of SketchUp's own result) with a white material factor, once per colour.
+- Colorized JPEG textures are baked at quality 95 when a synchronous `imageCodec` (`decode` / `encode`, for example `jpeg-js`) is passed on `GlbOptions` or `InstancedGlbOptions`; without `imageCodec`, JPEG textures are still embedded and colorized ones keep the tinted factor, with one warning.
+- JPEG textures lose their EXIF `APP1` block (orientation included) without being re-encoded, and textures above 178,956,970 pixels (read from the header before decoding) or ones that fail to decode keep their source bytes and the tinted factor, with one warning.
+### Fixed — all six languages: per-face tag colours with `unpainted_faces="tag"` (#697)
+
+- With `unpainted_faces="tag"` (and in SketchUp 3 files that carry no face colours), `build_scene` and `build_instanced_scene` give each unpainted face side its own tag's colour (`Face.layer`), falling back to the enclosing placement's tag colour only when the face itself is untagged (`Layer0`), matching SketchUp's *Color by Tag* view. Previously one fallback tag colour was chosen per component definition.
+
+### Added — Python: `openskp info` and `openskp convert` on the command line (#570)
+
+- `openskp info FILE` prints the SketchUp version, units, counts of definitions, instances, faces, tags and materials, and the tag and material names; `openskp convert FILE OUTPUT` writes GLB, OBJ, STL, PLY, DXF, IFC or JSON, picked from the extension. `openskp FILE` still works and runs `info` (by @isyanpcr, #689).
+
+### Fixed — all six writers: three bugs found with SketchUp's own library (#693)
+
+- A face with both a texture placement (`front_uv`/`back_uv`) and attributes lost its attribute dictionaries in SketchUp. The dictionaries are now written before the texture coordinates, the order SketchUp itself uses.
+- Python, C++ and Rust: `add_circle` scales `front_uv`/`back_uv` by the texture size, as `add_face` does, so the same pins place a texture the same way on a circle and on a face.
+- A polyline, arc or circle drawn over edges that already exist no longer makes SketchUp drop the curve: the existing edges stay out of it, and each run of at least two new edges becomes its own curve. A polyline that runs back over itself writes one edge instead of overlapping copies.
+
+### Changed — C++: colorized textures are baked into GLB files (#285)
+
+- `to_glb` / `export_glb` and `to_instanced_glb` / `export_instanced_glb` with `textures = true` write a colorized texture with SketchUp's colour already applied (shift or tint, within 1/255 of SketchUp's own result) and a white material factor, instead of the plain texture times the colour. A JPEG stays a JPEG (quality 95, 4:4:4 without chroma subsampling), a PNG stays a PNG; each texture is baked once per colour, with no new dependency.
+- JPEG textures lose their EXIF `APP1` block (orientation included) without being re-encoded: SketchUp ignores the orientation, browsers would apply it.
+- A texture larger than 178,956,970 pixels (the limit Pillow uses in Python), or one that cannot be decoded, is not baked: it keeps its own bytes and the tinted factor, with one warning. A small file that declares a huge image can no longer make the export allocate gigabytes.
+
+### Fixed — Rust: STL exports of painted models can be printed (#601)
+
+- A face painted differently on its two sides was written twice, once per side, so the solid had no volume. STL holds one copy of each face now, as in the other five languages (by @vantruong-dang, #688).
+- `GlbPrimitive` and `LocalPrimitive` have a new field, `back_triangles` (the back copies); code that builds them field by field needs it.
+
+### Changed — Python: colorized textures are baked into GLB files (#285)
+
+- `export_glb(..., textures=True)` and the instanced GLB export write a colorized texture with SketchUp's colour already applied (shift or tint, within 1/255 of SketchUp's own result) and a white material factor, instead of the plain texture times the colour. A JPEG stays a JPEG (quality 95, no chroma subsampling), a PNG stays a PNG; each texture is baked once per colour.
+- JPEG textures lose their EXIF block (orientation included) without being re-encoded: SketchUp ignores the orientation, browsers would apply it.
+- Without Pillow, PNG and JPEG textures are still embedded; colorized ones then keep the tinted factor, with one warning.
+
+### Added — .NET: XML documentation in the packages
+
+- `OpenSkp` and `OpenSkp.Fragments` ship their XML documentation, so IDEs show the comments of the public API.
+
+### Changed — Rust: package metadata
+
+- `Cargo.toml` names the readme, homepage, repository and documentation, and the published crate leaves out the test fixtures.
+
+### Added — TypeScript: `Uint8Array` and Node.js `Buffer` input
+
+- `parseSkp`, `buildScene`, `buildInstancedScene`, `openExisting`, `extractThumbnail`, `SkpFile.fromBuffer` and `fromFragments` take any `Uint8Array` (also a Node.js `Buffer`) besides an `ArrayBuffer`, without a copy.
+
+### Added — Python: VFF annotations, guides, section planes and scenes
+
+- `create_vff()` now writes leader/screen texts, free linear dimensions, construction lines/points, named/symboled section planes (with active section) and scenes, plus a VFF-only `set_camera` for the model start camera. Its shared methods follow `create.py`'s signatures and error messages; texts/dimensions/guides/section planes work at the root and inside component/group definitions.
+- The 2021+ reader gains section-plane extraction (plane, name, label, hidden) for root and definition entities, alongside its existing text/dimension/guide reading.
+
+### Added — Python: native VFF (SketchUp 2021+) writer core
+
+- New `openskp.create_vff` module: builds modern VFF files by extending a SketchUp-written template's `model.dat` record tree, recomputing the archive CRCs and header integrity word and giving the document a fresh GUID/save time. The bundled template is an empty SketchUp 2025 document.
+- Core scope: faces (holes, edge hidden/soft/smooth flags and `auto_triangulate`), solid-colour materials, tags, component definitions (including always-faces-camera/shadows-face-sun and explicit GUIDs), instances, and (nested) groups. Shared methods follow `create()`'s names, argument order, defaults and `SkpWriteError` cases; `set_guid` and default `set_document_options` are supported.
+- Material and tag archive folder names follow SketchUp's own sanitising, `_N` collision suffixes (with its drive-prefix fallback for names like `a:b`), case-insensitive collision matching and long-name truncation. Case-variant material names get SketchUp's bare-counter rename (`wood1`) and case-variant tags resolve to the existing tag.
+- Texture materials (PNG/JPEG, applied size, opacity, average colour), per-face `front_uv`/`back_uv` placement, attribute dictionaries on entities and the model, and polyline/circle/arc curves. `add_texture_material` keeps `create()`'s signature; bytes, `image_name` and `average_color` are VFF-only keyword extras.
+- Texts/dimensions/guides/section planes and scenes are follow-up work; `open_existing()` and `add_image` do not yet extend VFF sources.
+
+## [1.7.0] — 2026-11-25 — all 5 languages
+
+> What most readers will notice, from the entries below (everything since 1.6.0):
+>
+> - **Privacy: `open_existing()` no longer writes your temporary folder, with your user name, into
+>   the files you save (#667).** Files saved by earlier versions still hold that path.
+> - **Models look as they do in SketchUp.** Unpainted faces take the model's own front and back face
+>   colours instead of their tag's colour (#533); GLB files hold plain colours in linear light
+>   (#650) and plain textures without darkening (#657); a component's own paint, tag and inherited
+>   texture are used in classic files too (#596, #634); two different textures of equal size are no
+>   longer mixed up (#645).
+> - **More files open, and more of what is in them.** SketchUp 2019 and 2020 files whose tags carry a
+>   line style open in every language (#514); scenes of SketchUp 2015 to 2020 files are no longer
+>   lost (#632, #661); texts, dimensions and guides keep their tag, visibility and owner (#618 to
+>   #623); damaged files fail with one clean error (#588), and a classic file that could only be
+>   read in part says so (#552).
+> - **Scenes** (SketchUp's tabs): they are on `Scene` and `InstancedScene` (#593), with the entities
+>   each scene hides (#472) and the properties it saves (@ultracat in #660).
+> - **npm:** `SkpFile.open`, `save` and the file exports work in Node.js with `import` too; they threw
+>   `Dynamic require of "fs" is not supported`.
+> - **STL files of painted models can be printed** (#601; Python by @rayw-lab in #627; not in Rust
+>   yet), and **IFC and DXF** exports are stricter and more complete: curves as annotations, names
+>   with any character, real units (#285).
+> - **TypeScript, .NET, Dart and C++ catch up with Python:** face and edge tags, loose edges as
+>   curves and arcs, several attribute dictionaries per entity, 2021+ boolean and time values
+>   (time: @zbyte64 in #652), document options in the writers.
+> - **Python** ships type hints (`py.typed`, by @tridev-tej in #580). **Rust** (not on crates.io yet)
+>   has scale-handle masks, the Hide flag and the dictionaries of classic files, by
+>   @francisreboucas in #656.
+> - Examples: a bill of materials in Python (@rayw-lab in #595) and a page with three.js
+>   (@kupkoXD in #649). Thank you all!
+>
+> **Upgrade notes.** Code that only reads a model rarely has to change, but results differ:
+>
+> - *Colours in scenes and GLB.* For the old colours of unpainted faces pass
+>   `unpainted_faces="tag"` (`unpaintedFaces`, `UnpaintedFaces`, `ParseOptions::unpainted_faces`).
+>   Where a model's front and back colours differ, an unpainted face is two single-sided triangle
+>   sets; `Scene.surface_primitives` gives one copy of each face. Remove any sRGB-to-linear
+>   conversion you did after loading an openskp GLB.
+> - *IFC in TypeScript, .NET and Dart:* the default scale is millimetres, the unit the file declares
+>   (it was inches). Remove a conversion of your own.
+> - *Tags in scenes:* an untagged placement takes its faces' tag only when all of them have the same
+>   one; a placement with its own or an inherited tag keeps it.
+> - *GUIDs* (`Definition.guid`, `Instance.guid`) in Python, TypeScript, .NET, Dart and Rust are in the
+>   order SketchUp shows; strings stored from earlier versions differ. C++ had this already.
+> - *Materials* of 2021+ files no longer include tag colours (`Layer_<tag>`).
+> - *Errors:* damaged files raise `SkpParseError` (`SkpParseException`); `BadZipFile`, `KeyError` and
+>   the like no longer escape. NaN and infinite coordinates are refused by the IFC and DXF exports.
+>   Warnings go to the log only, never to the console.
+> - *Scene `properties`* of 2021+ files in TypeScript, .NET and Dart hold the dynamic attributes,
+>   numbers included, instead of the text of every dictionary.
+> - *Python DXF* always uses the built-in writer, also when `ezdxf` is installed.
+> - *Dart:* classes that **implement** `Edge`, `Face`, `Definition` or `GeometryHost` need the new
+>   members. *.NET:* recompile, some methods have new optional parameters. *C++:* recompile, public
+>   structs have new fields. *Rust:* `to_ifc` returns a `Result`, `ImageOptions` is no longer `Copy`,
+>   and structs built field by field have new fields.
+
+### Fixed — TypeScript: reading and writing files failed in Node.js with `import`
+
+- `SkpFile.open`, `openExisting` with a path, `SkpBuilder.save`, `exportDXF`, `exportIFC`, `exportOBJ`, `exportPLY` and `exportSTL` threw `Dynamic require of "fs" is not supported` when the package was loaded with `import` (the ES module build); `require` worked. CI runs the built package both ways now.
+
+### Fixed — C++: `export_dxf` and `export_fragments` threw for a path without a folder
+
+- `export_dxf(scene, "model.dxf")` failed with `create_directories`.
+
+### Changed — packages
+
+- The Python, npm and C++ packages contain the licence. The pub.dev package no longer contains the tests (3 MB), the Python source distribution no longer contains tests without their fixtures, and `cmake --install` no longer installs the private FlatBuffers header.
+
+### Fixed — Python: `openskp --help` looked for a file of that name
+
+- It prints the usage now, and `openskp --version` the version.
+
+### Fixed — All 6 languages and the web viewer: textures came out too dark in GLB files (#657)
+
+- A GLB with embedded textures multiplied every image by the material's colour, which for a plain textured material is the average of the image. It is white now (`[1, 1, 1, opacity]`), as in SketchUp 2025's own export. **Exported GLB files and the web viewer look brighter**; the scenes' `gltf_materials` are unchanged, so Fragments, DXF, IFC, OBJ, PLY and GLB without textures keep the average colour.
+- TypeScript, .NET, Dart, C++ and Rust mark a colorized texture in their scenes and GLB files as Python does (`extras: {"sketchup": {"colorized": true, "colorize_type": 0 | 1}}`; in C++ and Rust `colorized` and `colorize_type` on `GltfMaterial`). Colorized textures keep their tint. A plain and a colorized material with the same colour and image stay two, and a face painted with one of each on its sides stays two-sided.
+
+### Fixed — Python, TypeScript, .NET, Dart & C++: STL exports of painted models can be printed (#601)
+
+- A face painted differently on its two sides was written twice, once per side, so the solid had no volume. STL holds one copy of each face now (Python by @rayw-lab, #627). The scenes carry the triangle offsets of the second copies (`backTriangles` / `BackTriangles` / `back_triangles`); exports with colours are unchanged. Rust follows.
+
+### Fixed — All 6 languages: 2019 and 2020 files with a line style on a textured tag failed to open (#514)
+
+- The line style is read after a textured tag too. C++ has `Layer::line_style` for classic 2019 and 2020 files, as for 2021+.
+
+### Fixed — Python, TypeScript, .NET, Dart, C++ & Rust: `open_existing()` and generated code wrote the local temporary path into the file (#667)
+
+- Opening a file with `open_existing()` and saving it replaced each texture's file name by the path of a temporary file, **with the user name of the person who saved it**; code made by `to_python_code` and its counterparts did the same. The names are kept now (TypeScript only lost an empty one). **Files saved by earlier versions still hold that path**: open and save them from the original again if that matters to you.
+- `add_texture_material` and `add_image` take an optional stored file name (`filename`) in Python, .NET, Dart and C++; in Rust `add_texture_material_with_options` and `ImageOptions::filename` (`ImageOptions` is no longer `Copy`).
+
+### Fixed — All 6 languages: scenes of 2015 to 2020 files that save shadows or axes alone (#661)
+
+- A scene that saves the shadows without the axes, or the axes without the shadows, made the reader lose **all** scenes of the file. The two sections had the wrong length, and the errors cancelled out only when both were saved. 2015 and 2016 files written through SketchUp's C API lost their scenes too (they have no persistent ids).
+
+### Added — All 6 languages: face and edge tags, loose-edge curves and arcs, IFC4 conformance and DXF safety (#285)
+
+- **Tags of faces and edges** (`layer`) in TypeScript, .NET and Dart, as in Python, C++ and Rust. An untagged placement takes its definition's face tag only when every face has the same tag; a placement with its own or an inherited tag keeps it. Dart classes that **implement** `Edge`, `Face` or `Definition` must add the new members.
+- **Loose edges as curves** in the scenes of TypeScript, .NET, Dart and C++: `curve_sets` (baked) and `curve_resources` (instanced), with real arcs where the edges are one (also in mirrored placements; Python and Rust too), and `include_curve_sets` to leave them out. All six languages round coordinates alike.
+- **IFC**: curves as annotations, names with any character (control characters and line breaks too), proper GlobalIds, attribute counts per schema, and the `Closed` flag of meshes in TypeScript, .NET, Dart and C++. NaN and infinite values raise an error before a file is made; in Rust `to_ifc` returns a `Result`. **The default scale of TypeScript, .NET and Dart changes from inches to millimetres**, the unit the file declares; tag visibility, plugin attributes and element names are ported to them. .NET: `ToIfc`, `ExportIfc` and `ClassifyElement` have new optional parameters (recompile).
+- **DXF** (Python, TypeScript, .NET, Dart): layer names with any character, no two layers merged, meshes over 32,767 vertices or faces written as single faces; NaN, infinite values and malformed meshes are refused.
+
+### Added — All 6 languages: which properties a scene saves
+
+- `Page.capture_flags` is the u32 a scene stores for the boxes ticked under "Properties to save": tag `7149` of the `7148` record in 2021+ files, and the u32 after the description in classic files. It is `None` when the reader found none, or when the classic fallback scan read a word with bits above `0x1FF`. `use_camera`, `use_rendering_options`, `use_shadow_info`, `use_axes`, `use_hidden_layers`, `use_section_planes`, `use_hidden_geometry` and `use_hidden_objects` read its bits.
+- This tells apart the two meanings of an empty `hidden_entity_ids`: a scene that hides nothing (`use_hidden_objects` is `True`: picking it shows every object) and one that doesn't save hidden objects (`False`: picking it leaves them alone).
+- Before SketchUp 2020.1, one bit (`0x010`) covered hidden geometry and hidden objects together. When neither of the split bits (`0x080`, `0x100`) is set, it answers for both.
+- The same in TypeScript, .NET, Dart, C++ and Rust (`captureFlags` / `CaptureFlags` / `capture_flags`, the `use…` properties and the `PAGE_USE_*` bits; in TypeScript they are plain properties of `Page`, and `pageCaptureFlags()` makes them from a number). C++ and Rust: code that builds a `Page` field by field has one more field.
+
+### Added — Rust: scale-handle masks, an instance's Hide flag, and definition and classic attribute dictionaries (#285)
+
+- `Definition::no_scale_mask`, SketchUp's scale-grip suppression mask (bits 0-6: X, Y, Z, XZ, YZ, XY, XYZ; unknown bits kept), on definitions and on the root (the model's own), read from classic and 2021+ files, written through `DefinitionOptions::no_scale_mask` and `DocumentOptions::no_scale_mask`, and kept by `open_existing` and `to_rust_code` (C++ #519). Code that builds `DocumentOptions` or `DefinitionOptions` with every field listed needs `..Default::default()`.
+- `InstancedNode::hidden`, the placement's own Hide flag: `Some(false)` on the root, `None` on a scene read back from Fragments (TypeScript #527).
+- `InstanceNode::definition_attribute_dictionaries`: the placed definition's dictionaries, stringified once per definition (Python #530).
+- Classic (pre-2021) files keep their definitions' attribute dictionaries and the model's own (read from the header region, without `ModelProperties`), so `Definition::parsed_dictionaries`, `SkpModel::attribute_dictionaries` and the scene's definition dictionaries are no longer empty for them (Python #532). On the 125 Rust and Python fixtures the dictionary names and key counts match Python's for the model and every definition.
+
+### Fixed — All 6 languages: time values in 2021+ attribute dictionaries (#652)
+
+- `AC38` values (Unix seconds) are read as unsigned integers, as the time type of classic files; they were null. Rust gives `ParsedAttribute::Time`, .NET a `uint`.
+
+### Fixed — All 6 languages: GLB exports write plain colours in linear light (#650)
+
+- glTF wants `baseColorFactor` in linear light; both GLB exporters wrote the sRGB numbers, so viewers showed plain colours washed out. **Exported GLB files look different (darker, as in SketchUp).** For materials with an embedded texture see #657 above; `gltf_materials` of the scenes stays sRGB. Remove any sRGB-to-linear conversion you did after loading an openskp GLB.
+
+### Added — Python, TypeScript, .NET & Dart: guides inside component definitions, guide tags and hidden guides (#618, #619)
+
+- The writers take construction lines and points inside a component definition, and `open_existing` replays them. A definition whose only guides can't be replayed (half-bounded or zero length) is skipped instead of failing, in all six languages. Guides with NaN or infinite values are rejected.
+- `ConstructionLine` and `ConstructionPoint` have `layer` and `hidden`, read and written.
+
+### Added — Python, TypeScript, .NET & Dart: where a linear dimension's line lies (#621)
+
+- `plane_x`, `normal`, `offset` and `offset_vector` on linear dimensions, and `offset_vector` on `add_dimension`.
+- Dart: `GeometryHost` has two new methods (`addConstructionLine`, `addConstructionPoint`); classes that **implement** it must add them, classes that extend it don't.
+
+### Fixed — Python, TypeScript, .NET, Dart & Rust: component GUIDs read as SketchUp shows them (#622)
+
+- `Definition.guid` and `Instance.guid` use the canonical byte order, as SketchUp and C++ do. **GUID strings change** for anyone who stored them, also in JSON and Fragments output.
+- The writers give each definition its own random GUID and accept an explicit `guid`; Rust also writes a random file GUID.
+- 2021+ component definitions have their attribute dictionaries.
+- Python, TypeScript, .NET and Dart decode 2021+ boolean attribute values (they were null), in the dictionaries of definitions, instances and the model. As text they are `1` and `0`, as in classic files, C++ and Rust.
+
+### Fixed — Python, TypeScript, .NET, Dart & Rust: tags, visibility and owner of dimensions and texts (#623)
+
+- Dimensions and texts keep `layer` and `hidden`. Those of 2021+ files that lie inside a component belong to its definition, in its own coordinates, instead of to the model.
+- Texts have their leader and screen placement (`screen_position`, `leader_type`, `arrow_type`, `display_leader`), read and written. Screen texts of classic files give `label_point=(0, 0, 0)`, as in C++.
+- Text and dimension calls are checked completely before anything is written, so a rejected call leaves the builder usable.
+
+### Added — TypeScript, .NET, Dart, C++ & Rust: a warning for textures a scene can't carry, and an option to keep them (#635)
+
+- A texture that is neither PNG nor JPEG is reported once through the log callback instead of vanishing. `originalTextures` / `OriginalTextures` / `original_textures` keeps it in `scene.textures` in its own format; the GLB exporters leave such an image out.
+
+### Fixed — All 6 languages: two different textures of equal size were mixed up in scenes (#645)
+
+- Images were told apart by their length and first 16 bytes, which are the same in every PNG. Now the whole content counts.
+
+### Fixed — TypeScript, .NET & Dart: scene `properties` of 2021+ files (#642)
+
+- They hold the instance's dynamic attributes, numbers included, instead of the text entries of every dictionary.
+
+### Fixed — Python, TypeScript, .NET, Dart & C++: damaged files raise the parse error (#588)
+
+- Damaged containers and records no longer escape as `BadZipFile`, `KeyError`, `InvalidDataException`, `RangeError`, `std::out_of_range` and the like; missing or unreadable files keep their own errors. The original error is the cause.
+- Python: a classic file cut inside its layer list no longer hangs. A classic file cut inside its entities is read in part, with `unread_root_entities`.
+
+### Added — Python, TypeScript, .NET, Dart & Rust: entities hidden by scenes and persistent entity ids (#472, #501, #521)
+
+- `Page.hidden_entity_ids` (`hiddenEntityIds`, `HiddenEntityIds`) lists what each scene hides, as persistent ids; match them with `Instance.id` and the new `Edge`/`Face` `persistent_id` (`persistentId`, `PersistentId`). Both work for 2021+ files and for SketchUp 2017-2020; older files have no such ids (`0`, or no `Instance.id`). C++ had them already.
+
+### Fixed — Python, TypeScript, .NET, Dart & Rust: classic files lost all scenes when one hides objects without saving the axes (#632)
+
+- The byte that ends the axes section was read as the start of the hidden-objects section.
+
+### Fixed — C++ & Rust: unpainted faces inside a textured component or group inherit its texture (#634)
+
+- `build_scene` and `build_instanced_scene` passed only the instance's colour down, which lost the texture image, the tile size and the `MASK` alpha mode. They now pass the whole material, as the other ports do. `InstancedMeshResource::variant_key` ends with the inherited material's name.
+
+### Fixed — Python, TypeScript, .NET & Dart: classic instances keep their attribute dictionaries and display names in scenes (#633)
+
+- `build_scene` and `build_instanced_scene` now fill `attribute_dictionaries` for pre-2021 instances (and files the writers produce) and apply the `name` / `label` / `code` display-name override, as C++ and Rust do. `mesh_index` names match the hierarchy in TypeScript, .NET and Dart.
+- Python: the override now uses the stored value's text in both scene builders, so `0` and `False` count as names (as in the other ports) and an empty string still doesn't.
+
+### Added — Python, TypeScript, .NET & Dart: writer `set_document_options`, 8-byte persistent-id counter, and collinear `auto_triangulate` fan handling (#477, #285)
+
+- Ports C++ and Rust's `DocumentOptions` / `set_document_options` (`setDocumentOptions`, `SetDocumentOptions`, `#477`) across Python, TypeScript, .NET and Dart: sets decimal length/area/volume display units (`0..5`), display precision (`0..6`), current rendering options, and working/saved style item tables in the v17 scaffold without scaling model geometry.
+- Widens the header persistent-id counter at offset `1987` to the full 8-byte `uint64` field across Python, TypeScript, .NET and Dart, and skips degenerate collinear fan wedges (after validating finite coordinates upfront) in `auto_triangulate` face triangulation so partial writes cannot desynchronize entity counts.
+
+### Fixed — Python, TypeScript, .NET, Dart & Rust: `model.dat` of 4 GiB or more recovers wrapped 32-bit container lengths (#285)
+
+- Ports C++'s 4 GiB VFF `model.dat` container-length wrap recovery (#520, #535) to Python (`tlv_headers` / `wrapped_model_records` in `openskp._core`), TypeScript (`tlvHeaders` / `wrappedModelRecords` in `parser.ts`), .NET (`Tlv.TlvHeaders` / `Tlv.WrappedModelRecords`), Dart (`Tlv.tlvHeaders` / `Tlv.wrappedModelRecords`), and Rust (`tlv_headers` / `wrapped_model_records` / `model_records` in `openskp::internal`).
+- Ranges shorter than $2^{32}$ bytes continue to use the zero-allocation linear scan unchanged. Ranges of 4 GiB or more resolve 32-bit container length wrap-arounds (`size + k * 2^32`) with run-compressed record-chain views (`attempts = 256`, `MAX_TLV_DEPTH = 64`), and disambiguate wrapped `F401` top-level models via `F901 -> 7017 -> 7117 -> 7C15` catalog wrapper agreement when child records cross the stored 32-bit parent end.
+
+### Fixed — Python, TypeScript, .NET & Dart: align classic writer persistent ID start (`18`) and opaque textured-material alpha (`255`) with SketchUp SDK, C++ & Rust (#285)
+
+- Verified against SketchUp's C library (`SketchUpAPI`): `CDocument`'s 64-bit persistent-ID field at offset `1987` holds the *next* free persistent ID (`18` in `blank_v17.skp`, so the first created entity receives `SUEntityGetPersistentID == 18`), and opaque textured `CMaterial` records store `255` (`0xFF`) in both RGBA alpha slots.
+- Python, TypeScript, .NET, and Dart now start entity persistent IDs at `18`, write the 64-bit `next_pid` counter at offset `1987`, and emit `255` alpha on opaque textured materials — eliminating all entity-PID and material-alpha byte differences against C++ and Rust.
+
+### Fixed — Python, TypeScript, .NET, Dart & Rust: classic writer preserves long Unicode strings and classic reader replaces malformed UTF-16 surrogates (#500, #285)
+
+- Ports C++ PR #500 (`write_str` 16-bit and 32-bit `AfxWriteStringLength` headers for strings of 255 UTF-16 units or more, plus bounded `U+FFFD` replacement for lone UTF-16 surrogates in classic archive strings) across Python, TypeScript, .NET, Dart and Rust. Previously all five writers rejected strings of 255 UTF-16 units or more, and Dart's classic reader preserved raw unpaired UTF-16 surrogates instead of replacing them with `U+FFFD`.
+
+### Added — TypeScript, .NET, Dart, C++ & Rust: multiple attribute dictionaries per entity in `create` (#285)
+
+- Ports Python's `attribute_dicts` writer parameter (#256) to TypeScript (`attributeDicts` on
+  `AddFaceOptions`, `AddCircleOptions`, `AddInstanceOptions`, `AddGroupInstanceOptions`,
+  `AddComponentDefinitionOptions` and `AddGroupOptions`), .NET (`attributeDicts` on `AddFace`,
+  `AddCircle`, `AddInstance`, `AddGroupInstance`, `AddComponentDefinition` and `AddGroup`), Dart
+  (`attributeDicts` on `addFace`, `addCircle`, `addInstance`, `addGroupInstance`,
+  `addComponentDefinition` and `addGroup`), C++ (`attribute_dicts` on `FaceOptions`,
+  `CircleOptions`, `PolylineOptions`, `DefinitionOptions`, `InstanceOptions`, `GroupOptions` and
+  `GroupInstanceOptions`) and Rust (`attribute_dicts` on `FaceOptions`, `CircleOptions`,
+  `DefinitionOptions`, `InstanceOptions`, `GroupOptions` and `GroupInstanceOptions`), preserving
+  exact caller-supplied dictionary order and rejecting calls that pass both `attributes` and
+  `attribute_dicts`.
+
+### Changed — Rust: scenes show unpainted faces in SketchUp's face colours (#533)
+
+- `build_scene()`, `build_instanced_scene()`, `to_glb()` and `to_instanced_glb()` now give a face side with no paint the colour SketchUp shows: the model's front face colour on the front and its back face colour on the back (`SkpModel::face_front_color` / `face_back_color`). Set `ParseOptions::unpainted_faces` (`ParseOptions::with_unpainted_faces("tag")`) for the previous tag-colour fallback; SketchUp 3 files without face colours still use the tag colour.
+- Where the two colours differ, a face with no paint on either side becomes two single-sided primitives, with the back copy marked `unpainted_back` on `GlbPrimitive` and `LocalPrimitive`. `Scene::surface_primitives()` leaves those out; the STL, OBJ, PLY, DXF, IFC and Fragments exports emit one copy of each such face in the front colour.
+- An unpainted component placed on several tags is now one instanced mesh resource instead of one per tag colour.
+
+### Changed — C++: scenes show unpainted faces in SketchUp's face colours (#533)
+
+- `build_scene()`, `build_instanced_scene()`, `to_glb()` and `to_instanced_glb()` now give a face side with no paint the colour SketchUp shows: the model's front face colour on the front and its back face colour on the back (`SkpModel::face_front_color` / `face_back_color`). Set `ParseOptions::unpainted_faces = "tag"` for the previous tag-colour fallback; SketchUp 3 files without face colours still use the tag colour.
+- Where the two colours differ, a face with no paint on either side becomes two single-sided primitives, with the back copy marked `unpainted_back` on `GlbPrimitive` and `LocalPrimitive`. `Scene::surface_primitives()` leaves those out; the STL, OBJ, PLY, DXF, IFC and Fragments exports emit one copy of each such face in the front colour.
+- An unpainted component placed on several tags is now one instanced mesh resource instead of one per tag colour.
+
+### Changed — Dart: scenes show unpainted faces in SketchUp's face colours (#533)
+
+- `SkpFile.buildScene()`, `SkpFile.buildInstancedScene()`, `toGlb()` and `toInstancedGlb()` now give a face side with no paint the colour SketchUp shows: the model's front face colour on the front and its back face colour on the back (`SkpModel.faceFrontColor` / `faceBackColor`). Pass `const ParseOptions(unpaintedFaces: 'tag')` for the previous tag-colour fallback; SketchUp 3 files without face colours still use the tag colour.
+- Where the two colours differ, a face with no paint on either side becomes two single-sided primitives, with the back copy marked `unpaintedBack` on `GlbPrimitive` and `LocalPrimitive`. `Scene.surfacePrimitives` leaves those out; the STL, OBJ, PLY, DXF, IFC and Fragments exports emit one copy of each such face in the front colour.
+- An unpainted component placed on several tags is now one instanced mesh resource instead of one per tag colour.
+
+### Changed — .NET: scenes show unpainted faces in SketchUp's face colours (#533)
+
+- `SkpFile.BuildScene()`, `SkpFile.BuildInstancedScene()`, `GlbExport.ToGlb()` and `InstancedGlbExport.ToInstancedGlb()` now give a face side with no paint the colour SketchUp shows: the model's front face colour on the front and its back face colour on the back (`SkpModel.FaceFrontColor` / `FaceBackColor`). Pass `new SkpParseOptions { UnpaintedFaces = "tag" }` for the previous tag-colour fallback; SketchUp 3 files without face colours still use the tag colour.
+- Where the two colours differ, a face with no paint on either side becomes two single-sided primitives, with the back copy marked `UnpaintedBack` on `GlbPrimitive` and `LocalPrimitive`. `Scene.SurfacePrimitives` leaves those out; the STL, OBJ, PLY, DXF, IFC and Fragments exports emit one copy of each such face in the front colour.
+- An unpainted component placed on several tags is now one instanced mesh resource instead of one per tag colour.
+
+### Changed — TypeScript: scenes show unpainted faces in SketchUp's face colours (#533)
+
+- `buildScene()`, `buildInstancedScene()`, `toGLB()` and `toInstancedGLB()` now give a face side with no paint the colour SketchUp shows: the model's front face colour on the front and its back face colour on the back (`SkpModel.faceFrontColor` / `faceBackColor`). Pass `{ unpaintedFaces: 'tag' }` for the previous tag-colour fallback; SketchUp 3 files without face colours still use the tag colour.
+- Where the two colours differ, a face with no paint on either side becomes two single-sided primitives, with the back copy marked `unpaintedBack` on `GlbPrimitive` and `LocalPrimitive`. `SkpScene.surfacePrimitives` (and `getSurfacePrimitives(scene)`) leaves those out; the STL, OBJ, PLY, DXF, IFC and Fragments exports emit one copy of each such face in the front colour.
+- An unpainted component placed on several tags is now one instanced mesh resource instead of one per tag colour.
+
+### Added — TypeScript, .NET, Dart, C++ & Rust: the model's face colours (`face_front_color` / `face_back_color`) (#533)
+
+- Ports Python's #550 model rendering-options face-colour reader to TypeScript (`SkpModel.faceFrontColor` / `faceBackColor`), .NET (`SkpModel.FaceFrontColor` / `FaceBackColor`), Dart (`SkpModel.faceFrontColor` / `faceBackColor`), C++ (`SkpModel::face_front_color` / `face_back_color`), and Rust (`SkpModel::face_front_color` / `face_back_color`): read from 2021+ `model.dat` items `0x735C` / `0x735D` and from classic SketchUp 4–2020 rendering options after the model camera (`None` / `null` / unset for SketchUp 3).
+
+### Added — All 6 languages: saved scenes (`pages`) on `Scene` and `InstancedScene` (#593)
+
+- `build_scene()` and `build_instanced_scene()` (`buildScene` / `buildInstancedScene` / `BuildScene` / `BuildInstancedScene`) now carry the model's saved scenes (`Scene.pages` / `InstancedScene.pages` in Python, Dart, C++ and Rust; optional `SkpScene.pages` / `InstancedScene.pages` in TypeScript; `Scene.Pages` / `InstancedScene.Pages` in .NET), matching `SkpModel.pages` in SketchUp's native Z-up axes and inches (`[]` when a scene is read back from `.frag`), so consumers that build a scene and import cameras do not need a second `parse()` pass.
+
+### Fixed — All 6 languages: leaderless classic `CText` records and non-vertex `CEdge` references (#592)
+
+- Classic (pre-2021 MFC) `CText` records end their placement block with a boolean `display_leader`
+  byte (`0` for screen or leaderless text, `1` when a leader is shown). Previously Python,
+  TypeScript, .NET, Dart and Rust required that byte to be `1`, so a leaderless `CText` failed to
+  match its own string delimiter — or, when another `CText` sat within the 512-byte scan window,
+  swallowed the second `CText` without allocating its MFC store-map slot and shifted every later
+  back-reference by one slot.
+- Classic `CEdge` reading and geometry building in Python, TypeScript, .NET, Dart, C++ and Rust now
+  validate that both endpoint references resolve to `CVertex` objects (and wrap root geometry
+  building consistently with definitions), reporting a damaged root edge as a partial read (#552) or
+  a damaged definition edge as `SkpParseError` / `SkpParseException` instead of raising a raw
+  `KeyError`, `TypeError` or `InvalidCastException`.
+
+### Fixed — Python, .NET & Dart: scenes use a component instance's own paint and tag in classic files (#596)
+
+- `build_scene()` / `BuildScene()` / `buildScene()` and `build_instanced_scene()` / `BuildInstancedScene()` / `buildInstancedScene()` read an instance's paint and tag from its 2021+ `D007` record only. In classic (pre-2021) files a painted component came out in its tag's colour, and every instance sat on its parent's tag. Both now come from the instance itself, and nested components inherit the paint (including translucency). Cross-port regression tests cover all six ports.
+
+### Changed — Python: scenes show unpainted faces in SketchUp's face colours (#533)
+
+- `build_scene()`, `build_instanced_scene()` and the GLB exports now give a face side with no paint the colour SketchUp shows: the model's front face colour on the front and its back face colour on the back (`SkpModel.face_front_color` / `face_back_color`). Before, both sides took the colour of the face's tag. Pass `unpainted_faces="tag"` for the old colours. A SketchUp 3 file, whose face colours aren't read, still uses the tag colour.
+- Where the two colours differ, as in SketchUp's default styles, a face with no paint on either side becomes two single-sided sets instead of one double-sided one. The back one is marked `unpainted_back` on `GlbPrimitive` and `LocalPrimitive`. The new `Scene.surface_primitives` leaves those out; the STL, OBJ, PLY, DXF, IFC and Fragments exports use one copy of each such face, as before, in the front colour.
+- A component placed on several tags is one instanced mesh now instead of one per tag colour.
+
+### Added — All 6 languages: `unread_root_entities` on `Scene` and `InstancedScene` (#552)
+
+- Exposes the classic partial-read count directly on baked and instanced scenes across every port
+  (`Scene.unread_root_entities` / `InstancedScene.unread_root_entities` in Python, C++ and Rust;
+  `SkpScene.unreadRootEntities` / `InstancedScene.unreadRootEntities` in TypeScript;
+  `Scene.UnreadRootEntities` / `InstancedScene.UnreadRootEntities` in .NET;
+  `Scene.unreadRootEntities` / `InstancedScene.unreadRootEntities` in Dart), always `0` for
+  complete classic files, VFF files and scenes loaded from `.frag`, so downstream scene consumers
+  and add-ons do not need to parse warning log text.
+
+### Added — Python: a `py.typed` marker (#572)
+
+- The wheel now ships `openskp/py.typed` and carries the `Typing :: Typed` classifier, so mypy
+  and pyright read openskp's type hints instead of treating the package as untyped.
+
+### Fixed — TypeScript, .NET, Dart, C++ & Rust: SketchUp 2019 and 2020 files whose tags carry a line style (#514, #285)
+
+- Ports Python's `CCustomLineStyle` reader (#515) to TypeScript, .NET, Dart, C++ and Rust. Since
+  SketchUp 2019 a tag can carry a line style (`"Dash"`, `"Dot"`, `"Solid Basic"`, …), written inline
+  at the first tag that uses it (a new-class record, a class-ref on a second style, and a back-ref
+  when a later tag reuses it, with a single entity preamble in SketchUp 2020 and a double preamble
+  in SketchUp 2019). Previously all five ports failed with `no reader for class CCustomLineStyle`.
+- Each inline `CCustomLineStyle` is read and counted in the archive store map — including during the
+  slot-base probe for zero- and single-material files — so every tag and face keeps its right slot.
+
+### Fixed — All 6 languages: 2021+ files no longer list tag colour records (`Layer_<tag>`) as materials (#551)
+
+- SketchUp 2021+ (`.skp` ZIP/VFF) stores each tag's display colour under `materials/Layer_<tag>/`
+  without a corresponding `C832` material-manager entry in `model.dat`. Previously every port
+  included those records in `SkpModel.materials` (`Materials`), inflating material counts by the
+  number of tags and overwriting any real user material named `Layer_<name>`.
+- Python, TypeScript, .NET, Dart, C++ and Rust now exclude tag colour records from `materials`
+  while keeping tag colours on `layers` and preserving any genuine user material whose name starts
+  with `Layer_`.
+
+### Fixed — All 6 languages: library no longer writes warnings to stderr or console (#556)
+
+- Python now attaches `logging.NullHandler()` to the `openskp` logger in `openskp/__init__.py` so unconfigured `logger.warning(...)` calls no longer fall through to Python's last-resort stderr handler, and `openskp.export.fragments.from_fragments` logs unsupported-representation warnings via `logging` instead of `warnings.warn`.
+- TypeScript (`fromFragments`), .NET (`FragmentsExport.FromFragments` / `ReadFragments`), Dart (`fromFragments` / `readFragments` in `openskp_fragments`), C++ (`from_fragments` / `read_fragments`) and Rust (`from_fragments` / `from_fragments_with_options` / `read_fragments_with_options`) now route unsupported-representation warnings through each port's `ParseOptions` / `SkpParseOptions` log callback instead of `console.warn`, `Console.Error`, `stderr`, `std::cerr` or `eprintln!`.
+
+### Fixed — All 6 languages: classic (pre-2021) `.skp` readers cap recursion at 64 levels (#557)
+
+- All six classic MFC archive readers now reject nested archive object chains and nested `CAttributeNamed` array values deeper than 64 levels (matching the 2021+ TLV depth limit from #512; real classic files reach at most 6) with `SkpParseError` / `SkpParseException` (`stage="legacy_walk"`), including inside the root entity list so deep hostile nesting is never masked as a partial root read.
+
+### Fixed — All 6 languages: partial reads of classic `.skp` files are reported (#552)
+
+- The classic (pre-2021 MFC) root entity reader stops at the first top-level record it cannot
+  parse and keeps what came before it. Previously only C++ exposed `unread_root_entities` (#522),
+  and no language logged a warning, so missing geometry, components or annotations went unnoticed.
+- Python (`SkpModel.unread_root_entities`), TypeScript (`SkpModel.unreadRootEntities`), .NET
+  (`SkpModel.UnreadRootEntities`), Dart (`SkpModel.unreadRootEntities`) and Rust
+  (`SkpModel::unread_root_entities`) now expose the same count as C++ (always `0` for VFF files,
+  with burned phantom connection-point slots subtracted), and all six ports emit a warning through
+  their logging hook (`openskp.legacy` in Python, `ParseOptions` / `SkpParseOptions` log callback
+  at the new `warn` / `Warning` / `warning` level in the other five) whenever
+  `unread_root_entities` is nonzero.
+
+### Fixed — TypeScript, .NET, Dart, C++, Rust: classic files whose definition count matches a tag's slot read again (#285)
+
+- Ports Python's #534 fix to the other five classic (pre-2021 MFC) readers: `skip_clayer_parent_ref`
+  (`skipClayerParentRef` / `SkipClayerParentRef`) no longer consumes the definition-list anchor as a
+  SketchUp 2018 parent back-ref when a `CComponentDefinition` already starts right after
+  `<anchor u16><def_count u32>`, fixing `class-ref to non-class slot N (CLayer)` on files written
+  with one or two tags and 11–13 component definitions.
+
+### Added — Python: the model's face colours (`SkpModel.face_front_color` / `face_back_color`)
+
+- The colours SketchUp shows on the front and the back side of a face with no paint on that side,
+  `(r, g, b)`: the first step of #533, which needs them to colour unpainted faces the way SketchUp
+  does (today they take their tag's colour on both sides). They are the model's current rendering
+  options, which is what SketchUp displays even when the style was changed and not saved, so they
+  can differ from every entry in `styles`.
+- Read from 2021+ files (items 0x735C / 0x735D of `model.dat`) and from classic files of SketchUp 4
+  to 2020 (two RGBA values at a version-dependent distance after the model's camera); `None` for
+  SketchUp 3. Checked against SketchUp's own `FaceFrontColor` / `FaceBackColor` on every file of
+  the test corpus (82 files, SketchUp 4 to 2025), and on files written by SketchUp's library with
+  changed colours in every version it saves. Fixtures `face_colors_<version>.skp`.
+- The scenes use them, and the other languages have them too; see the entries above.
+
+## [1.6.0] — 2026-11-22 — all 5 languages
+
+> What most readers will notice, from the entries below (everything since 1.5.0):
+>
+> - **Files that failed now read.** Python reads SketchUp 2019 and 2020 models whose tags have a
+>   line style (#514, reported by @mschache) and classic files whose definition count happens to
+>   match a tag's slot. Damaged or hostile input now fails the same clean way in all five
+>   languages: very deep nesting, deeply nested `meta.dat` wrappers and a truncated `model.dat`
+>   (#496, #497, #498) no longer crash a process or parse as an empty model.
+> - **Python scenes are closer to what SketchUp shows.** A painted group or component passes its
+>   whole material (texture, transparency) to the faces inside it, materials keep their SketchUp
+>   names, colorized textures are flagged, and a definition's and the model's own attribute
+>   dictionaries (the Dynamic Components formulas and options) are read, in classic files too.
+>   A texture a scene cannot carry (TIFF, TGA, GIF) is now reported, and kept in its own format
+>   with `original_textures=True`.
+> - **All five:** a concave four-sided face is no longer triangulated across its outside (#493).
+> - **Writers:** files from the TypeScript, .NET and Dart writers can be saved by SketchUp for
+>   Web (#492, found by Aleksei Gurianov), and the .NET writer's large-file marker is right.
+> - **C++ (contributed by @modraup):** component GUIDs, annotation tags and visibility, DXF layer
+>   names and long attribute strings; C++ also reads the entities a scene hides (#472).
+> - **TypeScript:** GLB files with non-ASCII names are aligned again (@Goodsmileduck), and the
+>   instanced scene keeps an instance's Hide flag.
+> - **Rust:** a sixth package, in `packages/rust` (not published yet), contributed by
+>   @francisreboucas.
+>
+> Upgrade notes: in C++, definition and instance GUID strings are now in canonical UUID byte order
+> (a behaviour change; anything that stored the old strings has to normalise them). In Python
+> scenes, an unpainted face inside a painted group now takes the group's material, and two
+> differently named materials of one colour stay two materials, so a scene can have more
+> `gltf_materials` than before. A texture kept with `original_textures=True` can be any image
+> type, so a consumer that assumes PNG or JPEG should leave the option off (it is off by default).
+> The other four languages have not been checked against the Python and C++ changes listed here;
+> they are in the porting backlog (#285).
+
+### Added — Rust: the sixth package, `packages/rust` (not published yet)
+
+- A pure Rust port of the C++ package with no external crates (DEFLATE, ZIP and FlatBuffers are
+  implemented in the tree), contributed by @francisreboucas in four parts (#506, #507, #508, #509)
+  and accepted as a sixth language. It reads both containers (VFF, SketchUp 2021+, and the classic
+  2013-2020 one), writes and edits (`create()`, `open_existing()`, `to_rust_code()`), and converts to
+  GLB (flat and instanced), OBJ/MTL, STL, PLY, DXF, IFC4, JSON and Fragments. It is not on crates.io
+  yet; depend on it by path or by git. Its version follows the other five.
+
+### Added — Python: a texture can stay in its own format (`original_textures=True`)
+
+- `SkpFile.build_scene`, `SkpFile.build_instanced_scene` and the two module-level builders take
+  `original_textures=False`. SketchUp keeps a TIFF, TGA or GIF texture as the file it was imported from (it
+  converts BMP to PNG), and a scene holds only PNG and JPEG, so such a texture was left out (with the warning of
+  #538). With `original_textures=True` it stays in `scene.textures` with its real `mime_type` (`image/tiff`,
+  `image/gif`, `image/x-tga`, also BMP, WebP, PSD, DDS and JPEG 2000 when one is stored that way), exactly the bytes
+  SketchUp stored, and the material's `baseColorTexture` points at it. Off by default, so a consumer that assumes
+  every texture is PNG or JPEG is not affected; a format that is not one of the known ones is still left out with
+  the warning, which now names the option when it would help.
+- The two GLB exporters pass `textures` on as `original_textures`: embedding textures decodes them with Pillow, which
+  reads those formats, so a TIFF, TGA or GIF texture now reaches the GLB (re-encoded as PNG) where it used to be
+  dropped. Without `textures=True` nothing changes. Fixtures `texture_tga_2021.skp` and `texture_gif_2021.skp`
+  join the two TIFF ones. That is the second item of #511, for Python; the other ports are on #285.
+
+### Added — Python: a texture a scene cannot carry is reported
+
+- `build_scene` and `build_instanced_scene` leave out a texture that is not PNG or JPEG, because a scene is
+  glTF-shaped and glTF holds only those two. They did it silently: the material came out untextured with no
+  hint why (a TIFF-textured material, blender-openskp#17). They now log a warning on the `openskp.scene` or
+  `openskp.instanced_scene` logger, once per material and format, naming the material, the format and the image's
+  file name (not its path): `Texture of material 'Tex_TIF' (tex.tif) is TIFF, which a scene cannot carry (only
+  PNG and JPEG): the material is built without its texture`. The format is read from the image's own bytes, else
+  from the file name's extension. Nothing else changes: the scene is the same as before.
+- Checked with SketchUp's own library, one model per format: SketchUp keeps a texture in the format it was
+  imported in (TIFF, TGA and GIF stay as they are, and `parse()` still returns them with the material), except
+  BMP, which it converts to PNG, so a BMP-textured material needs no warning. Carrying the original bytes through
+  the scene is the entry above (`original_textures=True`). Fixtures:
+  `texture_tiff_2017.skp`, `texture_tiff_2021.skp`, `texture_bmp_2021.skp`.
+
+### Fixed — TypeScript: GLB files with non-ASCII names are 4-byte aligned again
+
+- `toGLB` and `toInstancedGLB` padded the JSON chunk by the JavaScript string's length instead of
+  its UTF-8 byte length. A node, mesh or material name with characters outside ASCII ("Kursi ñ 椅子")
+  then left the JSON chunk's length off a multiple of 4 and the BIN chunk misaligned, which glTF
+  2.0 does not allow and strict loaders and validators reject. The JSON is now encoded first and
+  padded with spaces to a multiple of 4 bytes. The other ports already padded by bytes.
+
+### Fixed — Python
+
+- **A classic file whose definition count matches a tag's slot reads again.** After the last
+  tag the reader took the definition-list anchor for a SketchUp 2018 "parent" back-ref whenever
+  the low half of the definition count equalled a tag's object slot, landed two bytes early and
+  failed with `class-ref to non-class slot N (CLayer)`. Files written by `openskp.create` with one
+  or two tags and 11 to 13 component definitions hit it. The bytes are now left in place when a
+  definition already starts right after the anchor and the count.
+- **A classic (pre-2021) file keeps its definitions' and its model's own attribute
+  dictionaries.** `Definition.attribute_dictionaries`, `SkpModel.attribute_dictionaries` and
+  `InstanceNode.definition_attribute_dictionaries` (#530) came back empty for every file saved
+  before 2021: the definition's attribute container was read and discarded, and the model's sits
+  in the header region the object walk never visits. A dynamic component saved as a file keeps
+  its top level (`dynamic_attributes` with the formulas and options its parts refer to as
+  `Name!Attr`) there, so it reached a reader without them. The region is now read for the
+  model's dictionaries. Checked against 92 real SketchUp 8 to 2018 component files: none read worse,
+  9 gain model dictionaries and 17 gain definition ones.
+- **A painted group or component passes its whole material to the faces inside it**, in
+  `build_scene` and `build_instanced_scene`: an unpainted face now gets the group's texture and
+  transparency, not only its colour, as SketchUp draws it. A group painted with a wood floor
+  texture or a translucent glass came out as a flat, opaque average colour before (seen on a
+  real 2026 studio model: `[Wood_ Floor]`, `[Suede Green]` and a 59%-opaque glass).
+- **Scene materials keep their SketchUp names.** Each glTF material in `gltf_materials` carries
+  the SketchUp material's `name`, and two differently named materials that share a colour stay
+  two materials instead of being merged into one. On that model, 82 of 87 scene materials now
+  have a name (the other 5 are unpainted faces drawn in their layer's colour); before, none
+  had one.
+- **A colorized texture is flagged** in its glTF material, as
+  `extras: {"sketchup": {"colorized": true, "colorize_type": 0 | 1}}`, so a viewer can re-tint
+  the shared image toward `baseColorFactor` (`0` shifts hue, `1` greyscales then tints). The
+  Blender add-on drew SketchUp's darkened "[Wood Veneer 01]1" with the untinted, much lighter
+  image.
+
+Porting note: same behaviour expected in the other four languages (inherit the painted
+instance's material, not its colour; material name in the scene-material identity; colorize
+flag on the scene material).
+
+### Added — Python: a definition's and the model's own attribute dictionaries (2021+ files)
+
+- SketchUp's Dynamic Components keep a component's attributes, formulas and option definitions
+  (labels, `_access`, `_options`, units) on its **definition**, and only the current values on each
+  instance. Python read the instance's dictionaries alone, so a placed dynamic component came without
+  its options: on a real model with four dynamic components, about a third of the formulas and every
+  top-level option were missing. The C++ port already reads them (`Definition::parsed_dictionaries`,
+  #478).
+- `Definition.attribute_dictionaries` holds a definition's own dictionaries by name, values in their
+  real types; only the definition's direct entity base (`8813` → `D007`) is read, never the
+  dictionaries of the instances, faces or edges inside it. `SkpModel.attribute_dictionaries` (and
+  `SkpModel.root.attribute_dictionaries`) hold the model entity's own, where a component saved as its
+  own file keeps its Dynamic Components attributes.
+- `InstanceNode.definition_attribute_dictionaries` gives every node of `build_scene()` the
+  dictionaries of the definition it places, stringified like `properties`; `properties` itself is
+  unchanged. Checked against SketchUp's Ruby API on that model: all 11,400 attribute values of its
+  209 placements match.
+- Classic (pre-2021) files are read too, see the entry "A classic (pre-2021) file keeps its definitions' and its
+  model's own attribute dictionaries" above (#532). Fixture: `definition_attribute_dictionaries_2026.skp`
+  (synthetic, saved by SketchUp 2026).
+
+### Added — C++: the entities a scene hides (#472)
+
+- `Page::hidden_entity_ids` lists the persistent ids of the entities a scene hides (SketchUp's
+  "Hidden Objects" and "Hidden Geometry" scene properties): groups and component instances, and the
+  edges or faces a scene hides as geometry, nested placements included. The ids resolve through
+  `Instance::id` and the entities' `persistent_id`, the same name in both containers. 2021+ files
+  store them as tag `714B` of the scene's `7148` record, in the runs `7150` uses; classic files as
+  the capture-flag `0x10` section, whose archive references are resolved to the persistent ids
+  their entities carry (2017+ files; a 2016 or older file lists none). The list is empty when the
+  scene saves no hidden objects. SketchUp 2017 to 2019 files keep only the model-level entities a
+  scene hides; SketchUp's own library reads no more from them.
+- Fixed with it: a classic scene that saves hidden objects but not the axes made the scene reader
+  give up on the file's whole scene list, so such a file came with no scenes at all (one written
+  through SketchUp's C API, as every one of the new fixtures is). The byte the reader took as the
+  start of the `0x10` section closes the axes section instead; files that save both, or neither,
+  read as before.
+- Fixtures `scene_hidden_entities_2017/2019/2020/2024.skp`, built and saved through SketchUp
+  2024's library with `SUSceneSetDrawingElementHidden`; `SUSceneGetHiddenEntities` reads the same
+  sets back from each.
+
 ### Fixed — Python: SketchUp 2019 and 2020 models whose tags have a line style (#514)
 
 - A SketchUp 2019 or 2020 file in which a tag carries a line style ("Dash", "Dot", ...) failed to
@@ -71,6 +755,7 @@ All five readers handled three kinds of damaged or hostile input badly. They now
   saying the record declares more bytes than the data holds. Only the top-level record is checked:
   in real files some container payloads end with bytes that are not records (text that parses as
   headers whose lengths overrun the container, found at the same depth in all 53 files checked), so the nested records stay lenient. Every real file ends exactly on its top-level record.
+
 ### Fixed — files the TypeScript, .NET and Dart writers produced could not be saved by SketchUp for Web (#492)
 
 The Python and C++ writers already gave every entity in a file its own persistent id. The other
@@ -105,6 +790,14 @@ loads in SketchUp's library.
   and so is a self-intersecting or warped quad unless the 1-3 split covers less area. On
   `coedge_orientation_regression.skp` this corrects 45 quads; the sum over all faces of the
   difference between triangle area and loop area drops from 1.58 in² to 0.23 in².
+
+### Fixed — TypeScript: the instanced scene keeps an instance's Hide flag
+
+- `buildInstancedScene` / `buildInstancedSceneFromParsed` now set `InstancedNode.hidden` from the
+  instance's own SketchUp "Hide" flag, as `Instance.hidden` already reports it for `parseSkp`.
+  Before, the flag was dropped, so a consumer of the instanced scene could not tell a hidden
+  placement from a visible one. The field is optional: a scene read back with `fromFragments` has
+  none, because the format carries no per-instance visibility.
 
 ## [1.5.0] — 2026-11-03 — all 5 languages
 

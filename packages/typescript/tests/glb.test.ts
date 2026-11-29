@@ -1,7 +1,19 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { toGLB, buildScene, SkpScene, GlbPrimitive } from '../src/index';
+import {
+  toGLB,
+  toInstancedGLB,
+  buildScene,
+  buildInstancedScene,
+  create,
+  SkpScene,
+  GlbPrimitive,
+} from '../src/index';
+
+function srgbToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
 
 function triangleScene(): SkpScene {
   return {
@@ -76,7 +88,10 @@ describe('toGLB', () => {
     expect(uvView.getFloat32(2 * 4, true)).toBe(1);
 
     const pbr = json.materials[0].pbrMetallicRoughness;
-    expect(pbr.baseColorFactor[0]).toBe(0.25);
+    expect(pbr.baseColorFactor[0]).toBeCloseTo(srgbToLinear(0.25), 9);
+    expect(pbr.baseColorFactor[1]).toBeCloseTo(srgbToLinear(0.5), 9);
+    expect(pbr.baseColorFactor[2]).toBeCloseTo(srgbToLinear(0.75), 9);
+    expect(pbr.baseColorFactor[3]).toBe(1.0);
     expect(pbr.metallicFactor).toBe(0.1);
     expect(pbr.roughnessFactor).toBe(0.9);
   });
@@ -119,6 +134,218 @@ describe('toGLB', () => {
       const uvView = new DataView(binary.buffer, binary.byteOffset + uvBufferView.byteOffset);
       for (let j = 0; j < prim.uvs.length; j++) {
         expect(uvView.getFloat32(j * 4, true)).toBeCloseTo(prim.uvs[j], 5);
+      }
+    }
+  });
+
+  it('converts sRGB baseColorFactor to linear in baked and instanced GLB while keeping scene materials sRGB (#650)', () => {
+    const builder = create();
+    const specs: [string, [number, number, number, number]][] = [
+      ['LayerRed', [255, 84, 84, 255]],
+      ['White', [255, 255, 255, 255]],
+      ['Black', [0, 0, 0, 255]],
+      ['MidGrey', [188, 188, 188, 255]],
+      ['DarkToe', [10, 10, 10, 128]],
+    ];
+    const handles = specs.map(([name, rgba]) => builder.addMaterial(name, rgba));
+    handles.forEach((mat, i) => {
+      const x = i * 10;
+      builder.addFace(
+        [
+          [x, 0, 0],
+          [x + 5, 0, 0],
+          [x + 5, 5, 0],
+          [x, 5, 0],
+        ],
+        { material: mat }
+      );
+    });
+    const bytes = builder.toBytes();
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const bakedScene = buildScene(ab);
+    const instancedScene = buildInstancedScene(ab);
+
+    for (const glbBytes of [toGLB(bakedScene), toInstancedGLB(instancedScene)]) {
+      const { json } = parseGlb(glbBytes);
+      const factors: number[][] = json.materials.map((m: any) => m.pbrMetallicRoughness.baseColorFactor);
+      const findClose = (target: number[]) =>
+        factors.find((f) => target.every((v, idx) => Math.abs(f[idx] - v) < 1e-4));
+
+      const red = findClose([1, srgbToLinear(84 / 255), srgbToLinear(84 / 255), 1])!;
+      expect(red).toBeDefined();
+      expect(red[0]).toBe(1);
+      expect(red[1]).toBeCloseTo(0.0887, 4);
+      expect(red[2]).toBeCloseTo(0.0887, 4);
+      expect(red[3]).toBe(1);
+
+      expect(findClose([1, 1, 1, 1])).toEqual([1, 1, 1, 1]);
+      expect(findClose([0, 0, 0, 1])).toEqual([0, 0, 0, 1]);
+
+      const mid = findClose([srgbToLinear(188 / 255), srgbToLinear(188 / 255), srgbToLinear(188 / 255), 1])!;
+      expect(mid).toBeDefined();
+      expect(mid[0]).toBeCloseTo(0.503, 3);
+      expect(mid[0]).toBeCloseTo(srgbToLinear(188 / 255), 9);
+
+      const toe = findClose([(10 / 255) / 12.92, (10 / 255) / 12.92, (10 / 255) / 12.92, 128 / 255])!;
+      expect(toe).toBeDefined();
+      expect(toe[0]).toBeCloseTo((10 / 255) / 12.92, 9);
+      expect(toe[3]).toBeCloseTo(128 / 255, 6);
+    }
+
+    // Scene gltfMaterials remain sRGB after export.
+    const sceneFactors = (bakedScene.gltfMaterials as any[]).map((m) => m.pbrMetallicRoughness.baseColorFactor);
+    expect(sceneFactors.some((f) => Math.abs(f[1] - 84 / 255) < 1e-6 && f[0] === 1)).toBe(true);
+    expect(sceneFactors.some((f) => Math.abs(f[0] - 188 / 255) < 1e-6)).toBe(true);
+
+    // Embedded non-colorized textures write [1, 1, 1, alpha], while scene
+    // gltfMaterials keeps average colours and colorized materials stay tinted (#657).
+    const capillaBuf = fs.readFileSync(path.join(__dirname, 'fixtures', 'capilla_quiroz_v17.skp'));
+    const capillaAb = capillaBuf.buffer.slice(capillaBuf.byteOffset, capillaBuf.byteOffset + capillaBuf.byteLength) as ArrayBuffer;
+    const capillaScene = buildScene(capillaAb);
+    const capillaInstanced = buildInstancedScene(capillaAb);
+    const sceneTexFactors = (capillaScene.gltfMaterials as any[])
+      .filter((m) => m.pbrMetallicRoughness?.baseColorTexture)
+      .map((m) => m.pbrMetallicRoughness.baseColorFactor);
+    expect(sceneTexFactors.some((f) => f[0] < 0.6 && f[2] < 0.2)).toBe(true);
+    const expectedWhiteFactors = sceneTexFactors.map((f) => [1, 1, 1, f[3]]);
+
+    for (const exportedBytes of [
+      toGLB(capillaScene, { textures: true }),
+      toInstancedGLB(capillaInstanced, { textures: true }),
+    ]) {
+      const { json: capillaGlbJson } = parseGlb(exportedBytes);
+      const actualTexFactors = capillaGlbJson.materials
+        .filter((m: any) => m.pbrMetallicRoughness?.baseColorTexture)
+        .map((m: any) => m.pbrMetallicRoughness.baseColorFactor);
+      expect(actualTexFactors).toEqual(expectedWhiteFactors);
+    }
+
+    // End-to-end model -> scene -> GLB on a real .skp containing one plain and one
+    // colorized material sharing the same RGB (200, 80, 60) and PNG image (#657).
+    const bothBuf = fs.readFileSync(
+      path.join(__dirname, '..', '..', 'cpp', 'tests', 'fixtures', 'colorized_and_plain_texture.skp')
+    );
+    const bothAb = bothBuf.buffer.slice(bothBuf.byteOffset, bothBuf.byteOffset + bothBuf.byteLength) as ArrayBuffer;
+    const bothBaked = buildScene(bothAb);
+    const bothInstanced = buildInstancedScene(bothAb);
+    for (const built of [bothBaked, bothInstanced]) {
+      expect(built.gltfMaterials).toHaveLength(2);
+      const plainSceneMat = (built.gltfMaterials as any[]).find((m) => !m.extras);
+      const colSceneMat = (built.gltfMaterials as any[]).find((m) => m.extras?.sketchup?.colorized);
+      expect(plainSceneMat).toBeDefined();
+      expect(colSceneMat).toBeDefined();
+      expect(colSceneMat.extras).toEqual({ sketchup: { colorized: true, colorize_type: 1 } });
+      expect(plainSceneMat.pbrMetallicRoughness.baseColorFactor).toEqual([200 / 255, 80 / 255, 60 / 255, 1]);
+      expect(colSceneMat.pbrMetallicRoughness.baseColorFactor).toEqual([200 / 255, 80 / 255, 60 / 255, 1]);
+    }
+
+    for (const glbWithTex of [
+      toGLB(bothBaked, { textures: true }),
+      toInstancedGLB(bothInstanced, { textures: true }),
+    ]) {
+      const { json: withTexJson } = parseGlb(glbWithTex);
+      expect(withTexJson.materials).toHaveLength(2);
+      expect(withTexJson.images).toHaveLength(2);
+      expect(withTexJson.textures).toHaveLength(2);
+      const plainGlbMat = withTexJson.materials.find((m: any) => !m.extras);
+      const colGlbMat = withTexJson.materials.find((m: any) => m.extras?.sketchup?.colorized);
+      const plainTexIdx = plainGlbMat.pbrMetallicRoughness.baseColorTexture.index;
+      const colTexIdx = colGlbMat.pbrMetallicRoughness.baseColorTexture.index;
+      expect(plainTexIdx).toBeGreaterThanOrEqual(0);
+      expect(plainTexIdx).toBeLessThan(2);
+      expect(colTexIdx).toBeGreaterThanOrEqual(0);
+      expect(colTexIdx).toBeLessThan(2);
+      expect(plainTexIdx).not.toBe(colTexIdx);
+      expect(plainGlbMat.pbrMetallicRoughness.baseColorFactor).toEqual([1, 1, 1, 1]);
+      expect(colGlbMat.extras).toEqual({ sketchup: { colorized: true, colorize_type: 1 } });
+      expect(colGlbMat.pbrMetallicRoughness.baseColorFactor).toEqual([1, 1, 1, 1]);
+    }
+
+    const expectedLinearTint = [
+      srgbToLinear(200 / 255),
+      srgbToLinear(80 / 255),
+      srgbToLinear(60 / 255),
+      1,
+    ];
+    for (const glbNoTex of [
+      toGLB(bothBaked, { textures: false }),
+      toInstancedGLB(bothInstanced, { textures: false }),
+    ]) {
+      const { json: noTexJson } = parseGlb(glbNoTex);
+      expect(noTexJson.materials).toHaveLength(2);
+      expect(noTexJson.textures).toBeUndefined();
+      for (const m of noTexJson.materials) {
+        expect(m.pbrMetallicRoughness.baseColorTexture).toBeUndefined();
+        for (let c = 0; c < 4; c++) {
+          expect(m.pbrMetallicRoughness.baseColorFactor[c]).toBeCloseTo(expectedLinearTint[c], 9);
+        }
+      }
+    }
+  });
+
+  it('preserves SketchUp material names on scenes and GLB and keeps same-colour materials separate (#285)', () => {
+    const png1x1 = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+      0xde, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff,
+      0x00, 0xdc, 0x28, 0x1e, 0x03, 0x06, 0x01, 0x23, 0xe0, 0x4f, 0x0f, 0xcc, 0x00, 0x00, 0x00, 0x00,
+      0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+
+    const b = create();
+    const coralA = b.addMaterial('Coral A', [200, 80, 60]);
+    const coralB = b.addMaterial('Coral B', [200, 80, 60]);
+    const brickTex = b.addTextureMaterial('Brick Tex', png1x1, 'brick.png');
+    b.addFace([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0]], { material: coralA });
+    b.addFace([[15, 0, 0], [25, 0, 0], [25, 10, 0], [15, 10, 0]], { material: coralB });
+    b.addFace([[30, 0, 0], [40, 0, 0], [40, 10, 0], [30, 10, 0]], { material: brickTex });
+    b.addFace([[45, 0, 0], [55, 0, 0], [55, 10, 0], [45, 10, 0]]);
+
+    const skpBytes = b.toBytes();
+    const ab = skpBytes.buffer.slice(skpBytes.byteOffset, skpBytes.byteOffset + skpBytes.byteLength) as ArrayBuffer;
+    const baked = buildScene(ab);
+    const instanced = buildInstancedScene(ab);
+
+    for (const built of [baked, instanced]) {
+      const mats = built.gltfMaterials as any[];
+      expect(mats).toHaveLength(5);
+      const named = mats.filter((m) => 'name' in m);
+      const unnamed = mats.filter((m) => !('name' in m));
+      expect(named.map((m) => m.name).sort()).toEqual(['Brick Tex', 'Coral A', 'Coral B']);
+      expect(unnamed).toHaveLength(2);
+      const aMat = named.find((m) => m.name === 'Coral A');
+      const bMat = named.find((m) => m.name === 'Coral B');
+      const tMat = named.find((m) => m.name === 'Brick Tex');
+      expect(aMat.pbrMetallicRoughness.baseColorFactor).toEqual([200 / 255, 80 / 255, 60 / 255, 1]);
+      expect(bMat.pbrMetallicRoughness.baseColorFactor).toEqual([200 / 255, 80 / 255, 60 / 255, 1]);
+      expect(tMat.pbrMetallicRoughness.baseColorTexture).toEqual({ index: 0 });
+    }
+
+    for (const embedTex of [false, true]) {
+      for (const glbBytes of [
+        toGLB(baked, { textures: embedTex }),
+        toInstancedGLB(instanced, { textures: embedTex }),
+      ]) {
+        const { json } = parseGlb(glbBytes);
+        const mats: any[] = json.materials;
+        expect(mats).toHaveLength(5);
+        const named = mats.filter((m) => 'name' in m);
+        const unnamed = mats.filter((m) => !('name' in m));
+        expect(named.map((m) => m.name).sort()).toEqual(['Brick Tex', 'Coral A', 'Coral B']);
+        expect(unnamed).toHaveLength(2);
+        const tMat = named.find((m) => m.name === 'Brick Tex');
+        if (embedTex) {
+          expect(tMat.pbrMetallicRoughness.baseColorTexture).toEqual({ index: 0 });
+        } else {
+          expect(tMat.pbrMetallicRoughness.baseColorTexture).toBeUndefined();
+        }
+        const usedMatIndices = new Set<number>();
+        for (const mesh of json.meshes) {
+          for (const prim of mesh.primitives) {
+            usedMatIndices.add(prim.material);
+          }
+        }
+        expect(usedMatIndices.size).toBe(5);
       }
     }
   });

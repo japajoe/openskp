@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'core.dart';
@@ -7,7 +8,9 @@ import 'geometry.dart';
 import 'legacy_pages.dart';
 import 'model.dart';
 import 'observability.dart';
+import 'pages_dimensions.dart' show RawPage;
 import 'tlv.dart';
+import 'transforms.dart';
 
 /// Legacy (classic MFC) SketchUp .skp parser - SketchUp 2013-2020 era.
 ///
@@ -28,6 +31,29 @@ class LegacyParseError implements Exception {
 }
 
 const List<int> _strMarker = [0xFF, 0xFE, 0xFF];
+
+String _decodeUtf16Le(Uint8List bytes) {
+  final sb = StringBuffer();
+  final count = bytes.length >> 1;
+  for (int i = 0; i < count; i++) {
+    final c = bytes[i * 2] | (bytes[i * 2 + 1] << 8);
+    if (c >= 0xD800 && c <= 0xDFFF) {
+      if (c <= 0xDBFF && i + 1 < count) {
+        final low = bytes[(i + 1) * 2] | (bytes[(i + 1) * 2 + 1] << 8);
+        if (low >= 0xDC00 && low <= 0xDFFF) {
+          sb.writeCharCode(c);
+          sb.writeCharCode(low);
+          i++;
+          continue;
+        }
+      }
+      sb.writeCharCode(0xFFFD);
+    } else {
+      sb.writeCharCode(c);
+    }
+  }
+  return sb.toString();
+}
 
 bool _bytesEqualAt(Uint8List a, int aOff, List<int> b) {
   if (aOff + b.length > a.length) return false;
@@ -289,12 +315,7 @@ class LR {
         n = u32();
       }
     }
-    final bytes = raw(2 * n);
-    final codeUnits = <int>[];
-    for (int i = 0; i + 1 < bytes.length; i += 2) {
-      codeUnits.add(bytes[i] | (bytes[i + 1] << 8));
-    }
-    return String.fromCharCodes(codeUnits);
+    return _decodeUtf16Le(raw(2 * n));
   }
 
   String ctx([int back = 16, int fwd = 32]) {
@@ -324,7 +345,9 @@ class Archive {
   final bool hasPid;
   late final LR r;
   final Map<int, SlotEntry> slots = {};
+  final Map<int, int> pids = {};
   final Map<String, int> classSlot = {};
+  final Map<String, int> firstClassSlot = {};
   final Map<String, int> classSchema = {};
   String? currentClass;
   int? currentObjSlot;
@@ -333,6 +356,7 @@ class Archive {
   final Map<String, LegacyReader> readers = {};
   int? currentLoop;
   bool inEntityList = false;
+  bool seenLineStyle = false;
 
   // Burned store-map indices (see readEdgeUse): the writer maps an
   // annotation's connection points into the store map WITHOUT writing
@@ -347,10 +371,16 @@ class Archive {
   int cumDelta = 0;
   int? annotWatermark;
   final List<int> burnStack = []; // per-entity-list burned-item credits
+  // Set when the root list stopped at a record it couldn't read, and how many
+  // of its declared entities that left out (see [SkpModel.unreadRootEntities]).
+  bool rootStoppedEarly = false;
+  int unreadRootEntities = 0;
   // per-entity-list instances an annotation's path wrote in full (see
   // _pathRef) that the list has not listed yet, in order
   final List<Set<int>> inlineStack = [];
   int? clineTail;
+  static const int maxLegacyDepth = 64;
+  int depth = 0;
 
   Archive(this.data, this.ver) : hasPid = ver >= 17 {
     r = LR(data);
@@ -385,6 +415,7 @@ class Archive {
       final name = ascii.decode(nameBytes);
       alloc(SlotEntry(kind: 'class', name: name, value: schema));
       classSlot[name] = nextSlot - 1;
+      firstClassSlot.putIfAbsent(name, () => nextSlot - 1);
       classSchema[name] = schema;
       return _newObj(r, name);
     }
@@ -412,6 +443,13 @@ class Archive {
   }
 
   (int, String, Object?) _newObj(LR r, String name) {
+    if (depth >= maxLegacyDepth) {
+      throw SkpParseException(
+        'legacy archive object nesting exceeds maximum depth ($maxLegacyDepth)',
+        stage: 'legacy_walk',
+        offset: r.pos,
+      );
+    }
     inEntityList = false;
     final slot = alloc(SlotEntry(kind: 'obj', name: name, value: null));
     final reader = readers[name];
@@ -422,10 +460,12 @@ class Archive {
     final prevSlot = currentObjSlot;
     currentClass = name;
     currentObjSlot = slot;
+    depth += 1;
     Object? value;
     try {
       value = reader(this, r);
     } finally {
+      depth -= 1;
       currentClass = prevClass;
       currentObjSlot = prevSlot;
     }
@@ -452,6 +492,49 @@ class Archive {
     final layCs = classSlot['CLayer'];
     if (layCs != null && isClassRef(data, at, layCs)) return true;
     return unmatchedClassRef && (tag & 0x8000) != 0 && tag != 0xFFFF;
+  }
+
+  // A tag may point at a line style right after its 21-byte tail: nothing
+  // (u16 0) for a plain tag, the style written in full on first use (a new
+  // CCustomLineStyle class record, or a class-ref once the class is known),
+  // or a back-ref to the style object a previous tag already wrote. Only
+  // these forms are consumed; everything else is left for the callers below.
+  //
+  // The slot-base probe (single- and no-material files) numbers from 1<<20,
+  // so the file's own class-refs and back-refs cannot be looked up there:
+  // a class-ref is matched through its distance from the CLayer class-ref
+  // (the same in both numberings), and once a style has been read, any
+  // other plain object ref at this position is the style's back-ref.
+  String readClayerLineStyle(LR r) {
+    if (r.pos + 2 > data.length) return '';
+    final tag = r.peekU16();
+    const cls = 'CCustomLineStyle';
+    final probing = walkBase >= (1 << 20);
+    if (tag == 0xFFFF) {
+      final at = r.pos + 4;
+      if (at + 2 + cls.length > data.length ||
+          Tlv.readU16(data, at) != cls.length ||
+          !_matchesAscii(data, at + 2, cls)) {
+        return '';
+      }
+    } else if ((tag & 0x8000) != 0) {
+      var cs = classSlot[cls];
+      final lay = classSlot['CLayer'];
+      final lay0 = firstClassSlot['CLayer'];
+      if (cs != null && lay != null && lay0 != null) {
+        cs += lay - lay0;
+      }
+      if (cs != (tag & 0x7FFF)) return '';
+    } else if (tag == 0 || tag == 0x7FFF) {
+      return '';
+    } else if (probing) {
+      if (!seenLineStyle) return '';
+    } else {
+      final ent = slots[tag];
+      if (ent == null || ent.kind != 'obj' || ent.name != cls) return '';
+    }
+    final (_, _, val) = readObject(r, cls);
+    return val is LineStyleRec ? val.name : '';
   }
 
   // Colour CLayer ends in a 21-byte tail. Some v18 zero-material files
@@ -482,6 +565,12 @@ class Archive {
     if (ea == null || eb == null) return;
     if (ea.kind == 'class' || eb.kind == 'class') return;
     if (ea.name != 'CLayer' || eb.name != 'CLayer') return;
+    // <anchor u16><def_count u32><definition> is already the usual layout: a
+    // def_count whose low u16 matches a CLayer slot is not a parent back-ref.
+    if (r.pos + 6 < data.length &&
+        definitionStartsAt(this, data, r.pos + 6)) {
+      return;
+    }
     r.pos += 2;
   }
 
@@ -564,6 +653,21 @@ class Archive {
       throw LegacyParseError('back-ref to class slot $slot ${r.ctx()}');
     }
     return (slot, ent.name, ent.value);
+  }
+
+  /// Resolve a file store-map slot from a scene's hidden-entity ref list to
+  /// the entity's persistent ID (or `null` when unresolved / pre-2017).
+  int? resolveEntityPid(int fileSlot) {
+    var slot = fileSlot;
+    if (burns.isNotEmpty && slot >= burns[0].$1) {
+      final walker = _translateRef(slot);
+      if (walker == null) return null;
+      slot = walker;
+    }
+    final ent = slots[slot];
+    if (ent == null || ent.kind != 'obj') return null;
+    final pid = pids[slot];
+    return (pid != null && pid != 0) ? pid : null;
   }
 }
 
@@ -648,7 +752,12 @@ class LayerRec {
   String name;
   int hidden;
   Uint8List rgba;
-  LayerRec({required this.name, required this.hidden, required this.rgba});
+  String lineStyle;
+  LayerRec(
+      {required this.name,
+      required this.hidden,
+      required this.rgba,
+      this.lineStyle = ''});
 }
 
 class MaterialRec {
@@ -729,11 +838,12 @@ class ImageRec {
 class RelationshipRec {}
 
 class ConstructionLineRec {
+  DrawBase db;
   List<double> point;
   List<double> direction;
   List<double>? start;
   List<double>? end;
-  ConstructionLineRec(this.point, this.direction, this.start, this.end);
+  ConstructionLineRec(this.db, this.point, this.direction, this.start, this.end);
 }
 
 class ConstructionPointRec {
@@ -752,15 +862,49 @@ class SectionPlaneRec {
 
 class FontRec {}
 
+class LineStyleRec {
+  String name;
+  String pattern;
+  List<double> values;
+  LineStyleRec(this.name, this.pattern, this.values);
+}
+
 class DimLinearRec {
   DrawBase db;
   String text;
-  DimLinearRec(this.db, this.text);
+  (double, double, double)? a;
+  (double, double, double)? b;
+  int? connect1;
+  int? connect2;
+  double offset;
+  (double, double, double)? planeX;
+  (double, double, double)? normal;
+  (double, double, double)? offsetVector;
+  DimLinearRec(
+    this.db,
+    this.text, {
+    this.a,
+    this.b,
+    this.connect1,
+    this.connect2,
+    this.offset = 0.0,
+    this.planeX,
+    this.normal,
+    this.offsetVector,
+  });
 }
 
 class TextRec {
   DrawBase db;
   String text;
+  (double, double, double)? point;
+  (double, double, double)? labelPoint;
+  (double, double)? screenPosition;
+  int leaderType = 2;
+  int arrowType = 3;
+  bool displayLeader = true;
+  int? vertex;
+  (int, List<int>, (double, double, double))? faceAnchor;
   TextRec(this.db, this.text);
 }
 
@@ -768,6 +912,7 @@ class DefinitionRec {
   String name;
   String guid;
   List<(int, String?, Object?)> ents;
+  AttrsRec? attrs;
   bool facesCamera;
   bool shadowsFaceSun;
   bool isGroup;
@@ -775,6 +920,7 @@ class DefinitionRec {
       {required this.name,
       required this.guid,
       required this.ents,
+      this.attrs,
       required this.facesCamera,
       required this.shadowsFaceSun,
       this.isGroup = false});
@@ -819,9 +965,14 @@ class LegacyReaders {
   /// for one).
   static const int firstNamedInstance = 5;
 
+  /// CCustomLineStyle was added with tag line styles in SketchUp 2019, which
+  /// writes its entity preamble twice; SketchUp 2020 and later write it once.
+  static const int firstSinglePreambleLineStyle = 20;
+
   /// [preamble] for the entity types that carry NO attribute-container
-  /// pointer in a SketchUp 3 file: vertex, loop, edge-use, material, layer.
-  /// (Edge, face, definition, instance and thumbnail still open with one.)
+  /// pointer in a SketchUp 3 file: vertex, loop, edge-use, curve, arc-curve,
+  /// font, material, layer. (Edge, face, definition, instance and thumbnail
+  /// still open with one.)
   static PreambleResult earlyPreamble(Archive ar, LR r) {
     if (ar.ver < firstV4) return PreambleResult(null, 0);
     return preamble(ar, r);
@@ -836,6 +987,10 @@ class LegacyReaders {
         if ((mask & (1 << bit)) != 0) {
           pid |= r.u8() << (8 * bit);
         }
+      }
+      final cur = ar.currentObjSlot;
+      if (pid != 0 && cur != null) {
+        ar.pids.putIfAbsent(cur, () => pid);
       }
     }
     return PreambleResult(attrs, pid, attrsSlot);
@@ -888,8 +1043,14 @@ class LegacyReaders {
   static Object readEdge(Archive ar, LR r) {
     preamble(ar, r);
     final db = drawbase(ar, r);
-    final (s1, _, __) = ar.readObject(r, 'CVertex');
-    final (s2, _2, __2) = ar.readObject(r, 'CVertex');
+    final (s1, n1, __) = ar.readObject(r, 'CVertex');
+    if (n1 != 'CVertex') {
+      throw LegacyParseError('edge vertex pointer resolved to $n1 ${r.ctx()}');
+    }
+    final (s2, n2, __2) = ar.readObject(r, 'CVertex');
+    if (n2 != 'CVertex') {
+      throw LegacyParseError('edge vertex pointer resolved to $n2 ${r.ctx()}');
+    }
     final (cs, cn, cv) = ar.readObject(r);
     if (cn != null && cn != 'CCurve' && cn != 'CArcCurve') {
       throw LegacyParseError('edge curve pointer resolved to $cn ${r.ctx()}');
@@ -897,15 +1058,28 @@ class LegacyReaders {
     return EdgeRec(db: db, curve: cs, curveValue: cv, v1: s1, v2: s2);
   }
 
+  static void _readCurveV3Edges(Archive ar, LR r) {
+    // SketchUp 3 CCurve / CArcCurve records begin with two CEdge object
+    // pointers (first and last edge; the last edge is serialized inline).
+    for (var i = 0; i < 2; i++) {
+      final (_, en, __) = ar.readObject(r, 'CEdge');
+      if (en != null && en != 'CEdge') {
+        throw LegacyParseError('curve edge pointer resolved to $en ${r.ctx()}');
+      }
+    }
+  }
+
   static Object readCurve(Archive ar, LR r) {
-    preamble(ar, r);
+    earlyPreamble(ar, r);
+    if (ar.ver < firstV4) _readCurveV3Edges(ar, r);
     r.u8();
     final n = r.u32();
     return CurveRec(n);
   }
 
   static Object readArcCurve(Archive ar, LR r) {
-    preamble(ar, r);
+    earlyPreamble(ar, r);
+    if (ar.ver < firstV4) _readCurveV3Edges(ar, r);
     r.raw(5);
     // center[3], normal[3], x_axis[3], start_angle, end_angle, y_axis[3]
     final v = r.f64s(14);
@@ -1041,7 +1215,7 @@ class LegacyReaders {
     return AttrsRec(children);
   }
 
-  static Object? _readTyped(LR r, int t) {
+  static Object? _readTyped(LR r, int t, [int depth = 0]) {
     if (t == 0x00) return null;
     if (t == 0x04) return r.i32();
     if (t == 0x06) return r.f64();
@@ -1050,11 +1224,18 @@ class LegacyReaders {
     if (t == 0x0a) return r.utf16();
     if (t == 0x0c) return r.f64(); // Length (a double, inches)
     if (t == 0x0b) {
+      if (depth >= Archive.maxLegacyDepth) {
+        throw SkpParseException(
+          'legacy attribute array nesting exceeds maximum depth (${Archive.maxLegacyDepth})',
+          stage: 'legacy_walk',
+          offset: r.pos,
+        );
+      }
       final n = r.u32();
       if (n > 100000) {
         throw LegacyParseError('implausible attr array count ${r.ctx()}');
       }
-      return [for (int i = 0; i < n; i++) _readTyped(r, r.u8())];
+      return [for (int i = 0; i < n; i++) _readTyped(r, r.u8(), depth + 1)];
     }
     if (t == 0x11) return r.f64s(3); // 3D point (Geom::Point3d)
     if (t == 0x12) return r.f64s(3); // 3D vector (Geom::Vector3d)
@@ -1122,6 +1303,21 @@ class LegacyReaders {
     return {};
   }
 
+  /// Extract every attribute dictionary attached to a legacy entity's
+  /// already-parsed CAttributeContainer, keyed by the dictionary's own
+  /// declared name.
+  static Map<String, Map<String, Object?>> extractLegacyAttributeDictionaries(
+      AttrsRec? attrs) {
+    if (attrs == null) return {};
+    final out = <String, Map<String, Object?>>{};
+    for (final (_, value) in attrs.children) {
+      if (value is DictRec) {
+        out[value.name] = Map<String, Object?>.from(value.entries);
+      }
+    }
+    return out;
+  }
+
   static Object readLayer(Archive ar, LR r) {
     earlyPreamble(ar, r);
     final name = r.utf16();
@@ -1140,16 +1336,43 @@ class LegacyReaders {
       // non-zero either way).
       final tex = _textureBlock(ar, r);
       r.raw(4); // trailing u32
+      final lineStyle = ar.readClayerLineStyle(r);
+      ar.skipClayerParentRef(ar.currentObjSlot);
       return LayerRec(
-          name: name, hidden: mid.isNotEmpty ? mid[0] : 0, rgba: tex.rgba);
+          name: name,
+          hidden: mid.isNotEmpty ? mid[0] : 0,
+          rgba: tex.rgba,
+          lineStyle: lineStyle);
     }
     final rgba = r.raw(4);
     r.utf16();
     r.raw(ar.ver < firstV4 ? 17 : 21); // SketchUp 3's tail is 4 bytes shorter
+    final lineStyle = ar.readClayerLineStyle(r);
     ar.skipClayerColourExt();
     ar.skipClayerParentRef(ar.currentObjSlot);
     return LayerRec(
-        name: name, hidden: mid.isNotEmpty ? mid[0] : 0, rgba: rgba);
+        name: name,
+        hidden: mid.isNotEmpty ? mid[0] : 0,
+        rgba: rgba,
+        lineStyle: lineStyle);
+  }
+
+  /// A tag's line style (SketchUp 2019 and 2020, "Dash", "Solid Basic", ...).
+  /// Written inline at the point where a tag first uses it, so it is an object
+  /// in the walk like any other and takes a store-map slot. SketchUp 2020 opens
+  /// it with one entity preamble; SketchUp 2019 writes the preamble twice.
+  /// After the preamble come the style's name, its dash pattern as text
+  /// ("12.0, -6.0") and three doubles.
+  static Object readCustomLineStyle(Archive ar, LR r) {
+    earlyPreamble(ar, r);
+    if (ar.ver < firstSinglePreambleLineStyle) {
+      earlyPreamble(ar, r);
+    }
+    final name = r.utf16();
+    final pattern = r.utf16();
+    final values = [r.f64(), r.f64(), r.f64()];
+    ar.seenLineStyle = true;
+    return LineStyleRec(name, pattern, values);
   }
 
   /// The textured-material payload: an embedded CDib plus applied size,
@@ -1323,7 +1546,8 @@ class LegacyReaders {
     r.f64(); // constant 1.0
     r.utf16(); // source path
     final guid = r.raw(16);
-    return ImageRec(db: db, def: ds, xform: xform, guid: Tlv.toHexUpper(guid));
+    return ImageRec(
+        db: db, def: ds, xform: xform, guid: Geometry.guidFromWindowsBytes(guid));
   }
 
   /// A reference-to-entity tag: dimension connection points and text
@@ -1381,9 +1605,12 @@ class LegacyReaders {
 
   static Object readConstructionLine(Archive ar, LR r) {
     preamble(ar, r);
-    drawbase(ar, r);
+    final db = drawbase(ar, r);
     final point = r.f64s(3);
     final direction = r.f64s(3);
+    if (ar.ver < firstV4) {
+      return ConstructionLineRec(db, point, direction, null, null);
+    }
     // Signed distance along `direction` from `point` marking where the visible segment
     // starts/ends - ground truth (real SketchUp 2025, SDK/Ruby cross-checked): a bounded
     // segment's start/end exactly equal point/direction scaled by these two parameters
@@ -1405,19 +1632,27 @@ class LegacyReaders {
         dflt,
         ...[0, 4, 7].where((c) => c != dflt)
       ];
-      // two passes: a zero tail full of padding can mimic a null tag, so
-      // only accept a null-anchored candidate when no candidate lands on a
-      // STRONG form (escape / known class / class definition)
-      outer:
-      for (final allowNull in [false, true]) {
-        for (final cand in order) {
-          if (_strictNextTag(ar, r.data, r.pos + cand, allowNull)) {
+      // Strong tags first (escape / known class / class definition). A
+      // construction line that is the last entity in a CComponentDefinition
+      // is followed by nrel=0, which looks like a null tag at every candidate
+      // including v17's preferred 7; preferring 7 on the weak pass swallows
+      // 3 bytes of the definition tail and caches 7 for later guides, so
+      // prefer 4.
+      for (final cand in order) {
+        if (_strictNextTag(ar, r.data, r.pos + cand, false)) {
+          k = cand;
+          break;
+        }
+      }
+      if (k == null) {
+        for (final cand in const [4, 0, 7]) {
+          if (_strictNextTag(ar, r.data, r.pos + cand, true)) {
             k = cand;
-            break outer;
+            break;
           }
         }
       }
-      k ??= dflt;
+      k ??= 4;
       ar.clineTail = k;
     }
     r.raw(k);
@@ -1437,7 +1672,7 @@ class LegacyReaders {
             point[1] + direction[1] * endParam,
             point[2] + direction[2] * endParam,
           ];
-    return ConstructionLineRec(point, direction, start, end);
+    return ConstructionLineRec(db, point, direction, start, end);
   }
 
   static Object readConstructionPoint(Archive ar, LR r) {
@@ -1467,19 +1702,21 @@ class LegacyReaders {
   }
 
   static Object readSkFont(Archive ar, LR r) {
-    ar.readObject(r, 'CAttributeContainer');
-    if (ar.hasPid) {
-      // the mask byte says how many pid bytes follow (SketchUp 2017+ writes
-      // two or more here)
-      final mask = r.u8();
-      var n = 0;
-      for (var bit = 0; bit < 8; bit++) {
-        if ((mask & (1 << bit)) != 0) n++;
+    if (ar.ver >= firstV4) {
+      ar.readObject(r, 'CAttributeContainer');
+      if (ar.hasPid) {
+        // the mask byte says how many pid bytes follow (SketchUp 2017+ writes
+        // two or more here)
+        final mask = r.u8();
+        var n = 0;
+        for (var bit = 0; bit < 8; bit++) {
+          if ((mask & (1 << bit)) != 0) n++;
+        }
+        r.raw(n);
       }
-      r.raw(n);
     }
     r.utf16();
-    r.raw(15);
+    r.raw(ar.ver < firstV4 ? 6 : 15);
     return FontRec();
   }
 
@@ -1508,14 +1745,64 @@ class LegacyReaders {
     // SketchUp 4 and 5 write neither the font object above nor the 5 bytes in
     // front of the first connection block, nor the trailing u32 of the last
     // one.
-    r.raw(ar.ver >= 6 ? 37 : 32);
-    _pathRef((rr) => ar.readObject(rr).$1, r); // connection point 1 (may be null; may be written in full)
-    connectionPaths((rr) => ar.readObject(rr).$1, r, ar);
-    r.raw(32);
-    _pathRef((rr) => ar.readObject(rr).$1, r); // connection point 2 (may be null; may be written in full)
-    connectionPaths((rr) => ar.readObject(rr).$1, r, ar);
-    r.raw(ar.ver >= 6 ? 72 : 68);
-    return DimLinearRec(db, text);
+    if (ar.ver >= 6) r.raw(5);
+    ((double, double, double)?, int?) readConnection() {
+      final block = r.raw(32);
+      (double, double, double)? pt = Tlv.readU32(block, 0) == 1
+          ? (Tlv.readF64(block, 8), Tlv.readF64(block, 16), Tlv.readF64(block, 24))
+          : null;
+      int? cref = _pathRef((rr) => ar.readObject(rr).$1, r);
+      final paths = connectionPaths((rr) => ar.readObject(rr).$1, r, ar);
+      if (paths.$1 != null || paths.$2.isNotEmpty || paths.$3.isNotEmpty) {
+        // Do not expose definition-local vertex coordinates as owner/world
+        // points until the nested instance path can also be resolved.
+        pt = null;
+        cref = null;
+      }
+      return (pt, cref);
+    }
+
+    final (a, c1) = readConnection();
+    final (b, c2) = readConnection();
+    final placement = r.raw(ar.ver >= 6 ? 72 : 68);
+    final normal = (
+      Tlv.readF64(placement, 0),
+      Tlv.readF64(placement, 8),
+      Tlv.readF64(placement, 16),
+    );
+    final planeX = (
+      Tlv.readF64(placement, 24),
+      Tlv.readF64(placement, 32),
+      Tlv.readF64(placement, 40),
+    );
+    final axis = Tlv.readU32(placement, 48);
+    final offset = Tlv.readF64(placement, 52);
+    (double, double, double)? offsetVector;
+    if (axis == 1) {
+      offsetVector = (
+        (normal.$2 * planeX.$3 - normal.$3 * planeX.$2) * offset + 0.0,
+        (normal.$3 * planeX.$1 - normal.$1 * planeX.$3) * offset + 0.0,
+        (normal.$1 * planeX.$2 - normal.$2 * planeX.$1) * offset + 0.0,
+      );
+    } else if (axis == 2) {
+      offsetVector = (
+        -planeX.$1 * offset + 0.0,
+        -planeX.$2 * offset + 0.0,
+        -planeX.$3 * offset + 0.0,
+      );
+    }
+    return DimLinearRec(
+      db,
+      text,
+      a: a,
+      b: b,
+      connect1: c1,
+      connect2: c2,
+      offset: offset,
+      planeX: planeX,
+      normal: normal,
+      offsetVector: offsetVector,
+    );
   }
 
   /// What follows a dimension connection ref (see [readDimLinear]):
@@ -1566,26 +1853,29 @@ class LegacyReaders {
   }
 
   /// The text's string start: the variable-length variant middle ends in an
-  /// 11-byte block `01 00 00 00 ?? 00 <arrow type> 00 00 00 01` right before
-  /// it.
+  /// 11-byte block `01 00 00 00 ?? 00 <arrow type> 00 00 00 <00|01>` right
+  /// before it (`blk[10]` is boolean `display_leader`).
   static int _textDelimiter(LR r) {
-    int p = r.pos;
+    final start = r.pos;
+    int p = start;
     while (true) {
-      final idx = _findBytes(r.data, _strMarker, p, r.pos + 512);
+      final idx = _findBytes(r.data, _strMarker, p, start + 512);
       if (idx < 0) {
         throw LegacyParseError('text delimiter not found ${r.ctx()}');
       }
-      final blk = Uint8List.sublistView(r.data, idx - 11, idx);
-      if (blk[0] == 0x01 &&
-          blk[1] == 0x00 &&
-          blk[2] == 0x00 &&
-          blk[3] == 0x00 &&
-          blk[6] <= 8 &&
-          blk[7] == 0x00 &&
-          blk[8] == 0x00 &&
-          blk[9] == 0x00 &&
-          blk[10] == 1) {
-        return idx;
+      if (idx >= start + 11) {
+        final blk = Uint8List.sublistView(r.data, idx - 11, idx);
+        if (blk[0] == 0x01 &&
+            blk[1] == 0x00 &&
+            blk[2] == 0x00 &&
+            blk[3] == 0x00 &&
+            blk[6] <= 8 &&
+            blk[7] == 0x00 &&
+            blk[8] == 0x00 &&
+            blk[9] == 0x00 &&
+            blk[10] <= 1) {
+          return idx;
+        }
       }
       p = idx + 3;
     }
@@ -1606,30 +1896,84 @@ class LegacyReaders {
     preamble(ar, r);
     final db = drawbase(ar, r);
     ar.readObject(r, 'CSkFont');
-    if (_anchoredConnection(r.data, r.pos)) {
-      // An anchored connection block is followed, as a dimension's is (see
-      // readDimLinear), by the anchored entity's ref and its instance paths -
-      // and MFC writes a path instance IN FULL there when nothing has pointed
-      // at it before (a label anchored to a component instance serialized
-      // after it, its class declaration included when it is the file's first
-      // instance). Skipped as bytes, that instance never gets its store-map
-      // slots and every later reference is off by them ("class-ref to
-      // non-class slot"); read it instead.
+    final fontEnd = r.pos;
+    (double, double, double)? point;
+    (double, double, double)? labelPoint;
+    (double, double)? screenPosition;
+    int? vertex;
+    (int, List<int>, (double, double, double))? faceAnchor;
+    final anchored = _anchoredConnection(r.data, r.pos);
+    if (anchored) {
+      screenPosition =
+          (Tlv.readF64(r.data, fontEnd), Tlv.readF64(r.data, fontEnd + 8));
+      final connKind = Tlv.readU32(r.data, fontEnd + 16);
+      final connParams = (
+        Tlv.readF64(r.data, fontEnd + 24),
+        Tlv.readF64(r.data, fontEnd + 32),
+        Tlv.readF64(r.data, fontEnd + 40),
+      );
       r.raw(16 + 32);
-      _entityRef(ar, r);
-      connectionPaths((rr) => ar.readObject(rr).$1, r, ar);
+      final connect = _entityRef(ar, r);
+      final paths = connectionPaths((rr) => ar.readObject(rr).$1, r, ar);
+      if (connKind == 2 &&
+          paths.$1 == null &&
+          paths.$2.isEmpty &&
+          paths.$3.isEmpty) {
+        vertex = connect;
+      } else if (connKind == 7 &&
+          connect != null &&
+          paths.$1 == null &&
+          paths.$3.isEmpty &&
+          paths.$2.every((p) => p != null)) {
+        faceAnchor = (
+          connect,
+          [for (final p in paths.$2) p!],
+          connParams,
+        );
+      }
     }
     final idx = _textDelimiter(r);
+    final displayLeader = r.data[idx - 1] != 0;
+    var leaderType = 2;
+    var arrowType = 3;
+    if (idx >= r.pos + 63) {
+      leaderType = Tlv.readU32(r.data, idx - 15);
+      arrowType = Tlv.readU32(r.data, idx - 5);
+      labelPoint = (
+        Tlv.readF64(r.data, idx - 63),
+        Tlv.readF64(r.data, idx - 55),
+        Tlv.readF64(r.data, idx - 47),
+      );
+      if (!anchored) {
+        for (int q = r.pos; q + 32 <= idx - 63; q++) {
+          final ctype = Tlv.readU32(r.data, q);
+          if (ctype > 2 || Tlv.readU32(r.data, q + 4) != 4) continue;
+          if (q >= r.pos + 16) {
+            screenPosition =
+                (Tlv.readF64(r.data, q - 16), Tlv.readF64(r.data, q - 8));
+          }
+          if (ctype == 0 || ctype == 1) {
+            point = (
+              Tlv.readF64(r.data, q + 8),
+              Tlv.readF64(r.data, q + 16),
+              Tlv.readF64(r.data, q + 24),
+            );
+          } else if (q + 34 <= idx - 63) {
+            final uref = r.data[q + 32] | (r.data[q + 33] << 8);
+            if (uref > 0 && uref < 0x7FFF) {
+              vertex = uref;
+            } else if (uref == 0x7FFF && q + 38 <= idx - 63) {
+              final large = Tlv.readU32(r.data, q + 34);
+              if ((large & 0x80000000) == 0) vertex = large;
+            }
+          }
+          break;
+        }
+      }
+    }
     r.raw(idx - r.pos);
     final text = r.utf16();
     r.raw(5);
-    // Optional leader-attachment refs follow the fixed tail (a text label
-    // anchored to geometry stores the anchored entities here; they can
-    // point FORWARD - see _entityRef). Only the escaped 6-byte form is
-    // recognisable without risk: a 2-byte back-ref here would be
-    // indistinguishable from the next list item's tag, and every known
-    // sample either has no attachments or lives in a >0x7FFE-object file
-    // where the escape is mandatory anyway.
     while (true) {
       final head = r.peek(2);
       if (!(head.length == 2 && head[0] == 0xFF && head[1] == 0x7F)) break;
@@ -1639,12 +1983,24 @@ class LegacyReaders {
       if ((val & 0x80000000) != 0) break; // new-object tag - the next entity
       r.raw(6);
     }
-    return TextRec(db, text);
+    return TextRec(db, text)
+      ..point = point
+      ..labelPoint = labelPoint
+      ..screenPosition = screenPosition
+      ..leaderType = leaderType
+      ..arrowType = arrowType
+      ..displayLeader = displayLeader
+      ..vertex = vertex
+      ..faceAnchor = faceAnchor;
   }
 
   static List<(int, String?, Object?)> readEntityList(
       Archive ar, LR r, int count, String owner) {
     final ents = <(int, String?, Object?)>[];
+    if (owner == 'root') {
+      ar.rootStoppedEarly = false;
+      ar.unreadRootEntities = 0;
+    }
     ar.burnStack.add(0);
     ar.inlineStack.add(<int>{});
     try {
@@ -1659,6 +2015,14 @@ class LegacyReaders {
         if (ents.length >= count) break;
         final ent = ar.slots[slot];
         ents.add((slot, ent?.name, ent?.value));
+      }
+      if (owner == 'root' && ar.rootStoppedEarly) {
+        // Burned indices count phantom entries the stream never carries (see
+        // _registerBurn); the rest of the shortfall is entities the reader
+        // couldn't read and dropped.
+        final phantoms = ar.burnStack.last > 0 ? ar.burnStack.last : 0;
+        final missing = count > ents.length ? count - ents.length : 0;
+        ar.unreadRootEntities = missing > phantoms ? missing - phantoms : 0;
       }
       return ents;
     } finally {
@@ -1706,6 +2070,7 @@ class LegacyReaders {
         if (owner == 'root') {
           // over-declared root counts run into the document tail - stop
           r.pos = p;
+          ar.rootStoppedEarly = true;
           break;
         }
         if (hasBurnCredit) {
@@ -1727,7 +2092,7 @@ class LegacyReaders {
   }
 
   static Object readDefinition(Archive ar, LR r) {
-    preamble(ar, r);
+    final pre = preamble(ar, r);
     // undecoded base block: 13 bytes in SketchUp 3, 19 in 4, 20 from 5, 22
     // from 2017
     r.raw(ar.ver >= 17 ? 22 : (ar.ver >= 5 ? 20 : (ar.ver >= firstV4 ? 19 : 13)));
@@ -1850,8 +2215,9 @@ class LegacyReaders {
     ar.readObject(r, 'CThumbnail');
     return DefinitionRec(
       name: name,
-      guid: Tlv.toHexUpper(guid),
+      guid: Geometry.guidFromWindowsBytes(guid),
       ents: ents,
+      attrs: pre.attrs is AttrsRec ? pre.attrs as AttrsRec : null,
       facesCamera: (behavior & 1) != 0,
       shadowsFaceSun: (behavior & 2) != 0,
       isGroup: isGroup,
@@ -1861,6 +2227,13 @@ class LegacyReaders {
   static Object readInstance(Archive ar, LR r) {
     final pre = preamble(ar, r);
     final db = drawbase(ar, r);
+    var attrs = pre.attrs;
+    if (ar.ver < firstV4 && attrs is MaterialRec && pre.attrsSlot != null) {
+      // SketchUp 3: as on CFace, CDrawingElement opens with its material
+      // pointer rather than an attribute container.
+      db.mat = pre.attrsSlot!;
+      attrs = null;
+    }
     final (ds, dn, _) = ar.readObject(r, 'CComponentDefinition');
     if (dn != 'CComponentDefinition') {
       throw LegacyParseError('instance definition ref is $dn ${r.ctx()}');
@@ -1880,14 +2253,17 @@ class LegacyReaders {
     // on every version, so a schema gate is always true for it and forces a
     // phantom 16-byte read on every pre-2014 group (openskp#284 / #310).
     final guid = ar.ver >= 14 ? r.raw(16) : Uint8List(0);
+    final guidHex = guid.length == 16
+        ? Geometry.guidFromWindowsBytes(guid)
+        : Tlv.toHexUpper(guid);
 
     return InstanceRec(
         db: db,
         def: ds,
         xf: xf,
         name: name,
-        guid: Tlv.toHexUpper(guid),
-        attrs: pre.attrs as AttrsRec?);
+        guid: guidHex,
+        attrs: attrs as AttrsRec?);
   }
 
   static final Map<String, LegacyReader> readers = {
@@ -1917,6 +2293,7 @@ class LegacyReaders {
     'CSkFont': readSkFont,
     'CDimensionLinear': readDimLinear,
     'CText': readText,
+    'CCustomLineStyle': readCustomLineStyle,
   };
 }
 
@@ -2048,6 +2425,15 @@ class Legacy {
           Uint8List data, int ver, int start, int matCount) =>
       _probeLayerAnchorBases(data, ver, start, matCount);
 
+  /// Public entry point for [_walk] so regression tests can inspect raw slot
+  /// assignments across layers and entities.
+  static ({
+    Archive ar,
+    List<(int, String?, Object?)> root,
+    List<(int, Object?)> layers,
+    List<(int, Object?)> materials
+  }) walk(Uint8List data) => _walk(data);
+
   static ({
     Archive ar,
     List<(int, String?, Object?)> root,
@@ -2078,7 +2464,7 @@ class Legacy {
         throw LegacyParseError('no CMaterial or CLayer class record found');
       }
       matCount = 0;
-      start = layerHdr - (ver >= 17 ? 9 : 8);
+      start = layerHdr - (ver >= 17 ? 9 : (ver < LegacyReaders.firstV4 ? 4 : 8));
     }
 
     final bases = matCount >= 2
@@ -2227,26 +2613,40 @@ class Legacy {
 
   /// Mirror of Geometry's GeometryBuilder, kept dependency-free from the
   /// VFF-specific TLV machinery.
-  static void _addEdge(
-      GeometryBuilder builder, int slot, EdgeRec e, Map<int, SlotEntry> slots) {
+  static void _addEdge(GeometryBuilder builder, int slot, EdgeRec e,
+      Map<int, SlotEntry> slots, Map<int, int> pids) {
     if (builder.edges.containsKey(slot)) return;
     for (final vs in [e.v1, e.v2]) {
-      if (vs == null) continue;
+      if (vs == null) {
+        throw LegacyParseError('edge $slot vertex pointer is null');
+      }
       final ent = slots[vs];
-      if (ent != null &&
-          ent.value != null &&
-          !builder.vertices.containsKey(vs)) {
+      if (ent == null || ent.value is! VertexRec) {
+        throw LegacyParseError(
+            'edge $slot vertex pointer $vs resolved to ${ent?.name}');
+      }
+      if (!builder.vertices.containsKey(vs)) {
         final xyz = (ent.value as VertexRec).xyz;
         builder.vertices[vs] = (xyz[0], xyz[1], xyz[2]);
       }
     }
     builder.edges[slot] = (e.v1, e.v2);
+    final edgePids = builder.edgePids;
+    if (edgePids != null) {
+      final pid = pids[slot];
+      if (pid != null && pid != 0) {
+        edgePids[slot] = pid;
+      }
+    }
     final db = e.db;
     final flags = (db.soft != 0 ? 0x08 : 0) |
         (db.smooth != 0 ? 0x10 : 0) |
         (db.hidden != 0 ? 0x01 : 0);
     if (flags != 0) {
       builder.edgeFlags[slot] = flags;
+    }
+    if (db.layer != 0) {
+      builder.edgeLayers[slot] = db.layer;
     }
     // The edge's parent Curve (the CCurve/CArcCurve slot) and, if that curve
     // is an analytic arc, its frame: it arrives on the edge that first
@@ -2259,12 +2659,107 @@ class Legacy {
     }
   }
 
-  static void _fillBuilder(GeometryBuilder builder,
-      List<(int, String?, Object?)> ents, Map<int, SlotEntry> slots) {
+  static (double, double, double)? _resolveLegacyFaceAnchor(
+    (int, List<int>, (double, double, double)) anchor,
+    Map<int, SlotEntry> slots,
+  ) {
+    final (faceSlot, pathSlots, (c0, c1, c2)) = anchor;
+    if (!c0.isFinite || !c1.isFinite || !c2.isFinite) return null;
+    final fent = slots[faceSlot];
+    if (fent == null || fent.kind != 'obj' || fent.value is! FaceRec) {
+      return null;
+    }
+    final fval = fent.value as FaceRec;
+    if (fval.plane.length < 3 ||
+        fval.loops.isEmpty ||
+        fval.loops[0].uses.length < 3) {
+      return null;
+    }
+    final nx = fval.plane[0], ny = fval.plane[1], nz = fval.plane[2];
+    if (!nx.isFinite || !ny.isFinite || !nz.isFinite) return null;
+    final nLen = math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (!nLen.isFinite || nLen < 1e-12) return null;
+    final nhx = nx / nLen, nhy = ny / nLen, nhz = nz / nLen;
+    final pts = <(double, double, double)>[];
+    for (final u in fval.loops[0].uses) {
+      final es = u.edge;
+      if (es == null) return null;
+      final eent = slots[es];
+      if (eent == null || eent.kind != 'obj' || eent.value is! EdgeRec) {
+        return null;
+      }
+      final eval = eent.value as EdgeRec;
+      final vs = u.sense != 0 ? eval.v2 : eval.v1;
+      if (vs == null) return null;
+      final vent = slots[vs];
+      if (vent == null || vent.kind != 'obj' || vent.value is! VertexRec) {
+        return null;
+      }
+      final xyz = (vent.value as VertexRec).xyz;
+      if (xyz.length < 3) return null;
+      final px = xyz[0], py = xyz[1], pz = xyz[2];
+      if (!px.isFinite || !py.isFinite || !pz.isFinite) return null;
+      pts.add((px, py, pz));
+    }
+    if (pts.length < 3) return null;
+    final (p0x, p0y, p0z) = pts[0];
+    var uhx = 0.0, uhy = 0.0, uhz = 0.0;
+    var foundU = false;
+    for (var i = 1; i < pts.length; i++) {
+      final dx = pts[i].$1 - p0x, dy = pts[i].$2 - p0y, dz = pts[i].$3 - p0z;
+      final uLen = math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (uLen.isFinite && uLen >= 1e-12) {
+        uhx = dx / uLen;
+        uhy = dy / uLen;
+        uhz = dz / uLen;
+        foundU = true;
+        break;
+      }
+    }
+    if (!foundU) return null;
+    final vhx = nhy * uhz - nhz * uhy;
+    final vhy = nhz * uhx - nhx * uhz;
+    final vhz = nhx * uhy - nhy * uhx;
+    var uMin = 0.0, uMax = 0.0, vMin = 0.0, vMax = 0.0;
+    for (var i = 1; i < pts.length; i++) {
+      final dx = pts[i].$1 - p0x, dy = pts[i].$2 - p0y, dz = pts[i].$3 - p0z;
+      final du = dx * uhx + dy * uhy + dz * uhz;
+      final dv = dx * vhx + dy * vhy + dz * vhz;
+      if (du < uMin) uMin = du;
+      if (du > uMax) uMax = du;
+      if (dv < vMin) vMin = dv;
+      if (dv > vMax) vMax = dv;
+    }
+    final su = c0 * (uMax - uMin);
+    final sv = c1 * (vMax - vMin);
+    var pt = (
+      p0x + su * uhx + sv * vhx + c2 * nhx,
+      p0y + su * uhy + sv * vhy + c2 * nhy,
+      p0z + su * uhz + sv * vhz + c2 * nhz,
+    );
+    if (!pt.$1.isFinite || !pt.$2.isFinite || !pt.$3.isFinite) return null;
+    for (var i = pathSlots.length - 1; i >= 0; i--) {
+      final ient = slots[pathSlots[i]];
+      if (ient == null || ient.kind != 'obj' || ient.value is! InstanceRec) {
+        return null;
+      }
+      final xf = (ient.value as InstanceRec).xf;
+      if (xf.length < 13) return null;
+      pt = Transforms.transformPoint(xf, pt);
+      if (!pt.$1.isFinite || !pt.$2.isFinite || !pt.$3.isFinite) return null;
+    }
+    return pt;
+  }
+
+  static void _fillBuilder(
+      GeometryBuilder builder,
+      List<(int, String?, Object?)> ents,
+      Map<int, SlotEntry> slots,
+      Map<int, int> pids) {
     for (final (s, _, v) in ents) {
       if (v == null) continue;
       if (v is EdgeRec) {
-        _addEdge(builder, s, v, slots);
+        _addEdge(builder, s, v, slots, pids);
       } else if (v is ArcCurveRec) {
         builder.arcCurves[s] = v.frame;
       } else if (v is FaceRec) {
@@ -2276,7 +2771,7 @@ class Legacy {
             if (es == null) continue;
             final ent = slots[es];
             if (ent == null || ent.value == null) continue;
-            _addEdge(builder, es, ent.value as EdgeRec, slots);
+            _addEdge(builder, es, ent.value as EdgeRec, slots, pids);
             // Normalize to the documented CoEdge contract (+1 = same
             // direction as the edge, -1 = reversed) - u.sense is the raw
             // SketchUp bit (0 = forward, 1 = reversed).
@@ -2291,7 +2786,9 @@ class Legacy {
           ..backMaterialId = v.backMat != 0 ? v.backMat : null
           ..uvTransform = null
           ..uvTransformBack = null
-          ..hidden = v.db.hidden != 0;
+          ..hidden = v.db.hidden != 0
+          ..persistentId = pids[s] ?? 0
+          ..layerId = v.db.layer != 0 ? v.db.layer : null;
         final attrs = v.attrs;
         if (attrs != null) {
           for (final (_, cv) in attrs.children) {
@@ -2307,6 +2804,7 @@ class Legacy {
       } else if (v is InstanceRec) {
         builder.instances.add(GeometryBuilderInstance()
           ..offset = 0
+          ..id = pids[s]
           ..name = v.name
           ..refIdx = v.def
           ..refGuid = ''
@@ -2315,7 +2813,9 @@ class Legacy {
           ..hidden = v.db.hidden != 0
           ..layerId = v.db.layer != 0 ? v.db.layer : null
           ..children = const []
-          ..properties = LegacyReaders.extractLegacyDynamicProperties(v.attrs));
+          ..properties = LegacyReaders.extractLegacyDynamicProperties(v.attrs)
+          ..attributeDicts =
+              LegacyReaders.extractLegacyAttributeDictionaries(v.attrs));
       } else if (v is ImageRec) {
         // Placed exactly like an ordinary component instance - same
         // transform/definition-reference shape - the only difference is
@@ -2328,6 +2828,7 @@ class Legacy {
         // caller could see it.
         builder.instances.add(GeometryBuilderInstance()
           ..offset = 0
+          ..id = pids[s]
           ..name = ''
           ..refIdx = v.def
           ..refGuid = v.guid
@@ -2345,14 +2846,54 @@ class Legacy {
           hidden: v.db.hidden != 0,
         ));
       } else if (v is TextRec) {
+        var pt = v.point;
+        final vtx = v.vertex;
+        if (pt == null && vtx != null) {
+          final vent = slots[vtx];
+          if (vent != null && vent.kind == 'obj' && vent.value is VertexRec) {
+            final xyz = (vent.value as VertexRec).xyz;
+            if (xyz.length >= 3) pt = (xyz[0], xyz[1], xyz[2]);
+          }
+        }
+        final fa = v.faceAnchor;
+        if (pt == null && fa != null) {
+          pt = _resolveLegacyFaceAnchor(fa, slots);
+        }
         builder.texts.add(TextEntity(
           text: v.text,
           hidden: v.db.hidden != 0,
+          layer: v.db.layer != 0 ? v.db.layer.toString() : '',
+          point: pt,
+          labelPoint: v.labelPoint,
+          screenPosition: v.screenPosition,
+          leaderType: v.leaderType,
+          arrowType: v.arrowType,
+          displayLeader: v.displayLeader,
         ));
       } else if (v is DimLinearRec) {
+        (double, double, double)? resolveEndpoint(
+          (double, double, double)? pt,
+          int? cref,
+        ) {
+          if (pt != null || cref == null) return pt;
+          final ent = slots[cref];
+          if (ent != null && ent.kind == 'obj' && ent.value is VertexRec) {
+            final xyz = (ent.value as VertexRec).xyz;
+            if (xyz.length >= 3) return (xyz[0], xyz[1], xyz[2]);
+          }
+          return null;
+        }
+
         builder.dimensions.add(Dimension(
           text: v.text,
           hidden: v.db.hidden != 0,
+          layer: v.db.layer != 0 ? v.db.layer.toString() : '',
+          a: resolveEndpoint(v.a, v.connect1),
+          b: resolveEndpoint(v.b, v.connect2),
+          offset: v.offset,
+          planeX: v.planeX,
+          normal: v.normal,
+          offsetVector: v.offsetVector,
         ));
       } else if (v is ConstructionLineRec) {
         builder.constructionLines.add(ConstructionLine(
@@ -2360,10 +2901,14 @@ class Legacy {
           direction: (v.direction[0], v.direction[1], v.direction[2]),
           start: v.start == null ? null : (v.start![0], v.start![1], v.start![2]),
           end: v.end == null ? null : (v.end![0], v.end![1], v.end![2]),
+          layer: v.db.layer != 0 ? v.db.layer.toString() : '',
+          hidden: v.db.hidden != 0,
         ));
       } else if (v is ConstructionPointRec) {
         builder.constructionPoints.add(ConstructionPoint(
           position: (v.pos[0], v.pos[1], v.pos[2]),
+          layer: v.db.layer != 0 ? v.db.layer.toString() : '',
+          hidden: v.db.hidden != 0,
         ));
       }
     }
@@ -2402,8 +2947,17 @@ class Legacy {
     }) walkResult;
     try {
       walkResult = _walk(data);
+    } on SkpParseException {
+      rethrow;
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
     } on LegacyParseError catch (e) {
       throw SkpParseException('legacy .skp parse failed: ${e.message}',
+          stage: 'legacy_walk', cause: e);
+    } catch (e) {
+      throw SkpParseException('legacy .skp parse failed: $e',
           stage: 'legacy_walk', cause: e);
     }
 
@@ -2414,6 +2968,13 @@ class Legacy {
       SkpLogLevel.debug,
       'Legacy walk complete: ${walkResult.materials.length} materials, ${walkResult.layers.length} layers',
     );
+    if (ar.unreadRootEntities > 0) {
+      emitLog(
+        options,
+        SkpLogLevel.warning,
+        'Classic .skp root entity list stopped early after ${walkResult.root.length} entities (${ar.unreadRootEntities} unread): this file was read only in part',
+      );
+    }
 
     final materialsMap = <String, RawMaterial>{};
     final materialIdToName = <int, String>{};
@@ -2459,12 +3020,16 @@ class Legacy {
 
     final layerColors = <String, (int, int, int)>{};
     final layerHidden = <String, bool>{};
+    final layerLineStyles = <String, String>{};
     final layerIdToName = <int, String>{};
     for (final (s, vObj) in walkResult.layers) {
       final v = vObj as LayerRec;
       final rgba = v.rgba;
       layerColors[v.name] = (rgba[0], rgba[1], rgba[2]);
       layerHidden[v.name] = v.hidden != 0;
+      if (v.lineStyle.isNotEmpty) {
+        layerLineStyles[v.name] = v.lineStyle;
+      }
       layerIdToName[s] = v.name;
     }
     if (!layerColors.containsKey('Layer0')) {
@@ -2497,8 +3062,8 @@ class Legacy {
             ent.name == 'CComponentDefinition' &&
             ent.value != null) {
           final d = ent.value as DefinitionRec;
-          final b = GeometryBuilder();
-          _fillBuilder(b, d.ents, slots);
+          final b = GeometryBuilder()..edgePids = {};
+          _fillBuilder(b, d.ents, slots, ar.pids);
           defsDict[entry.key] = RawDefinition(
             guid: d.guid,
             name: d.name,
@@ -2506,6 +3071,8 @@ class Legacy {
             isGroup: d.isGroup,
             alwaysFacesCamera: d.facesCamera,
             shadowsFaceSun: d.shadowsFaceSun,
+            attributeDictionaries:
+                LegacyReaders.extractLegacyAttributeDictionaries(d.attrs),
             builder: b,
           );
           processed++;
@@ -2516,6 +3083,12 @@ class Legacy {
           }
         }
       }
+    } on SkpParseException {
+      rethrow;
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
     } catch (e) {
       throw SkpParseException(
         'Failed while building component definitions: $e',
@@ -2525,14 +3098,79 @@ class Legacy {
       );
     }
 
-    final rootBuilder = GeometryBuilder();
-    _fillBuilder(rootBuilder, walkResult.root, slots);
+    final rootBuilder = GeometryBuilder()..edgePids = {};
+    try {
+      _fillBuilder(rootBuilder, walkResult.root, slots, ar.pids);
+    } on SkpParseException {
+      rethrow;
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
+    } catch (e) {
+      throw SkpParseException(
+        'Failed while building root entities: $e',
+        stage: 'legacy_defs',
+        cause: e,
+      );
+    }
 
     emitLog(
       options,
       SkpLogLevel.info,
       'Parse complete: ${defsDict.length} defs (${(sw.elapsedMilliseconds / 1000).toStringAsFixed(2)}s)',
     );
+
+    List<RawPage> pages;
+    try {
+      pages = readPageList(data, ar) ?? scanPages(data, ar);
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
+    } catch (e) {
+      emitLog(options, SkpLogLevel.debug, 'Failed to read legacy pages: $e');
+      pages = const [];
+    }
+
+    ((int, int, int), (int, int, int))? faceColors;
+    try {
+      faceColors = _modelFaceColors(data, ar.ver);
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
+    } catch (e) {
+      emitLog(options, SkpLogLevel.debug,
+          'Failed to read legacy model face colours: $e');
+      faceColors = null;
+    }
+
+    bool colorByTag = false;
+    try {
+      colorByTag = _modelColorByTag(data, ar.ver);
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
+    } catch (e) {
+      emitLog(options, SkpLogLevel.debug,
+          'Failed to read legacy model colorByTag: $e');
+      colorByTag = false;
+    }
+
+    var modelAttributeDicts = <String, Map<String, Object?>>{};
+    try {
+      modelAttributeDicts = _premodelAttributeDictionaries(data, ar.ver);
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
+    } catch (e) {
+      emitLog(options, SkpLogLevel.debug,
+          'Failed to read legacy model attribute dictionaries: $e');
+      modelAttributeDicts = {};
+    }
 
     return RawParsed()
       ..version = version
@@ -2542,15 +3180,261 @@ class Legacy {
       ..units = null
       // Scenes come from the scene list in the document tail (see
       // legacy_pages.dart).
-      ..pages.addAll(readPageList(data, ar) ?? const [])
+      ..pages.addAll(pages)
       ..layerColors.addAll(layerColors)
       ..layerHidden.addAll(layerHidden)
+      ..layerLineStyles.addAll(layerLineStyles)
       ..layerIdToName.addAll(layerIdToName)
       ..materialIdToName.addAll(materialIdToName)
       ..materials.addAll(materialsMap)
       ..styles.addAll(const [])
+      ..faceColors = faceColors
+      ..colorByTag = colorByTag
+      ..modelAttributeDictionaries = modelAttributeDicts
       ..defsDict.addAll(defsDict)
-      ..root =
-          RawDefinition(guid: 'ROOT', name: 'ROOT_MODEL', builder: rootBuilder);
+      ..unreadRootEntities = ar.unreadRootEntities
+      ..root = RawDefinition(
+        guid: 'ROOT',
+        name: 'ROOT_MODEL',
+        attributeDictionaries: modelAttributeDicts,
+        builder: rootBuilder,
+      );
+  }
+
+  static int? _faceColorsDistanceAfterCamera(int ver) {
+    if (ver == 4) return 50;
+    if (ver == 5) return 61;
+    if (ver >= 6 && ver <= 16) return 63;
+    if (ver == 17 || ver == 18) return 64;
+    if (ver == 19) return 65;
+    if (ver == 20) return 66;
+    return null;
+  }
+
+  static int? _colorByTagDistanceAfterCamera(int ver) {
+    if (ver == 4 || ver == 5) return 29;
+    if (ver >= 6 && ver <= 16) return 31;
+    if (ver == 17 || ver == 18) return 32;
+    if (ver == 19 || ver == 20) return 33;
+    return null;
+  }
+
+  static int? _cameraEndOffset(Uint8List data, int ver) {
+    int camEnd = -1;
+    for (int i = 0; i + 13 <= data.length; i++) {
+      if (data[i] == 0xFF &&
+          data[i + 1] == 0xFF &&
+          data[i + 4] == 0x07 &&
+          data[i + 5] == 0x00 &&
+          data[i + 6] == 0x43 && // 'C'
+          data[i + 7] == 0x43 && // 'C'
+          data[i + 8] == 0x61 && // 'a'
+          data[i + 9] == 0x6D && // 'm'
+          data[i + 10] == 0x65 && // 'e'
+          data[i + 11] == 0x72 && // 'r'
+          data[i + 12] == 0x61) {
+        camEnd = i + 13;
+        break;
+      }
+    }
+    if (camEnd < 0) return null;
+    int p = camEnd;
+    if (p + 139 > data.length) return null;
+    p += 139;
+    if (p + 4 > data.length ||
+        data[p] != 0xFF ||
+        data[p + 1] != 0xFE ||
+        data[p + 2] != 0xFF) {
+      return null;
+    }
+    int n = data[p + 3];
+    p += 4;
+    if (n == 0xFF) {
+      if (p + 2 > data.length) return null;
+      n = Tlv.readU16(data, p);
+      p += 2;
+      if (n == 0xFFFF) {
+        if (p + 4 > data.length) return null;
+        n = Tlv.readU32(data, p);
+        p += 4;
+      }
+    }
+    if (n > (data.length - p) ~/ 2) return null;
+    p += 2 * n;
+    final tail = ver >= 6 ? 33 : 10;
+    if (tail > data.length - p) return null;
+    return p + tail;
+  }
+
+  static ((int, int, int), (int, int, int))? _modelFaceColors(
+      Uint8List data, int ver) {
+    final distance = _faceColorsDistanceAfterCamera(ver);
+    if (distance == null) return null;
+    final camEnd = _cameraEndOffset(data, ver);
+    if (camEnd == null || distance > data.length - camEnd) return null;
+    final at = camEnd + distance;
+    if (8 > data.length - at || data[at + 3] != 0xFF || data[at + 7] != 0xFF) {
+      return null;
+    }
+    return (
+      (data[at], data[at + 1], data[at + 2]),
+      (data[at + 4], data[at + 5], data[at + 6]),
+    );
+  }
+
+  static int _findBytesRange(
+      Uint8List hay, List<int> needle, int from, int to) {
+    final limit = to < hay.length ? to : hay.length;
+    if (from >= limit || needle.isEmpty || needle.length > limit - from) {
+      return -1;
+    }
+    for (int i = from; i + needle.length <= limit; i++) {
+      var match = true;
+      for (int j = 0; j < needle.length; j++) {
+        if (hay[i + j] != needle[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return i;
+    }
+    return -1;
+  }
+
+  static Map<String, Map<String, Object?>> _premodelAttributeDictionaries(
+      Uint8List data, int ver) {
+    final out = <String, Map<String, Object?>>{};
+
+    var end = data.length;
+    for (final clsName in const [
+      'CMaterial',
+      'CLayer',
+      'CComponentDefinition',
+    ]) {
+      final tail = <int>[
+        clsName.length & 0xFF,
+        (clsName.length >> 8) & 0xFF,
+        ...clsName.codeUnits,
+      ];
+      var from = 0;
+      while (true) {
+        final at = _findBytesRange(data, tail, from + 4, end);
+        if (at < 0) break;
+        if (data[at - 4] == 0xFF && data[at - 3] == 0xFF) {
+          if (at - 4 < end) end = at - 4;
+          break;
+        }
+        from = at - 3;
+      }
+    }
+
+    final containerTail = <int>[
+      0x13,
+      0x00,
+      ...'CAttributeContainer'.codeUnits,
+    ];
+    const newClassTag = <int>[0xFF, 0xFF];
+    var cls = _findBytesRange(data, newClassTag, 0, end);
+    while (cls >= 0) {
+      if (cls + 4 + containerTail.length <= end &&
+          _bytesEqualAt(data, cls + 4, containerTail)) {
+        break;
+      }
+      cls = _findBytesRange(data, newClassTag, cls + 1, end);
+    }
+    if (cls < 0) return out;
+
+    final gap = ver >= 17 ? 5 : 4;
+    final counts = <int, int>{};
+    for (int i = cls; i + 2 + 2 + gap + 3 <= end; i++) {
+      final ok = data[i] != 0 &&
+          (data[i + 1] & 0x80) != 0 &&
+          data[i + 2] == 0 &&
+          data[i + 3] == 0 &&
+          (ver < 17 || data[i + 4] == 0) &&
+          data[i + 4 + gap] == 0xFF &&
+          data[i + 4 + gap + 1] == 0xFE &&
+          data[i + 4 + gap + 2] == 0xFF;
+      if (ok) {
+        final tag = Tlv.readU16(data, i) & 0x7FFF;
+        counts[tag] = (counts[tag] ?? 0) + 1;
+      }
+    }
+
+    var named = 3;
+    var bestCount = 0;
+    for (final entry in counts.entries) {
+      if (entry.value > bestCount) {
+        bestCount = entry.value;
+        named = entry.key;
+      }
+    }
+    final baseSlot = named - 2 > 1 ? named - 2 : 1;
+
+    final ar = Archive(data, ver);
+    ar.readers.addAll(LegacyReaders.readers);
+    ar.nextSlot = baseSlot;
+    ar.walkBase = baseSlot;
+    final containers = <AttrsRec>[];
+    ar.r.pos = cls;
+    try {
+      final (_, cname, val) = ar.readObject(ar.r);
+      if (cname == 'CAttributeContainer' && val is AttrsRec) {
+        containers.add(val);
+      }
+    } on OutOfMemoryError {
+      rethrow;
+    } on StackOverflowError {
+      rethrow;
+    } catch (_) {
+      return out;
+    }
+
+    final cslot = ar.classSlot['CAttributeContainer'];
+    if (cslot != null && (0x8000 | cslot) <= 0xFFFF) {
+      final tagVal = 0x8000 | cslot;
+      final tagBytes = <int>[tagVal & 0xFF, (tagVal >> 8) & 0xFF];
+      var pos = ar.r.pos;
+      while (true) {
+        final at = _findBytesRange(data, tagBytes, pos, end);
+        if (at < 0) break;
+        final saved = ar.nextSlot;
+        ar.r.pos = at;
+        try {
+          final (_, cname, val) = ar.readObject(ar.r);
+          if (cname == 'CAttributeContainer' && val is AttrsRec) {
+            containers.add(val);
+          }
+          pos = ar.r.pos > at + 1 ? ar.r.pos : at + 1;
+        } on OutOfMemoryError {
+          rethrow;
+        } on StackOverflowError {
+          rethrow;
+        } catch (_) {
+          ar.nextSlot = saved;
+          pos = at + 1;
+        }
+      }
+    }
+
+    for (final container in containers) {
+      final dicts = LegacyReaders.extractLegacyAttributeDictionaries(container);
+      for (final entry in dicts.entries) {
+        (out[entry.key] ??= {}).addAll(entry.value);
+      }
+    }
+    // `ModelProperties` (Name, Description, IsDynamic, ...) is SketchUp's own
+    // model-info record, not listed by `Sketchup::Model#attribute_dictionaries`.
+    out.remove('ModelProperties');
+    return out;
+  }
+
+  static bool _modelColorByTag(Uint8List data, int ver) {
+    final distance = _colorByTagDistanceAfterCamera(ver);
+    if (distance == null) return false;
+    final camEnd = _cameraEndOffset(data, ver);
+    if (camEnd == null || distance >= data.length - camEnd) return false;
+    final val = data[camEnd + distance];
+    return val <= 1 && val == 1;
   }
 }

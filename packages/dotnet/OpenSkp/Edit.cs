@@ -9,19 +9,19 @@ namespace OpenSkp
     /// Load an existing legacy-format .skp file and rebuild it as a new,
     /// independent <see cref="SkpBuilder"/>.
     ///
-    /// <see cref="Create"/>-produced files only ever get built by splicing
-    /// new geometry into the bundled blank scaffold (see Create.cs's own
-    /// header comment) - there is no way to append to or patch an arbitrary
-    /// existing file's bytes in place, because real SketchUp itself doesn't
-    /// do that either: it fully re-serializes the whole document on every
-    /// save, so there is no stable "original bytes + appended bytes"
+    /// <see cref="SkpCreate"/>-produced files only ever get built starting from
+    /// the empty classic v17 document built in code by <c>BlankDocument.cs</c>
+    /// (see Create.cs's own header comment) - there is no way to append to or
+    /// patch an arbitrary existing file's bytes in place, because real SketchUp
+    /// itself doesn't do that either: it fully re-serializes the whole document
+    /// on every save, so there is no stable "original bytes + appended bytes"
     /// structure to target for a file this project didn't create.
     ///
     /// This file takes the other viable approach instead: fully parse the
     /// existing file with this project's own reader (Legacy.cs, already
     /// comprehensive), then *replay* everything it understood back through
     /// the writer's own public API (materials, layers, every component
-    /// definition, every face/instance) to produce a brand-new file - not a
+    /// definition, every face/instance, construction points and lines) to produce a brand-new file - not a
     /// byte-patched copy of the original, but a freshly-built one with
     /// equivalent content, to which the caller can add more geometry before
     /// saving. Direct port of openskp/edit.py.
@@ -75,8 +75,8 @@ namespace OpenSkp
     /// structurally simpler, and visually identical, but no longer shows
     /// as a "Group" in SketchUp's Outliner afterward.</item>
     /// <item>Section planes, text entities, and dimensions aren't carried
-    /// over at all - the writer has no support for any of these entity
-    /// types.</item>
+    /// over on replay (only faces, instances, and replayable construction
+    /// guides are).</item>
     /// <item>A circle/arc/polyline's original CArcCurve/CCurve grouping is
     /// lost - this project's reader doesn't preserve that grouping in its
     /// public Face/Edge model, so a round-tripped circle becomes an
@@ -176,18 +176,15 @@ namespace OpenSkp
                     try
                     {
                         File.WriteAllBytes(tmpPath, mat.Texture.Data);
-                        // appliedHeight: 1.0 - every textured face is now
-                        // replayed with an explicit FrontUv/BackUv (see
-                        // ReplayUv), whose pins already bake in the
-                        // SOURCE's real tile size via ComputeFaceUv - the
-                        // material's own stored applied height must be a
-                        // no-op divisor (1.0) or the read-side UV formula
-                        // divides by it a second time. This happens to
-                        // match AddTextureMaterial's own default too, but
-                        // is kept explicit here since it's a hard
-                        // requirement of this call site specifically, not
-                        // just a safe default.
-                        slot = builder.AddTextureMaterial(mat.Name, tmpPath, appliedHeight: 1.0);
+                        // The source's real applied size travels with the
+                        // material, and the replayed pins - in tiles, from
+                        // ComputeFaceUv - are scaled by it inside AddFace,
+                        // so the read-side division by the applied size
+                        // lands back on the same UV.
+                        double appH = mat.Texture.Height != 0.0 ? mat.Texture.Height : 1.0;
+                        double appW = mat.Texture.Width != 0.0 ? mat.Texture.Width : 1.0;
+                        slot = builder.AddTextureMaterial(
+                            mat.Name, tmpPath, appliedHeight: appH, appliedWidth: appW, filename: mat.Texture.Filename ?? "");
                     }
                     finally
                     {
@@ -291,6 +288,28 @@ namespace OpenSkp
             return result;
         }
 
+        private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
+
+        private static bool IsReplayableConstructionLine(ConstructionLine cl)
+        {
+            if (cl.Start.HasValue && cl.End.HasValue)
+            {
+                var s = cl.Start.Value;
+                var e = cl.End.Value;
+                double dx = e.X - s.X, dy = e.Y - s.Y, dz = e.Z - s.Z;
+                double length = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                return IsFinite(length) && length > 0.0;
+            }
+            if (!cl.Start.HasValue && !cl.End.HasValue)
+            {
+                if (!IsFinite(cl.Point.X) || !IsFinite(cl.Point.Y) || !IsFinite(cl.Point.Z)) return false;
+                var d = cl.Direction;
+                double dlen = Math.Sqrt(d.X * d.X + d.Y * d.Y + d.Z * d.Z);
+                return IsFinite(dlen) && dlen > 0.0;
+            }
+            return false;
+        }
+
         private static bool DefinitionHasContent(Definition defn, Dictionary<long, ComponentDefinitionBuilder> defBuilders)
         {
             var edges = EdgeMap(defn);
@@ -303,17 +322,19 @@ namespace OpenSkp
             {
                 if (inst.RefIdx.HasValue && defBuilders.ContainsKey(inst.RefIdx.Value)) return true;
             }
+            if (defn.ConstructionPoints.Count > 0) return true;
+            if (defn.ConstructionLines.Any(IsReplayableConstructionLine)) return true;
             return false;
         }
 
-        /// <summary>Replay one definition's (or the root's) own faces and
-        /// instances onto target - an SkpBuilder for the root, or a
-        /// ComponentDefinitionBuilder for a nested definition; both expose
-        /// the same AddFace/AddInstance shape via IGeometryTarget.
-        /// defBuilders resolves instance references - by the time any
-        /// definition is opened (topological order, see DefinitionOrder)
-        /// every OTHER definition its own instances could reference is
-        /// already in it.</summary>
+        /// <summary>Replay one definition's (or the root's) own faces,
+        /// instances, and construction geometry onto target - an SkpBuilder
+        /// for the root, or a ComponentDefinitionBuilder for a nested
+        /// definition; both expose the same AddFace/AddInstance/AddConstruction*
+        /// shape via IGeometryTarget. defBuilders resolves instance
+        /// references - by the time any definition is opened (topological
+        /// order, see DefinitionOrder) every OTHER definition its own
+        /// instances could reference is already in it.</summary>
         private static void ReplayBody(
             IGeometryTarget target, Definition defn, SkpModel model,
             Dictionary<long, int> materialSlots, Dictionary<string, int> layerSlots,
@@ -327,6 +348,41 @@ namespace OpenSkp
             foreach (var inst in defn.Instances)
             {
                 ReplayInstance(target, inst, defBuilders, materialSlots, layerSlots, warnings, context);
+            }
+            foreach (var cp in defn.ConstructionPoints)
+            {
+                int? cpLayer = !string.IsNullOrEmpty(cp.Layer) && layerSlots.TryGetValue(cp.Layer, out var cpl) ? cpl : (int?)null;
+                try
+                {
+                    target.AddConstructionPoint(cp.Position, layer: cpLayer, hidden: cp.Hidden);
+                }
+                catch (SkpWriteException exc)
+                {
+                    warnings.Add($"{context}: construction point skipped ({exc.Message})");
+                }
+            }
+            foreach (var cl in defn.ConstructionLines)
+            {
+                int? clLayer = !string.IsNullOrEmpty(cl.Layer) && layerSlots.TryGetValue(cl.Layer, out var cll) ? cll : (int?)null;
+                try
+                {
+                    if (cl.Start.HasValue && cl.End.HasValue)
+                    {
+                        target.AddConstructionLine(cl.Start.Value, point2: cl.End.Value, layer: clLayer, hidden: cl.Hidden);
+                    }
+                    else if (!cl.Start.HasValue && !cl.End.HasValue)
+                    {
+                        target.AddConstructionLine(cl.Point, direction: cl.Direction, layer: clLayer, hidden: cl.Hidden);
+                    }
+                    else
+                    {
+                        warnings.Add($"{context}: half-bounded construction line skipped");
+                    }
+                }
+                catch (SkpWriteException exc)
+                {
+                    warnings.Add($"{context}: construction line skipped ({exc.Message})");
+                }
             }
         }
 
@@ -510,10 +566,14 @@ namespace OpenSkp
     /// builder lookup for every replayed component definition.</summary>
     public sealed class OpenExistingResult
     {
+        /// <summary>Builder initialized with the replayed model's materials, layers, definitions, and root geometry.</summary>
         public SkpBuilder Builder { get; }
+        /// <summary>Human-readable descriptions of any source features that could not be reproduced verbatim.</summary>
         public IReadOnlyList<string> Warnings { get; }
+        /// <summary>Replayed component definitions keyed by their definition name, ready for additional <see cref="SkpBuilder.AddInstance"/> calls.</summary>
         public IReadOnlyDictionary<string, ComponentDefinitionBuilder> Definitions { get; }
 
+        /// <summary>Initializes an <see cref="OpenExistingResult"/>.</summary>
         public OpenExistingResult(SkpBuilder builder, IReadOnlyList<string> warnings, IReadOnlyDictionary<string, ComponentDefinitionBuilder> definitions)
         {
             Builder = builder;
@@ -521,6 +581,7 @@ namespace OpenSkp
             Definitions = definitions;
         }
 
+        /// <summary>Deconstructs the result into <c>(builder, warnings, definitions)</c>.</summary>
         public void Deconstruct(out SkpBuilder builder, out IReadOnlyList<string> warnings, out IReadOnlyDictionary<string, ComponentDefinitionBuilder> definitions)
         {
             builder = Builder;

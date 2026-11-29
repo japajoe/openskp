@@ -5,11 +5,16 @@ namespace OpenSkp
     /// <summary>Mirrors Microsoft.Extensions.Logging's LogLevel split without
     /// taking a dependency on it: "Debug" for fine-grained per-record/
     /// per-instance detail, "Information" for start/stage/completion
-    /// summaries.</summary>
+    /// summaries, and "Warning" for non-fatal partial-read or export
+    /// warnings.</summary>
     public enum SkpLogLevel
     {
+        /// <summary>Fine-grained per-record or per-instance diagnostic detail.</summary>
         Debug,
+        /// <summary>High-level start, stage, and completion summaries.</summary>
         Information,
+        /// <summary>Non-fatal partial-read, skipped-texture, or export fidelity warnings.</summary>
+        Warning,
     }
 
     /// <summary>One progress update during a long parse/scene-bake walk.</summary>
@@ -26,6 +31,7 @@ namespace OpenSkp
         /// <summary>Total units expected for this stage.</summary>
         public long Total { get; }
 
+        /// <summary>Initializes one progress snapshot for <paramref name="stage"/>.</summary>
         public SkpParseProgress(string stage, long current, long total)
         {
             Stage = stage;
@@ -51,6 +57,29 @@ namespace OpenSkp
 
         /// <summary>Called for start/stage/completion messages.</summary>
         public Action<SkpLogLevel, string>? OnLog { get; set; }
+
+        /// <summary>Colour of a face side with no paint on it or on any
+        /// enclosing instance when building a scene: <c>"style"</c> (default)
+        /// uses the model's front and back face colours
+        /// (<see cref="SkpModel.FaceFrontColor"/> /
+        /// <see cref="SkpModel.FaceBackColor"/>), while <c>"tag"</c> uses the
+        /// colour of the face's tag as one double-sided primitive.</summary>
+        public string UnpaintedFaces { get; set; } = "style";
+
+        /// <summary>Bake loose edges (edges no face uses) into
+        /// <see cref="Scene.CurveSets"/> and
+        /// <see cref="InstancedScene.CurveResources"/>. Defaults to <c>true</c>;
+        /// set to <c>false</c> to skip loose-edge chaining and arc solving.</summary>
+        public bool IncludeCurveSets { get; set; } = true;
+
+        /// <summary>Keep a texture that is not PNG or JPEG in
+        /// <see cref="Scene.Textures"/> and <see cref="InstancedScene.Textures"/>
+        /// in its own format (<c>image/tiff</c>, <c>image/gif</c>,
+        /// <c>image/bmp</c>, <c>image/x-tga</c>, <c>image/webp</c>,
+        /// <c>image/vnd.adobe.photoshop</c>, <c>image/vnd.ms-dds</c>,
+        /// <c>image/jp2</c>) instead of leaving it out with a warning. Off by
+        /// default because glTF carries only PNG and JPEG.</summary>
+        public bool OriginalTextures { get; set; }
     }
 
     /// <summary>Shared tuning constants for progress reporting.</summary>

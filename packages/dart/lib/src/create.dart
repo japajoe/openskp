@@ -3,12 +3,11 @@
 /// This is a genuine, from-scratch binary writer for the same MFC
 /// `CArchive` object-stream format [legacy] reads - built by inverting that
 /// reader's own, already-proven decoding logic (the class-ref/back-ref
-/// protocol, entity preambles, drawbase records), ported field-for-field
-/// from `openskp.create` (Python), the reference implementation validated
-/// against real desktop SketchUp until it produced files SketchUp actually
-/// opens correctly. No SketchUp SDK is called at runtime; this module never
-/// links against or shells out to any proprietary library - the one place
-/// SDK-authored bytes are involved is the bundled blank scaffold, see below.
+/// protocol, entity preambles, drawbase records) and constructing the empty
+/// SketchUp 2017 document in code via `blank_document.dart`, ported
+/// field-for-field from `openskp.create` (Python). No SketchUp SDK is called at
+/// runtime and no SDK-written file or byte blob is bundled; this module never
+/// links against or shells out to any proprietary library.
 ///
 /// **Scope** mirrors the Python writer: faces built from vertex coordinates
 /// (sharing vertices/edges automatically wherever coordinates coincide
@@ -21,30 +20,11 @@
 /// `CArcCurve` entities; polylines are real `CCurve` groupings. Coordinates
 /// are in **inches** (SketchUp's native unit for this era).
 ///
-/// **The blank scaffold, and why it's there.** Every legacy `.skp` file
-/// carries a header/material-manager/style-and-font-manager region this
-/// project has not fully reverse-engineered - only enough of it is
-/// understood to preserve it byte-for-byte and correctly renumber the
-/// handful of internal references inside it that shift when new geometry
-/// is inserted (see [_tailRefPositions] below). Rather than guess at
-/// synthesizing that region from scratch, new files are built by splicing
-/// genuinely-written geometry into a bundled minimal empty-document
-/// template ([blankV17ScaffoldBase64] in scaffold_data.dart, decoded from
-/// the same `blank_v17.skp` bytes the Python port bundles - see
-/// `lib/src/scaffold/blank_v17.skp`).
-///
-/// That template's bytes came from Trimble's own official SketchUp SDK
-/// during the Python writer's research phase (`SUModelCreate` + a bare
-/// `SUModelSaveToFileWithVersion` call, nothing else) - disclosed here
-/// plainly rather than hidden. Its content is SketchUp's own built-in
-/// empty-document boilerplate (default style, default "Layer0", references
-/// to system fonts like Arial/Tahoma) - the same bytes any brand-new
-/// SketchUp document contains regardless of who created it, not anyone's
-/// creative work or user/client data. The actual value in this module - the
-/// entity byte-encoding, the object-graph protocol, the specific flag bytes
-/// real SketchUp silently requires, the tail-reference renumbering - is
-/// independently reverse-engineered (by the Python port) and ported here
-/// faithfully, not derived from or wrapping the SDK.
+/// **Empty-document construction.** [buildBlankV17] in `blank_document.dart`
+/// synthesizes the entire classic v17 empty document field by field in Dart and
+/// returns both the serialized bytes and the named offsets and MFC store-map
+/// slots where this module splices new records and renumbers downstream object
+/// references.
 library;
 
 import 'dart:convert';
@@ -55,9 +35,8 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:meta/meta.dart';
 
-import 'legacy.dart';
-import 'scaffold_data.dart';
-import 'tlv.dart';
+import 'blank_document.dart';
+import 'face_groups.dart' show faceUvBasis;
 
 /// A 3D point/vector in inches: (x, y, z). Dart records give this
 /// structural equality/hashCode for free, which is what lets
@@ -112,56 +91,48 @@ class SkpWriteError implements Exception {
 // and each constant's own note. Copied unchanged from create.py; only the
 // encoding (Python -> Dart) is translated, never the values.
 
-const String _scaffoldSha256 =
-    '809a1ab73a20a192ab13aaff197afb1c67d0e9352f6a353a9cd8030919f8a6c3';
+const String _scaffoldSha256 = scaffoldSha256;
 
-/// Offsets (relative to the start of the document "tail" - the undecoded
-/// style/font-manager region that follows the root entity list) of internal
-/// references that must be renumbered by the same amount as the number of
-/// new archive slots inserted before them. Found empirically by diffing two
-/// real SDK-authored v17 files differing by exactly one piece of geometry,
-/// confirmed to hold up to a 600-new-entity insertion via the real SketchUp
-/// SDK as a validation oracle. Specific to this exact scaffold file's tail
-/// content.
-const List<int> _tailRefPositions = [409, 468, 477, 479, 1383, 1385];
+BlankDocument _loadBlankDocument() {
+  final doc = buildBlankV17();
+  final digest = sha256.convert(doc.data).toString();
+  if (digest != _scaffoldSha256) {
+    throw SkpWriteError(
+      'built blank document does not match the expected SHA-256 ($digest != $_scaffoldSha256)',
+    );
+  }
+  return doc;
+}
 
-/// The blank scaffold ships with SketchUp's own arbitrary default camera;
-/// every file this writer produces instead patches it to the standard "Iso"
-/// view (eye along the (1, -1, 1) octant looking at the origin, up = Z,
-/// parallel/orthographic projection) so it opens already framed the
-/// conventional way. Found by diffing two SDK-authored blank documents that
-/// differ only in an explicit SUCameraSetOrientation +
-/// SUCameraSetPerspective(False) call before saving - these are SketchUp's
-/// own bytes for that camera setting, copied verbatim rather than decoded.
-/// The prefix offset is absolute (within the always-unshifted scaffold
-/// prefix); the tail patches are relative to the document "tail" like
-/// [_tailRefPositions].
-const int _isoCameraPrefixOffset = 2993;
+final BlankDocument _blankDoc = _loadBlankDocument();
 
-final List<int> _isoCameraPrefixPatch = _hexBytes(
-  '594000000000000059c000000000000059400000000000000000000000000000'
-  '000000000000000000003f2c0c70bd20dabf3f2c0c70bd20da3f3f2c0c70bd20'
-  'ea3f000000000000f03f0000000000408f40000000000000003e402adf272c80'
-  '3457',
+final List<int> _tailRefPositions = _blankDoc.tailRefPositions;
+
+const Point3 _isoCameraUp = (-0.4082482904638631, 0.4082482904638631, 0.8164965809277261);
+const double _isoCameraOrthoHeight = 92.82032302755093;
+final Uint8List _isoCameraBody = packCameraBody(
+  eye: (100.0, -100.0, 100.0),
+  target: (0.0, 0.0, 0.0),
+  up: _isoCameraUp,
+  clipNear: 1.0,
+  clipFar: 1000.0,
+  perspective: false,
+  fov: 30.0,
+  orthoHeight: _isoCameraOrthoHeight,
 );
-
+final int _isoCameraPrefixOffset = _blankDoc.cameraBodyOffset + 6;
+final List<int> _isoCameraPrefixPatch = _isoCameraBody.sublist(6, 104);
 final List<(int, List<int>)> _isoCameraTailPatches = [
-  (509, _hexBytes('d0a869613c442d4799a4667d1adfa836')),
-  (1390, _hexBytes('4e53c84477029246bba95827bba7e2')),
+  (_blankDoc.savedStyleGuidTailRel, uuidToBytesLe('6169a8d0-443c-472d-99a4-667d1adfa836')),
+  (
+    _blankDoc.workingStyleGuidTailRel,
+    uuidToBytesLe('44c8534e-0277-4692-bba9-5827bba7e261').sublist(0, 15),
+  ),
 ];
 
-/// Offset (relative to the material-manager insertion point - the position
-/// right before the "layer list marker" a zero-material scaffold starts
-/// with) of the active-layer anchor: a back-reference to the model's first
-/// layer (Layer0) living immediately after the last existing layer record.
-/// It moves only when materials shift Layer0's own slot (never when layers
-/// are appended after it).
-const int _activeLayerAnchorRel = 0;
+final int _activeLayerAnchorRel = _blankDoc.activeLayerRefPos - _blankDoc.layerInsertPos;
 
-/// Absolute offset of the u32 persistent-id counter that lives BEFORE the
-/// material insertion point (so only its value, not its position, needs
-/// correction): the last pid handed out, in every section of the file.
-const int _pidCounterPos = 1987;
+final int _pidCounterPos = _blankDoc.pidCounterOffset;
 
 const int _materialSchema = 12;
 const int _dibSchema = 3;
@@ -198,20 +169,10 @@ const int _groupSchema = 1;
 const int _imageSchema = 6;
 const int _thumbnailSchema = 1;
 
-/// CCamera's class is declared inside the scaffold's own style/scene-manager
-/// prefix, ground-truth confirmed fixed at slot 7 for this exact bundled
-/// scaffold file. A thumbnail's camera sub-object is always written as a
-/// short class-ref to this slot.
-const int _ccameraSlot = 7;
-
-/// Same pattern as [_ccameraSlot]: CAttributeContainer's class is declared
-/// in the scaffold's own prefix, ground-truth confirmed fixed at slot 3.
-const int _attrContainerSlot = 3;
-
-/// Same pattern again: CAttributeNamed (one named key/value dictionary
-/// within an attribute container) is also pre-declared in the scaffold's
-/// own prefix, ground-truth confirmed fixed at slot 5.
-const int _attributeNamedSlot = 5;
+/// Pre-declared class slots recorded when building the blank document's prefix.
+final int _ccameraSlot = _blankDoc.ccameraSlot;
+final int _attrContainerSlot = _blankDoc.attrContainerSlot;
+final int _attributeNamedSlot = _blankDoc.attributeNamedSlot;
 
 const int _attrTypeInt32 = 0x04;
 const int _attrTypeDouble = 0x06;
@@ -265,9 +226,6 @@ final List<int> _dimFontPayload = _hexBytes(
   'ecf57abd5eaf2340', // height f64
 );
 
-/// Leader-text delimiter block: `[u32 1][u8 flag=1][u8 0][u32 ARROW=3 closed][u8 1]`
-final List<int> _textDelim = _hexBytes('0100000001000300000001');
-
 /// Sentinel a CConstructionLine's start/end distance-parameter carries when
 /// unbounded in that direction - real SketchUp's own value, ground-truth
 /// verified against `Sketchup::ConstructionLine#start`/`#end` returning nil
@@ -318,11 +276,19 @@ int _readU16At(List<int> buf, int pos) => buf[pos] | (buf[pos + 1] << 8);
 int _readU32At(List<int> buf, int pos) =>
     buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16) | (buf[pos + 3] << 24);
 
+int _readU64At(List<int> buf, int pos) =>
+    _readU32At(buf, pos) + _readU32At(buf, pos + 4) * 0x100000000;
+
 void _patchU32(List<int> buf, int pos, int val) {
   buf[pos] = val & 0xFF;
   buf[pos + 1] = (val >> 8) & 0xFF;
   buf[pos + 2] = (val >> 16) & 0xFF;
   buf[pos + 3] = (val >> 24) & 0xFF;
+}
+
+void _patchU64(List<int> buf, int pos, int val) {
+  _patchU32(buf, pos, val);
+  _patchU32(buf, pos + 4, val ~/ 0x100000000);
 }
 
 /// Renumber the u16 archive slot-reference at [pos] in [buf] by [shift],
@@ -383,23 +349,6 @@ int _detectImageSubtype(Uint8List imageBytes) {
     'unrecognized image format - only PNG and JPEG textures are supported '
     "for now (detected from the file's own magic bytes, not its extension)",
   );
-}
-
-/// Guards against silent corruption if the bundled scaffold is ever
-/// swapped without updating [_tailRefPositions] and friends - those offsets
-/// are specific to this exact file's bytes, not derived generically.
-Uint8List _loadScaffold() {
-  final data = base64Decode(blankV17ScaffoldBase64);
-  final digest = sha256.convert(data).toString();
-  if (digest != _scaffoldSha256) {
-    throw SkpWriteError(
-      'bundled blank-document scaffold does not match the expected content '
-      "(hash mismatch) - openskp.create's tail-reference offsets are "
-      'specific to the original scaffold file and would silently corrupt '
-      'output against a different one',
-    );
-  }
-  return data;
 }
 
 double _det3(List<List<double>> m) {
@@ -483,19 +432,20 @@ Matrix3x3? _resolveMatrix3x3(Matrix3x3? matrix3x3, Rotation? rotation) {
   return matrix3x3;
 }
 
-/// The in-plane 2D basis (U, W) real SketchUp uses to parameterize a face's
-/// texture mapping, for a face of ANY orientation - ground truth shows
-/// it's simply the face's own first edge direction (`points[1] -
-/// points[0]`, normalized) as U, and the plane normal crossed with that as
-/// W - both unit vectors.
-(Point3, Point3) _faceUvBasis(List<Point3> points, Point3 normal) {
-  final u = _normalize3((
-    points[1].$1 - points[0].$1,
-    points[1].$2 - points[0].$2,
-    points[1].$3 - points[0].$3,
-  ));
-  final w = _normalize3(_cross(normal, u));
-  return (u, w);
+/// Turn `(point, (u, v))` pins from tiles into texture-space inches so
+/// SketchUp's read-side division by `(appliedWidth, appliedHeight)` lands
+/// back on `(u, v)`.
+List<(Point3, (double, double))>? _scalePins(
+  List<(Point3, (double, double))>? pins,
+  Map<int, (double, double)> appliedSizes,
+  int? material,
+) {
+  if (pins == null || material == null) return pins;
+  final size = appliedSizes[material];
+  if (size == null) return pins;
+  final (w, h) = size;
+  if (w == 1.0 && h == 1.0) return pins;
+  return [for (final (pt, (u, v)) in pins) (pt, (u * w, v * h))];
 }
 
 /// An arbitrary orthonormal in-plane basis (U, W) for a circle/arc's plane,
@@ -571,7 +521,7 @@ List<Point3> _arcPoints(
 /// (scale, rotation, shear, translation; no perspective term).
 ///
 /// [basis] is the face's own (U, W) in-plane unit vectors (see
-/// [_faceUvBasis]) - each correspondence's world point is projected onto
+/// [faceUvBasis]) - each correspondence's world point is projected onto
 /// them via a plain dot product (no origin subtraction, ground-truth
 /// confirmed).
 ///
@@ -599,11 +549,10 @@ List<double> _solveUvMatrix(
 }
 
 List<double> _uvMatrixForFace(
-  List<Point3> points,
   List<(Point3, (double, double))> pairs,
   Point3 normal,
 ) {
-  return _solveUvMatrix(pairs, _faceUvBasis(points, normal));
+  return _solveUvMatrix(pairs, faceUvBasis(normal));
 }
 
 double _spanOf(List<Point3> points) {
@@ -710,23 +659,131 @@ bool _isCoplanar(List<Point3> points) {
 
 final Random _rnd = Random.secure();
 
-/// A random RFC-4122-shaped v4 UUID's 16 raw bytes, matching
-/// `uuid.uuid4().bytes` in Python - this format has no strict validator on
-/// the SketchUp side, but setting the version/variant bits keeps the value
-/// a genuine UUID rather than 16 arbitrary bytes.
+const List<int> _windowsGuidOrder = [
+  3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+
+/// A random v4 UUID's 16 bytes in Windows GUID byte order (Data1/Data2/Data3
+/// little-endian), matching CArchive's on-disk GUID layout.
 List<int> _uuid4Bytes() {
-  final bytes = List<int>.generate(16, (_) => _rnd.nextInt(256));
-  bytes[6] = (bytes[6] & 0x0F) | 0x40;
-  bytes[8] = (bytes[8] & 0x3F) | 0x80;
-  return bytes;
+  final wire = List<int>.generate(16, (_) => _rnd.nextInt(256));
+  wire[6] = (wire[6] & 0x0F) | 0x40;
+  wire[8] = (wire[8] & 0x3F) | 0x80;
+  return [for (final idx in _windowsGuidOrder) wire[idx]];
 }
 
-List<(String, Map<String, Object>)> _attrDicts(Map<String, Object>? attributes, String name) {
-  if (attributes == null || attributes.isEmpty) return const [];
-  return [(name, attributes)];
+List<int> _archiveUuid([String? value]) {
+  if (value == null || value.isEmpty) {
+    return _uuid4Bytes();
+  }
+  String hex;
+  if (value.length == 32) {
+    hex = value;
+  } else if (value.length == 36 &&
+      value[8] == '-' &&
+      value[13] == '-' &&
+      value[18] == '-' &&
+      value[23] == '-') {
+    final sb = StringBuffer();
+    for (var i = 0; i < value.length; i++) {
+      if (i != 8 && i != 13 && i != 18 && i != 23) sb.write(value[i]);
+    }
+    hex = sb.toString();
+  } else {
+    throw SkpWriteError('GUID must contain 32 hex digits or use 8-4-4-4-12 notation');
+  }
+  int hexDigit(int code) {
+    if (code >= 0x30 && code <= 0x39) return code - 0x30;
+    if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+    if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+    return -1;
+  }
+
+  final wire = List<int>.filled(16, 0);
+  for (var i = 0; i < 16; i++) {
+    final hi = hexDigit(hex.codeUnitAt(2 * i));
+    final lo = hexDigit(hex.codeUnitAt(2 * i + 1));
+    if (hi < 0 || lo < 0) {
+      throw SkpWriteError('GUID contains a non-hex digit');
+    }
+    wire[i] = (hi << 4) | lo;
+  }
+  return [for (final idx in _windowsGuidOrder) wire[idx]];
+}
+
+List<(String, Map<String, Object>)> _attrDicts(
+  Map<String, Object>? attributes,
+  String name, [
+  List<(String, Map<String, Object>)> attributeDicts = const [],
+]) {
+  final hasAttributes = attributes != null && attributes.isNotEmpty;
+  if (hasAttributes && attributeDicts.isNotEmpty) {
+    throw SkpWriteError(
+      'pass either attributes/attributeDictName or attributeDicts, not both',
+    );
+  }
+  if (hasAttributes) return [(name, attributes)];
+  if (attributeDicts.isEmpty) return const [];
+  return List<(String, Map<String, Object>)>.of(attributeDicts);
 }
 
 (int, int) _edgeKey(int a, int b) => a <= b ? (a, b) : (b, a);
+
+((double, double, double), (double, double), int, bool) _prepareText(
+  String text,
+  Point3 point,
+  Point3 leader,
+  int leaderType,
+  int arrowType,
+  (double, double)? screenPosition,
+  bool displayLeader,
+) {
+  final units = text.codeUnits;
+  if (units.length >= 0xFFFFFFFF) {
+    throw SkpWriteError('string too long to encode');
+  }
+  for (var i = 0; i < units.length; i++) {
+    final cu = units[i];
+    if (cu >= 0xD800 && cu <= 0xDBFF) {
+      if (i + 1 >= units.length || units[i + 1] < 0xDC00 || units[i + 1] > 0xDFFF) {
+        throw SkpWriteError('addText text contains an unpaired UTF-16 surrogate');
+      }
+      i++;
+    } else if (cu >= 0xDC00 && cu <= 0xDFFF) {
+      throw SkpWriteError('addText text contains an unpaired UTF-16 surrogate');
+    }
+  }
+  final lb = (point.$1 + leader.$1, point.$2 + leader.$2, point.$3 + leader.$3);
+  if (!point.$1.isFinite ||
+      !point.$2.isFinite ||
+      !point.$3.isFinite ||
+      !leader.$1.isFinite ||
+      !leader.$2.isFinite ||
+      !leader.$3.isFinite ||
+      !lb.$1.isFinite ||
+      !lb.$2.isFinite ||
+      !lb.$3.isFinite) {
+    throw SkpWriteError('addText coordinates must be finite');
+  }
+  if (leaderType < 0 || leaderType > 2 || arrowType < 0 || arrowType > 4) {
+    throw SkpWriteError('addText invalid leader or arrow type');
+  }
+  var screen = (0.0, 0.0);
+  if (screenPosition != null) {
+    if (!screenPosition.$1.isFinite ||
+        !screenPosition.$2.isFinite ||
+        screenPosition.$1 < 0.0 ||
+        screenPosition.$1 > 1.0 ||
+        screenPosition.$2 < 0.0 ||
+        screenPosition.$2 > 1.0) {
+      throw SkpWriteError('addText screen position must be between zero and one');
+    }
+    screen = screenPosition;
+  }
+  final effLeaderType = screenPosition != null ? 0 : (leaderType == 0 ? 2 : leaderType);
+  final effDisplayLeader = displayLeader && (screenPosition != null || leaderType != 0);
+  return (lb, screen, effLeaderType, effDisplayLeader);
+}
 
 // ── the write-side archive mirror ───────────────────────────────────────────
 
@@ -853,11 +910,11 @@ class _ArchiveWriter {
     buf.addAll(_u16(0x8000 | _attrContainerSlot));
     _alloc();
     buf.addAll([0, 0, 0]);
-    if (frontMatrix != null || backMatrix != null) {
-      writeFaceTextureCoords(frontMatrix, backMatrix);
-    }
     for (final (dictName, entries) in attributeDicts) {
       writeAttributeDict(dictName, entries);
+    }
+    if (frontMatrix != null || backMatrix != null) {
+      writeFaceTextureCoords(frontMatrix, backMatrix);
     }
     _null(); // children-list terminator
     final p = pid ?? _allocPid();
@@ -1039,10 +1096,20 @@ class _ArchiveWriter {
   void _writeStr(String s) {
     final units = s.codeUnits; // UTF-16 code units == UTF-16LE encoding, 2 bytes each
     final n = units.length;
-    if (n >= 0xFF) {
-      throw SkpWriteError('string too long to encode (255 char limit)');
+    if (n >= 0xFFFFFFFF) {
+      throw SkpWriteError('string too long to encode');
     }
-    buf.addAll([0xFF, 0xFE, 0xFF, n]);
+    buf.addAll(const [0xFF, 0xFE, 0xFF]);
+    if (n < 0xFF) {
+      buf.add(n);
+    } else if (n < 0xFFFE) {
+      buf.add(0xFF);
+      buf.addAll(_u16(n));
+    } else {
+      buf.add(0xFF);
+      buf.addAll(_u16(0xFFFF));
+      buf.addAll(_u32(n));
+    }
     for (final u in units) {
       buf.addAll(_u16(u));
     }
@@ -1070,13 +1137,74 @@ class _ArchiveWriter {
   /// stored inline in each connection block and null object refs. Free
   /// dimensions render in any orientation; anchored (type 2) dimensions
   /// are a future refinement.
-  void writeDimension(Point3 p1, Point3 p2, {double offset = 10.0}) {
-    if (p1.$1 == p2.$1 && p1.$2 == p2.$2 && p1.$3 == p2.$3) {
-      throw SkpWriteError('addDimension endpoints coincide');
+  void writeDimension(
+    Point3 p1,
+    Point3 p2, {
+    double offset = 10.0,
+    Point3? offsetVector,
+    int? layer,
+    bool hidden = false,
+  }) {
+    var normal = (0.0, 0.0, 1.0);
+    var xaxis = (1.0, 0.0, 0.0);
+    var resolvedOffset = offset;
+    if (offsetVector != null) {
+      if (!p1.$1.isFinite ||
+          !p1.$2.isFinite ||
+          !p1.$3.isFinite ||
+          !p2.$1.isFinite ||
+          !p2.$2.isFinite ||
+          !p2.$3.isFinite ||
+          !offsetVector.$1.isFinite ||
+          !offsetVector.$2.isFinite ||
+          !offsetVector.$3.isFinite) {
+        throw SkpWriteError('addDimension coordinates must be finite');
+      }
+      if (p1.$1 == p2.$1 && p1.$2 == p2.$2 && p1.$3 == p2.$3) {
+        throw SkpWriteError('addDimension endpoints coincide');
+      }
+      final dx = p2.$1 - p1.$1;
+      final dy = p2.$2 - p1.$2;
+      final dz = p2.$3 - p1.$3;
+      final length = sqrt(dx * dx + dy * dy + dz * dz);
+      if (!length.isFinite || length == 0.0) {
+        throw SkpWriteError('addDimension segment length must be finite and nonzero');
+      }
+      xaxis = (dx / length, dy / length, dz / length);
+      final nx = xaxis.$2 * offsetVector.$3 - xaxis.$3 * offsetVector.$2;
+      final ny = xaxis.$3 * offsetVector.$1 - xaxis.$1 * offsetVector.$3;
+      final nz = xaxis.$1 * offsetVector.$2 - xaxis.$2 * offsetVector.$1;
+      resolvedOffset = sqrt(nx * nx + ny * ny + nz * nz);
+      if (!resolvedOffset.isFinite) {
+        throw SkpWriteError('addDimension offset must be finite');
+      }
+      if (resolvedOffset > 0.0) {
+        normal = (nx / resolvedOffset, ny / resolvedOffset, nz / resolvedOffset);
+      } else {
+        final seed = xaxis.$3.abs() < 0.9 ? (0.0, 0.0, 1.0) : (0.0, 1.0, 0.0);
+        final cx = xaxis.$2 * seed.$3 - xaxis.$3 * seed.$2;
+        final cy = xaxis.$3 * seed.$1 - xaxis.$1 * seed.$3;
+        final cz = xaxis.$1 * seed.$2 - xaxis.$2 * seed.$1;
+        final clen = sqrt(cx * cx + cy * cy + cz * cz);
+        normal = (cx / clen, cy / clen, cz / clen);
+      }
+    } else {
+      if (!p1.$1.isFinite ||
+          !p1.$2.isFinite ||
+          !p1.$3.isFinite ||
+          !p2.$1.isFinite ||
+          !p2.$2.isFinite ||
+          !p2.$3.isFinite ||
+          !resolvedOffset.isFinite) {
+        throw SkpWriteError('addDimension coordinates must be finite');
+      }
+      if (p1.$1 == p2.$1 && p1.$2 == p2.$2 && p1.$3 == p2.$3) {
+        throw SkpWriteError('addDimension endpoints coincide');
+      }
     }
     _newOfKnownClass('CDimensionLinear', schema: _dimensionLinearSchema);
     _preamble();
-    _drawbase();
+    _drawbase(mat: 0, layer: layer ?? 0, hidden: hidden);
     _writeStr(''); // auto-computed measurement text
     _writeDimFontRef();
     // connection 1: [u8 0][u32 0][u32 type=1][u32 4][point A], null ref
@@ -1095,48 +1223,63 @@ class _ArchiveWriter {
     buf.addAll(_f64(p2.$2));
     buf.addAll(_f64(p2.$3));
     buf.addAll(_u16(0));
-    // placement block: SDK free-dimension defaults + our offset
+    // placement block: SDK free-dimension defaults or constrained plane + offset
     buf.addAll(List<int>.filled(2, 0));
-    for (final v in [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]) {
+    buf.addAll(_f64(0.0));
+    for (final v in [normal.$1, normal.$2, normal.$3, xaxis.$1, xaxis.$2, xaxis.$3]) {
       buf.addAll(_f64(v));
     }
-    buf.addAll(_u32(0));
-    buf.addAll(_f64(offset));
+    buf.addAll(_u32(offsetVector != null ? 1 : 0));
+    buf.addAll(_f64(resolvedOffset));
     buf.addAll(_f64(0.0));
     buf.addAll(_u32(1));
   }
 
-  /// Add a leader text (SketchUp's Text tool) anchored at [point] (inches,
-  /// world space), with the label floating at `point + leader` and a
-  /// leader line joining them.
-  ///
-  /// The record mirrors human-drawn leader texts harvested from real files
-  /// (the SDK's own create only produces SCREEN texts - its two 0.5
-  /// doubles are screen fractions): screen slot zeroed, the free-
-  /// connection block dimensions use `([u32 1][u32 4][point3d])`, the
-  /// label's world position in the placement tail, and leader type 2
-  /// (pushpin) before the arrow delimiter.
-  void writeText(String text, Point3 point, {Point3 leader = (15.0, 15.0, 15.0)}) {
-    final lb = (point.$1 + leader.$1, point.$2 + leader.$2, point.$3 + leader.$3);
+  /// Add a leader or screen text anchored at [point] (inches, owner-local),
+  /// with the label floating at `point + leader`.
+  void writeText(
+    String text,
+    Point3 point, {
+    Point3 leader = (15.0, 15.0, 15.0),
+    int? layer,
+    bool hidden = false,
+    int leaderType = 2,
+    int arrowType = 3,
+    (double, double)? screenPosition,
+    bool displayLeader = true,
+  }) {
+    final (lb, screen, effLeaderType, effDisplayLeader) = _prepareText(
+      text,
+      point,
+      leader,
+      leaderType,
+      arrowType,
+      screenPosition,
+      displayLeader,
+    );
+
     _newOfKnownClass('CText', schema: _textSchema);
     _preamble();
-    _drawbase();
+    _drawbase(mat: 0, layer: layer ?? 0, hidden: hidden);
     _writeDimFontRef();
-    buf.addAll(_f64(0.0));
-    buf.addAll(_f64(0.0)); // screen-fraction slot (unused)
+    buf.addAll(_f64(screen.$1));
+    buf.addAll(_f64(screen.$2));
     buf.addAll(_u32(1));
-    buf.addAll(_u32(4)); // free connection + constant
+    buf.addAll(_u32(4));
     buf.addAll(_f64(point.$1));
     buf.addAll(_f64(point.$2));
     buf.addAll(_f64(point.$3));
     buf.addAll(List<int>.filled(12, 0));
     buf.addAll(_f64(lb.$1));
     buf.addAll(_f64(lb.$2));
-    buf.addAll(_f64(lb.$3)); // label position
+    buf.addAll(_f64(lb.$3));
     buf.addAll(List<int>.filled(16, 0));
     buf.addAll(_f64(1.0));
-    buf.addAll(_u32(2)); // leader type: pushpin
-    buf.addAll(_textDelim);
+    buf.addAll(_u32(effLeaderType));
+    buf.addAll(_u32(1));
+    buf.addAll(_u16(1));
+    buf.addAll(_u32(arrowType));
+    buf.add(effDisplayLeader ? 1 : 0);
     _writeStr(text);
     buf.addAll(List<int>.filled(5, 0));
   }
@@ -1151,39 +1294,21 @@ class _ArchiveWriter {
   /// parameters along that direction marking the visible segment's
   /// start/end. An unbounded direction is written as the real ±1e30
   /// sentinel SketchUp itself uses.
-  void writeConstructionLine(Point3 point, {Point3? point2, Point3? direction}) {
-    if ((point2 == null) == (direction == null)) {
-      throw SkpWriteError('addConstructionLine: pass exactly one of point2 or direction');
-    }
-    double dx, dy, dz, startParam, endParam;
-    if (point2 != null) {
-      dx = point2.$1 - point.$1;
-      dy = point2.$2 - point.$2;
-      dz = point2.$3 - point.$3;
-      final length = sqrt(dx * dx + dy * dy + dz * dz);
-      if (length == 0.0) {
-        throw SkpWriteError('addConstructionLine: point and point2 coincide');
-      }
-      dx /= length;
-      dy /= length;
-      dz /= length;
-      startParam = 0.0;
-      endParam = length;
-    } else {
-      final d = direction!;
-      final dlen = sqrt(d.$1 * d.$1 + d.$2 * d.$2 + d.$3 * d.$3);
-      if (dlen == 0.0) {
-        throw SkpWriteError('addConstructionLine: direction must be nonzero');
-      }
-      dx = d.$1 / dlen;
-      dy = d.$2 / dlen;
-      dz = d.$3 / dlen;
-      startParam = -_clineInfinite;
-      endParam = _clineInfinite;
-    }
+  void writeConstructionLine(
+    Point3 point, {
+    Point3? point2,
+    Point3? direction,
+    int layer = 0,
+    bool hidden = false,
+  }) {
+    final (dx, dy, dz, startParam, endParam) = _resolveConstructionLineParams(
+      point,
+      point2: point2,
+      direction: direction,
+    );
     _newOfKnownClass('CConstructionLine', schema: _constructionLineSchema);
     _preamble();
-    _drawbase();
+    _drawbase(layer: layer, hidden: hidden);
     for (final v in [point.$1, point.$2, point.$3, dx, dy, dz, startParam, endParam]) {
       buf.addAll(_f64(v));
     }
@@ -1197,10 +1322,11 @@ class _ArchiveWriter {
   /// always-zero 3-double block and a trailing zero byte follow the
   /// position - reserved/unused, written as zero to match every real-file
   /// sample seen.
-  void writeConstructionPoint(Point3 position) {
+  void writeConstructionPoint(Point3 position, {int layer = 0, bool hidden = false}) {
+    _validateFinitePoint3(position, 'addConstructionPoint');
     _newOfKnownClass('CConstructionPoint', schema: _constructionPointSchema);
     _preamble();
-    _drawbase();
+    _drawbase(layer: layer, hidden: hidden);
     for (final v in [position.$1, position.$2, position.$3, 0.0, 0.0, 0.0]) {
       buf.addAll(_f64(v));
     }
@@ -1296,14 +1422,10 @@ class _ArchiveWriter {
     buf.addAll(_f64(appliedWidth ?? 1.0));
     buf.addAll(_f64(appliedHeight ?? 1.0));
     _writeStr(texturePath);
-    // avg color (RGBA + pad + RGBA repeated) - neutral near-opaque white
-    // rather than a real image average, since this project doesn't depend
-    // on an image library to compute one. Alpha is 254, not a fully-opaque
-    // 255: the reader treats alpha=255 here as one of its two "this
-    // material is colorized" signals (alongside the blob flag below) - a
-    // plain material's placeholder must not trip that, or every plain
-    // texture this writer creates reads back as falsely colorized.
-    buf.addAll([255, 255, 255, 254, 0, 255, 255, 255, 254]);
+    // avg color (RGBA + pad + RGBA repeated) - neutral opaque white (alpha=255
+    // in both color slots, matching SketchUp's C SDK; colorization is gated on
+    // the u32 material-type field below).
+    buf.addAll([255, 255, 255, 255, 0, 255, 255, 255, 255]);
     _writeStr(''); // second name field - empty in ground truth
     buf.addAll(_u32(1)); // blob (colorize-related, ground truth: 1, 0)
     buf.addAll(_u32(0));
@@ -1388,10 +1510,10 @@ class _ArchiveWriter {
 
   /// Close out a `CComponentDefinition` record: relationship count, GUID,
   /// name, timestamp, behavior flags, and a default thumbnail.
-  int writeDefinitionTail(String name, {bool isGroup = false}) {
+  int writeDefinitionTail(String name, {bool isGroup = false, List<int>? guid}) {
     buf.addAll(_u32(0)); // nrel: CRelationship count - always 0, not supported
     buf.addAll(_u16(0));
-    buf.addAll(_uuid4Bytes());
+    buf.addAll(guid ?? _uuid4Bytes());
     _writeStr(name);
     _writeStr(''); // description - empty in ground truth
     _writeStr(''); // second name field - empty in ground truth
@@ -1578,17 +1700,79 @@ class _ArchiveWriter {
   }) {
     final n = points.length;
     final pairCount = closed ? n : n - 1;
-    final pointSlots = List<int?>.generate(n, (i) => vertexSlots[points[i]]);
+    final curveForSeg = List<(CurveParams?, int, int)?>.filled(pairCount, null);
+    if (curveParams != null || polylineNumEdges != null) {
+      final tempSlots = <Point3, int>{};
+      var nextTemp = -1;
+      final simEdges = <(int, int)>{...edgeRegistry.keys};
+      final segIsNew = List<bool>.filled(pairCount, false);
+      for (var i = 0; i < pairCount; i++) {
+        final p1 = points[i];
+        final p2 = points[(i + 1) % n];
+        if (p1 == p2) continue;
+        final s1 = vertexSlots[p1] ?? tempSlots.putIfAbsent(p1, () => nextTemp--);
+        final s2 = vertexSlots[p2] ?? tempSlots.putIfAbsent(p2, () => nextTemp--);
+        if (simEdges.add(_edgeKey(s1, s2))) {
+          segIsNew[i] = true;
+        }
+      }
+      var runs = <List<int>>[];
+      var curRun = <int>[];
+      for (var i = 0; i < pairCount; i++) {
+        if (segIsNew[i]) {
+          curRun.add(i);
+        } else if (curRun.isNotEmpty) {
+          runs.add(curRun);
+          curRun = <int>[];
+        }
+      }
+      if (curRun.isNotEmpty) runs.add(curRun);
+      if (closed && runs.length >= 2 && runs.first.first == 0 && runs.last.last == pairCount - 1) {
+        runs = [
+          [...runs.last, ...runs.first],
+          ...runs.sublist(1, runs.length - 1),
+        ];
+      }
+      for (var runId = 0; runId < runs.length; runId++) {
+        final run = runs[runId];
+        final runLen = run.length;
+        if (runLen < 2) continue;
+        if (curveParams != null) {
+          final (center, normal, xaxis, startAngle, endAngle, radius, numSegments) = curveParams;
+          CurveParams subParams = curveParams;
+          if (runLen != numSegments) {
+            final s0 = run[0];
+            final sweep = endAngle - startAngle;
+            var a0 = startAngle + sweep * (s0 / numSegments);
+            var a1 = startAngle + sweep * ((s0 + runLen) / numSegments);
+            if (closed && s0 + runLen > numSegments) {
+              a0 -= 2.0 * pi;
+              a1 -= 2.0 * pi;
+            }
+            subParams = (center, normal, xaxis, a0, a1, radius, runLen);
+          }
+          for (final segIdx in run) {
+            curveForSeg[segIdx] = (subParams, 0, runId);
+          }
+        } else {
+          for (final segIdx in run) {
+            curveForSeg[segIdx] = (null, runLen, runId);
+          }
+        }
+      }
+    }
+
     final edgeSlots = <int>[];
     final edgeSenses = <int>[];
     var newEntities = 0;
-    int? curveSlot;
+    final runCurveSlots = <int, int>{};
 
     for (var i = 0; i < pairCount; i++) {
-      final v1Idx = i;
-      final v2Idx = (i + 1) % n;
-      final v1Known = pointSlots[v1Idx];
-      final v2Known = pointSlots[v2Idx];
+      final p1 = points[i];
+      final p2 = points[(i + 1) % n];
+      if (p1 == p2) continue;
+      final v1Known = vertexSlots[p1];
+      final v2Known = vertexSlots[p2];
       final key = (v1Known != null && v2Known != null) ? _edgeKey(v1Known, v2Known) : null;
       if (key != null && edgeRegistry.containsKey(key)) {
         final (edgeSlot, fwdV1) = edgeRegistry[key]!;
@@ -1600,29 +1784,35 @@ class _ArchiveWriter {
       final edgeSlot = _newOfKnownClass('CEdge', schema: 2);
       _preamble();
       _drawbase(hidden: hiddenEdges, soft: softEdges, smooth: smoothEdges);
-      for (final idx in [v1Idx, v2Idx]) {
-        if (pointSlots[idx] == null) {
-          final s = _writeVertex(points[idx]);
-          pointSlots[idx] = s;
-          vertexSlots[points[idx]] = s;
+      for (final pt in [p1, p2]) {
+        final known = vertexSlots[pt];
+        if (known == null) {
+          vertexSlots[pt] = _writeVertex(pt);
         } else {
-          _backref(pointSlots[idx]!);
+          _backref(known);
         }
       }
-      if (curveSlot != null) {
-        _backref(curveSlot);
-      } else if (curveParams != null) {
-        final (center, normal, xaxis, startAngle, endAngle, radius, numSegments) = curveParams;
-        curveSlot = writeArcCurve(center, normal, xaxis, startAngle, endAngle, radius, numSegments);
-      } else if (polylineNumEdges != null) {
-        curveSlot = writeCurve(polylineNumEdges);
-      } else {
+      final spec = curveForSeg[i];
+      if (spec == null) {
         _null(); // curve = None
+      } else {
+        final (arcSpec, polyEdges, runId) = spec;
+        final existingCurveSlot = runCurveSlots[runId];
+        if (existingCurveSlot != null) {
+          _backref(existingCurveSlot);
+        } else if (arcSpec != null) {
+          final (center, normal, xaxis, startAngle, endAngle, radius, numSegments) = arcSpec;
+          runCurveSlots[runId] = writeArcCurve(center, normal, xaxis, startAngle, endAngle, radius, numSegments);
+        } else {
+          runCurveSlots[runId] = writeCurve(polyEdges);
+        }
       }
       edgeSlots.add(edgeSlot);
       edgeSenses.add(0);
       newEntities += 1;
-      edgeRegistry[_edgeKey(pointSlots[v1Idx]!, pointSlots[v2Idx]!)] = (edgeSlot, pointSlots[v1Idx]!);
+      final s1Final = vertexSlots[p1]!;
+      final s2Final = vertexSlots[p2]!;
+      edgeRegistry[_edgeKey(s1Final, s2Final)] = (edgeSlot, s1Final);
     }
 
     return (edgeSlots, edgeSenses, newEntities);
@@ -1722,8 +1912,8 @@ class _ArchiveWriter {
     // caller-owned, shared-across-calls maps as it goes, with no rollback
     // if something later in this method throws.
     final (nx, ny, nz, d) = _planeFromPolygon(points);
-    final frontMatrix = frontUv != null ? _uvMatrixForFace(points, frontUv, (nx, ny, nz)) : null;
-    final backMatrix = backUv != null ? _uvMatrixForFace(points, backUv, (nx, ny, nz)) : null;
+    final frontMatrix = frontUv != null ? _uvMatrixForFace(frontUv, (nx, ny, nz)) : null;
+    final backMatrix = backUv != null ? _uvMatrixForFace(backUv, (nx, ny, nz)) : null;
     for (final (_, entries) in attributeDicts) {
       _validateAttributeEntries(entries);
     }
@@ -1872,10 +2062,28 @@ int _writeFaceOrTriangulate(
   if (frontUv != null || backUv != null) {
     throw SkpWriteError('autoTriangulate cannot be combined with frontUv/backUv positioning');
   }
-  var total = 0;
+  for (final p in points) {
+    if (!p.$1.isFinite || !p.$2.isFinite || !p.$3.isFinite) {
+      throw SkpWriteError('face contains non-finite coordinates');
+    }
+  }
+  final triangles = <List<Point3>>[];
   for (var i = 1; i < points.length - 1; i++) {
+    final tri = <Point3>[points[0], points[i], points[i + 1]];
+    try {
+      _planeFromPolygon(tri);
+    } on SkpWriteError {
+      continue;
+    }
+    triangles.add(tri);
+  }
+  if (triangles.isEmpty) {
+    throw SkpWriteError('triangulation has no non-degenerate faces');
+  }
+  var total = 0;
+  for (final tri in triangles) {
     total += writer.writeFace(
-      [points[0], points[i], points[i + 1]],
+      tri,
       vertexSlots,
       edgeRegistry,
       faceMaterial: material,
@@ -1889,6 +2097,73 @@ int _writeFaceOrTriangulate(
     );
   }
   return total;
+}
+
+/// Display settings supported by the legacy v17 document scaffold.
+class DocumentOptions {
+  /// Native `UnitsOptions` values: `0`=inches, `1`=feet, `2`=mm, `3`=cm,
+  /// `4`=metres, `5`=yards.
+  final int lengthUnit;
+  final int lengthPrecision;
+
+  /// Native style item IDs mapped to scalar values (colours are packed ABGR
+  /// `uint32` values).
+  final Map<int, double> styleItems;
+
+  const DocumentOptions({
+    this.lengthUnit = 0,
+    this.lengthPrecision = 3,
+    this.styleItems = const {},
+  });
+}
+
+int _styleU32(double v) => v.truncate() & 0xFFFFFFFF;
+
+void _patchDocumentPrefix(List<int> prefix, DocumentOptions options) {
+  final u = _blankDoc.unitOptionOffsets;
+  _patchU32(prefix, u['LengthPrecision']!, options.lengthPrecision);
+  _patchU32(prefix, u['LengthFormat']!, 0); // LengthFormat: decimal
+  _patchU32(prefix, u['LengthUnit']!, options.lengthUnit);
+  _patchU32(prefix, u['AreaUnit']!, options.lengthUnit);
+  _patchU32(prefix, u['VolumeUnit']!, options.lengthUnit);
+  for (final (id, offset, isBool) in _blankDoc.renderingOptionFields) {
+    final v = options.styleItems[id];
+    if (v == null) continue;
+    if (isBool) {
+      prefix[offset] = v != 0.0 ? 1 : 0;
+    } else {
+      _patchU32(prefix, offset, _styleU32(v));
+    }
+  }
+}
+
+void _patchStyleItems(List<int> tail, int startPos, DocumentOptions options) {
+  var pos = startPos;
+  final bd = ByteData(8);
+  for (var i = 0; i < _blankDoc.styleItemCount; i++) {
+    final id = _readU32At(tail, pos).toSigned(32);
+    final valid = _readU32At(tail, pos + 4) != 0;
+    pos += 8;
+    if (!valid) continue;
+    final kind = _readU32At(tail, pos);
+    pos += 4;
+    final size = kind == 1 ? 1 : (kind == 7 ? 8 : 4);
+    final v = options.styleItems[id];
+    if (v != null) {
+      if (kind == 1) {
+        tail[pos] = v != 0.0 ? 1 : 0;
+      } else if (kind == 4) {
+        _patchU32(tail, pos, _styleU32(v));
+      } else if (kind == 6) {
+        bd.setFloat32(0, v, Endian.little);
+        for (var b = 0; b < 4; b++) tail[pos + b] = bd.getUint8(b);
+      } else if (kind == 7) {
+        bd.setFloat64(0, v, Endian.little);
+        for (var b = 0; b < 8; b++) tail[pos + b] = bd.getUint8(b);
+      }
+    }
+    pos += size;
+  }
 }
 
 // ── public builder API ──────────────────────────────────────────────────────
@@ -1914,6 +2189,7 @@ abstract class GeometryHost {
     required List<(Point3, (double, double))>? backUv,
     required Map<String, Object>? attributes,
     required String attributeDictName,
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     required bool autoTriangulate,
     required List<List<Point3>> holes,
   });
@@ -1928,8 +2204,52 @@ abstract class GeometryHost {
     required int? layer,
     required Map<String, Object>? attributes,
     required String attributeDictName,
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     required bool hidden,
   });
+
+  void addConstructionLine(Point3 point, {Point3? point2, Point3? direction, int? layer, bool hidden = false}) {
+    throw UnsupportedError('addConstructionLine is not implemented by this GeometryHost');
+  }
+
+  void addConstructionPoint(Point3 position, {int? layer, bool hidden = false}) {
+    throw UnsupportedError('addConstructionPoint is not implemented by this GeometryHost');
+  }
+}
+
+void _validateFinitePoint3(Point3 p, String caller) {
+  if (!p.$1.isFinite || !p.$2.isFinite || !p.$3.isFinite) {
+    throw SkpWriteError('$caller: coordinates must be finite');
+  }
+}
+
+(double, double, double, double, double) _resolveConstructionLineParams(
+  Point3 point, {
+  Point3? point2,
+  Point3? direction,
+}) {
+  _validateFinitePoint3(point, 'addConstructionLine');
+  if ((point2 == null) == (direction == null)) {
+    throw SkpWriteError('addConstructionLine: pass exactly one of point2 or direction');
+  }
+  if (point2 != null) {
+    _validateFinitePoint3(point2, 'addConstructionLine');
+    final dx = point2.$1 - point.$1;
+    final dy = point2.$2 - point.$2;
+    final dz = point2.$3 - point.$3;
+    final length = sqrt(dx * dx + dy * dy + dz * dz);
+    if (!length.isFinite || length == 0.0) {
+      throw SkpWriteError('addConstructionLine: point and point2 coincide');
+    }
+    return (dx / length, dy / length, dz / length, 0.0, length);
+  }
+  final d = direction!;
+  _validateFinitePoint3(d, 'addConstructionLine');
+  final dlen = sqrt(d.$1 * d.$1 + d.$2 * d.$2 + d.$3 * d.$3);
+  if (!dlen.isFinite || dlen == 0.0) {
+    throw SkpWriteError('addConstructionLine: direction must be finite and nonzero');
+  }
+  return (d.$1 / dlen, d.$2 / dlen, d.$3 / dlen, -_clineInfinite, _clineInfinite);
 }
 
 /// Accumulates one component/group definition's geometry. Construct via
@@ -1965,9 +2285,17 @@ class ComponentDefinitionBuilder implements GeometryHost {
   /// definition, which needs an explicit later [SkpBuilder.addInstance]
   /// call.
   final GroupPlacement? _groupPlacement;
+  final List<int> _guid;
   int? _groupFlagPos;
 
-  ComponentDefinitionBuilder._(this._skp, this.slot, this.name, this._countPatchPos, this._groupPlacement);
+  ComponentDefinitionBuilder._(
+    this._skp,
+    this.slot,
+    this.name,
+    this._countPatchPos,
+    this._groupPlacement,
+    this._guid,
+  );
 
   void _checkWritable(String action) {
     if (_closed) {
@@ -1993,6 +2321,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
     List<(Point3, (double, double))>? backUv,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     bool autoTriangulate = false,
     List<List<Point3>> holes = const [],
   }) {
@@ -2003,7 +2332,9 @@ class ComponentDefinitionBuilder implements GeometryHost {
     if (points.length < 3) {
       throw SkpWriteError('a face needs at least 3 points');
     }
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
+    final scaledFront = _scalePins(frontUv, _skp._appliedSizes, material);
+    final scaledBack = _scalePins(backUv, _skp._appliedSizes, backMaterial);
     _newEntityCount += _writeFaceOrTriangulate(
       _skp._definitionWriter!,
       points,
@@ -2016,9 +2347,9 @@ class ComponentDefinitionBuilder implements GeometryHost {
       softEdges,
       smoothEdges,
       hiddenEdges,
-      frontUv,
-      backUv,
-      attributeDicts,
+      scaledFront,
+      scaledBack,
+      resolvedAttributeDicts,
       autoTriangulate,
       holes: holes,
     );
@@ -2040,6 +2371,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
     List<(Point3, (double, double))>? backUv,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
   }) {
     _checkWritable('faces');
     _skp._checkMaterialHandle(material, 'material');
@@ -2054,7 +2386,9 @@ class ComponentDefinitionBuilder implements GeometryHost {
     final xaxis = (radius * u.$1, radius * u.$2, radius * u.$3);
     final CurveParams curveParams = (center, n, xaxis, 0.0, 2.0 * pi, radius, numSegments);
     final points = _circlePoints(center, n, radius, numSegments, u, w);
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
+    final scaledFront = _scalePins(frontUv, _skp._appliedSizes, material);
+    final scaledBack = _scalePins(backUv, _skp._appliedSizes, backMaterial);
     _newEntityCount += writer.writeFace(
       points,
       _vertexSlots,
@@ -2063,9 +2397,9 @@ class ComponentDefinitionBuilder implements GeometryHost {
       faceLayer: layer ?? 0,
       backMaterial: backMaterial ?? 0,
       hidden: hidden,
-      frontUv: frontUv,
-      backUv: backUv,
-      attributeDicts: attributeDicts,
+      frontUv: scaledFront,
+      backUv: scaledBack,
+      attributeDicts: resolvedAttributeDicts,
       curveParams: curveParams,
     );
   }
@@ -2133,6 +2467,34 @@ class ComponentDefinitionBuilder implements GeometryHost {
     );
   }
 
+  /// Add a construction/guide line to this definition (local coordinates) -
+  /// same signature and behavior as [SkpBuilder.addConstructionLine].
+  void addConstructionLine(Point3 point, {Point3? point2, Point3? direction, int? layer, bool hidden = false}) {
+    _checkWritable('construction lines');
+    _skp._checkLayerHandle(layer);
+    _skp._definitionWriter!.writeConstructionLine(
+      point,
+      point2: point2,
+      direction: direction,
+      layer: layer ?? 0,
+      hidden: hidden,
+    );
+    _newEntityCount++;
+  }
+
+  /// Add a construction/guide point to this definition (local coordinates) -
+  /// same signature and behavior as [SkpBuilder.addConstructionPoint].
+  void addConstructionPoint(Point3 position, {int? layer, bool hidden = false}) {
+    _checkWritable('construction points');
+    _skp._checkLayerHandle(layer);
+    _skp._definitionWriter!.writeConstructionPoint(
+      position,
+      layer: layer ?? 0,
+      hidden: hidden,
+    );
+    _newEntityCount++;
+  }
+
   /// Place one instance of another, already-closed component definition
   /// inside this one - the same nesting real SketchUp supports. [definition]
   /// must come from the same [SkpBuilder] and must already be closed (only
@@ -2150,6 +2512,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
     int? layer,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     bool hidden = false,
   }) {
     _checkWritable('instances');
@@ -2165,7 +2528,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
       throw SkpWriteError("component definition '$name' cannot nest an instance of itself");
     }
     final resolved = _resolveMatrix3x3(matrix3x3, rotation);
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
     _newEntityCount += _skp._definitionWriter!.writeInstance(
       definition.slot,
       name ?? definition.name,
@@ -2173,7 +2536,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
       resolved,
       material ?? 0,
       layer ?? 0,
-      attributeDicts: attributeDicts,
+      attributeDicts: resolvedAttributeDicts,
       hidden: hidden,
     );
   }
@@ -2195,6 +2558,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
     int? layer,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     bool hidden = false,
   }) {
     _checkWritable('groups');
@@ -2210,7 +2574,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
       throw SkpWriteError("component definition '$name' cannot nest a group instance of itself");
     }
     final resolved = _resolveMatrix3x3(matrix3x3, rotation);
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
     _newEntityCount += _skp._definitionWriter!.writeGroup(
       definition.slot,
       name ?? definition.name,
@@ -2218,12 +2582,67 @@ class ComponentDefinitionBuilder implements GeometryHost {
       resolved,
       material ?? 0,
       layer ?? 0,
-      attributeDicts: attributeDicts,
+      attributeDicts: resolvedAttributeDicts,
       hidden: hidden,
     );
     // the definition behind a group is a group's definition to SketchUp: flag it (it closed earlier in the same definition buffer, which is only copied out on save). A definition placed both as a group and as a component instance reads as a group.
     final flagPos = definition._groupFlagPos;
     if (flagPos != null) _patchU32(_skp._definitionWriter!.buf, flagPos, 1);
+  }
+
+  /// Add a FREE linear dimension between two explicit points (inches,
+  /// definition-local space) - same signature and behavior as
+  /// [SkpBuilder.addDimension].
+  void addDimension(
+    Point3 p1,
+    Point3 p2, {
+    double? offset,
+    Point3? offsetVector,
+    int? layer,
+    bool hidden = false,
+  }) {
+    _checkWritable('dimensions');
+    _skp._checkLayerHandle(layer);
+    if (offset != null && offsetVector != null) {
+      throw SkpWriteError('pass either offset or offsetVector, not both');
+    }
+    _skp._definitionWriter!.writeDimension(
+      p1,
+      p2,
+      offset: offset ?? 10.0,
+      offsetVector: offsetVector,
+      layer: layer,
+      hidden: hidden,
+    );
+    _newEntityCount++;
+  }
+
+  /// Add owner-local leader or screen text, with optional tag and hidden state.
+  void addText(
+    String text,
+    Point3 point, {
+    Point3 leader = (15.0, 15.0, 15.0),
+    int? layer,
+    bool hidden = false,
+    int leaderType = 2,
+    int arrowType = 3,
+    (double, double)? screenPosition,
+    bool displayLeader = true,
+  }) {
+    _checkWritable('text');
+    _skp._checkLayerHandle(layer);
+    _skp._definitionWriter!.writeText(
+      text,
+      point,
+      leader: leader,
+      layer: layer,
+      hidden: hidden,
+      leaderType: leaderType,
+      arrowType: arrowType,
+      screenPosition: screenPosition,
+      displayLeader: displayLeader,
+    );
+    _newEntityCount++;
   }
 
   void _close() {
@@ -2232,7 +2651,7 @@ class ComponentDefinitionBuilder implements GeometryHost {
     }
     final writer = _skp._definitionWriter!;
     _patchU32(writer.buf, _countPatchPos, _newEntityCount);
-    _groupFlagPos = writer.writeDefinitionTail(name, isGroup: _groupPlacement != null);
+    _groupFlagPos = writer.writeDefinitionTail(name, isGroup: _groupPlacement != null, guid: _guid);
     _closed = true;
     _skp._openDefinition = null;
     final gp = _groupPlacement;
@@ -2285,6 +2704,7 @@ class SkpBuilder implements GeometryHost {
   /// after [openExisting], where every material the source file had is
   /// already here.
   final Map<String, int> materialsByName = {};
+  final Map<int, (double, double)> _appliedSizes = {};
   int _materialCount = 0;
 
   /// Deferred: layers splice in AFTER materials, so the layer writer's
@@ -2311,6 +2731,36 @@ class SkpBuilder implements GeometryHost {
   final Map<(int, int), (int, int)> _edgeRegistry = {};
   int _newEntityCount = 0;
   int _faceCount = 0;
+  DocumentOptions? _documentOptions;
+  List<int>? _modelGuid;
+
+  /// Set decimal display units and working/saved style values without scaling
+  /// geometry.
+  void setDocumentOptions(DocumentOptions options) {
+    if (options.lengthUnit < 0 ||
+        options.lengthUnit > 5 ||
+        options.lengthPrecision < 0 ||
+        options.lengthPrecision > 6) {
+      throw SkpWriteError('invalid decimal display units or precision');
+    }
+    for (final v in options.styleItems.values) {
+      if (!v.isFinite || v < -2147483648.0 || v > 4294967295.0) {
+        throw SkpWriteError('style scalar is out of range');
+      }
+    }
+    _documentOptions = DocumentOptions(
+      lengthUnit: options.lengthUnit,
+      lengthPrecision: options.lengthPrecision,
+      styleItems: Map<int, double>.from(options.styleItems),
+    );
+  }
+
+  /// Set the file/model UUID (also its identity when imported as a component).
+  /// Accepts 32 hex digits or 8-4-4-4-12, case-insensitive; invalid values
+  /// throw [SkpWriteError]. Empty generates a new UUID.
+  void setGuid(String guid) {
+    _modelGuid = _archiveUuid(guid);
+  }
 
   /// The root geometry writer's current next-archive-slot value, or null
   /// before any root-level geometry has been written. Exposed only so a
@@ -2321,64 +2771,23 @@ class SkpBuilder implements GeometryHost {
   int? get debugGeometryNextSlot => _geometryWriter?.nextSlot;
 
   SkpBuilder() {
-    final data = _loadScaffold();
-    final clayerPos = _findClayerClassPattern(data);
-    if (clayerPos < 0) {
-      throw SkpWriteError('scaffold is missing its CLayer class record');
-    }
-    final start = clayerPos - 9;
-    final base = Legacy.probeLayerAnchorBases(data, 17, start, 0)[0];
-
-    final ar = Archive(data, 17);
-    ar.readers.addAll(LegacyReaders.readers);
-    ar.nextSlot = base;
-    ar.walkBase = base;
-    final r = ar.r;
-    r.pos = start;
-    r.u32();
-    r.u8();
-    final layerCountPos = r.pos;
-    final origLayerCount = r.u32();
-    for (var i = 0; i < origLayerCount; i++) {
-      ar.readObject(r, 'CLayer');
-    }
-    final layerInsertPos = r.pos;
-    final layerWriterBase = ar.nextSlot;
-    ar.readObject(r); // definition-list anchor (active-layer back-ref)
-    final defCountPos = r.pos;
-    final defCount = r.u32();
-    for (var i = 0; i < defCount; i++) {
-      ar.readObject(r, 'CComponentDefinition');
-    }
-
-    final rootCountPos = r.pos;
-    final origRootCount = Tlv.readU32(data, rootCountPos);
-    r.u32();
-    LegacyReaders.readEntityList(ar, r, origRootCount, 'root');
-    final tailPos = r.pos;
-
-    _data = data;
-    _materialInsertPos = start;
-    _base = base;
-    _layerCountPos = layerCountPos;
-    _origLayerCount = origLayerCount;
-    _layerInsertPos = layerInsertPos;
-    _defCountPos = defCountPos;
-    _origDefCount = defCount;
-    _rootCountPos = rootCountPos;
-    _origRootCount = origRootCount;
-    _tailPos = tailPos;
-    _scaffoldNextSlot = ar.nextSlot;
-    _scaffoldClassSlot = Map<String, int>.from(ar.classSlot);
-    // Persistent IDs run in ONE sequence across every section of the file,
-    // continuing from the scaffold's own counter (a u32 at _pidCounterPos).
-    // Each section's writer used to start at 1 again, so a definition, a root
-    // instance and a material could all carry pid 1: SketchUp loads such a
-    // file, renumbers the duplicates, and then cannot SAVE it (SketchUp for
-    // Web: "Save Failed") once ids above the header counter are in use.
-    _pidStart = _readU32At(data, _pidCounterPos) + 1;
-    _materialWriter = _ArchiveWriter(nextSlot: base, classSlot: {}, nextPid: _pidStart);
-    _layerWriterBase = layerWriterBase;
+    final doc = _blankDoc;
+    _data = doc.data;
+    _materialInsertPos = doc.materialInsertPos;
+    _base = doc.materialBaseSlot;
+    _layerCountPos = doc.layerCountPos;
+    _origLayerCount = doc.origLayerCount;
+    _layerInsertPos = doc.layerInsertPos;
+    _defCountPos = doc.defCountPos;
+    _origDefCount = doc.origDefCount;
+    _rootCountPos = doc.rootCountPos;
+    _origRootCount = doc.origRootCount;
+    _tailPos = doc.tailPos;
+    _scaffoldNextSlot = doc.scaffoldNextSlot;
+    _scaffoldClassSlot = Map<String, int>.from(doc.scaffoldClassSlot);
+    _pidStart = _readU64At(_data, _pidCounterPos);
+    _materialWriter = _ArchiveWriter(nextSlot: _base, classSlot: {}, nextPid: _pidStart);
+    _layerWriterBase = doc.layerWriterBaseSlot;
   }
 
   /// Register a solid-color material and return a handle to pass as
@@ -2427,7 +2836,7 @@ class SkpBuilder implements GeometryHost {
   /// matters even for `addFace`'s `frontUv`/`backUv` pinning (a positioned
   /// mapping still divides by it).
   int addTextureMaterial(String name, String imagePath,
-      {double? appliedHeight, double? appliedWidth, double? opacity}) {
+      {double? appliedHeight, double? appliedWidth, double? opacity, String? filename}) {
     if (_geometryWriter != null) {
       throw SkpWriteError('addTextureMaterial must be called before any addFace calls');
     }
@@ -2440,9 +2849,11 @@ class SkpBuilder implements GeometryHost {
     if (materialsByName.containsKey(name)) return materialsByName[name]!;
     final imageBytes = File(imagePath).readAsBytesSync();
     final subtype = _detectImageSubtype(imageBytes);
-    final slot = _materialWriter.writeTexturedMaterial(name, imageBytes, imagePath, subtype,
+    final slot = _materialWriter.writeTexturedMaterial(
+        name, imageBytes, filename ?? imagePath, subtype,
         appliedHeight: appliedHeight, appliedWidth: appliedWidth, opacity: opacity);
     materialsByName[name] = slot;
+    _appliedSizes[slot] = (appliedWidth ?? 1.0, appliedHeight ?? 1.0);
     _materialCount++;
     return slot;
   }
@@ -2542,6 +2953,7 @@ class SkpBuilder implements GeometryHost {
     String caller, {
     GroupPlacement? groupPlacement,
     List<(String, Map<String, Object>)> attributeDicts = const [],
+    List<int>? guid,
   }) {
     if (_geometryWriter != null) {
       throw SkpWriteError('$caller must be called before any addFace/addInstance calls');
@@ -2562,7 +2974,14 @@ class SkpBuilder implements GeometryHost {
     }
     final (slot, countPatchPos) = _definitionWriter!.writeDefinitionHeader(attributeDicts);
     _definitionCount++;
-    final comp = ComponentDefinitionBuilder._(this, slot, name, countPatchPos, groupPlacement);
+    final comp = ComponentDefinitionBuilder._(
+      this,
+      slot,
+      name,
+      countPatchPos,
+      groupPlacement,
+      guid ?? _uuid4Bytes(),
+    );
     _openDefinition = comp;
     return comp;
   }
@@ -2585,14 +3004,24 @@ class SkpBuilder implements GeometryHost {
   /// [attributes], if given, is custom key/value metadata (values may be
   /// `String`, `int`, or `double`) attached to the definition itself,
   /// under a dictionary named [attributeDictName].
+  /// [guid], if given, sets the definition's canonical UUID (32 hex digits
+  /// or 8-4-4-4-12, case-insensitive).
   ComponentDefinitionBuilder addComponentDefinition(
     String name,
     void Function(ComponentDefinitionBuilder def) body, {
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
+    String? guid,
   }) {
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
-    final comp = _startDefinition(name, 'addComponentDefinition', attributeDicts: attributeDicts);
+    final resolvedGuid = _archiveUuid(guid);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
+    final comp = _startDefinition(
+      name,
+      'addComponentDefinition',
+      attributeDicts: resolvedAttributeDicts,
+      guid: resolvedGuid,
+    );
     body(comp);
     comp._close();
     return comp;
@@ -2622,16 +3051,17 @@ class SkpBuilder implements GeometryHost {
     int? layer,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     bool hidden = false,
   }) {
     _checkMaterialHandle(material, 'material');
     _checkLayerHandle(layer);
     final resolved = _resolveMatrix3x3(matrix3x3, rotation);
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
     final comp = _startDefinition(
       name ?? 'Group',
       'addGroup',
-      groupPlacement: (translation, resolved, material ?? 0, layer ?? 0, attributeDicts, hidden),
+      groupPlacement: (translation, resolved, material ?? 0, layer ?? 0, resolvedAttributeDicts, hidden),
     );
     body(comp);
     comp._close();
@@ -2673,6 +3103,7 @@ class SkpBuilder implements GeometryHost {
     int? layer,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     bool hidden = false,
   }) {
     _checkMaterialHandle(material, 'material');
@@ -2690,8 +3121,8 @@ class SkpBuilder implements GeometryHost {
       );
     }
     final resolved = _resolveMatrix3x3(matrix3x3, rotation);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
     _ensureGeometryWriter();
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
     _newEntityCount += _geometryWriter!.writeInstance(
       definition.slot,
       name ?? definition.name,
@@ -2699,7 +3130,7 @@ class SkpBuilder implements GeometryHost {
       resolved,
       material ?? 0,
       layer ?? 0,
-      attributeDicts: attributeDicts,
+      attributeDicts: resolvedAttributeDicts,
       hidden: hidden,
     );
     _faceCount++; // reuses the "at least one root entity" check in toBytes
@@ -2753,9 +3184,10 @@ class SkpBuilder implements GeometryHost {
     Rotation? rotation,
     int? layer,
     bool hidden = false,
+    String? filename,
   }) {
     _checkLayerHandle(layer);
-    final mat = addTextureMaterial('__openskp_image_$_materialCount', imagePath);
+    final mat = addTextureMaterial('__openskp_image_$_materialCount', imagePath, filename: filename);
     late final ComponentDefinitionBuilder imageDef;
     imageDef = addComponentDefinition('Image$_definitionCount', (def) {
       // Standard (0,0)-at-bottom-left, V increasing upward - no vertical
@@ -2847,6 +3279,7 @@ class SkpBuilder implements GeometryHost {
     List<(Point3, (double, double))>? backUv,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
     bool autoTriangulate = false,
     List<List<Point3>> holes = const [],
   }) {
@@ -2856,8 +3289,10 @@ class SkpBuilder implements GeometryHost {
     if (points.length < 3) {
       throw SkpWriteError('a face needs at least 3 points');
     }
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
+    final scaledFront = _scalePins(frontUv, _appliedSizes, material);
+    final scaledBack = _scalePins(backUv, _appliedSizes, backMaterial);
     _ensureGeometryWriter();
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
     _newEntityCount += _writeFaceOrTriangulate(
       _geometryWriter!,
       points,
@@ -2870,9 +3305,9 @@ class SkpBuilder implements GeometryHost {
       softEdges,
       smoothEdges,
       hiddenEdges,
-      frontUv,
-      backUv,
-      attributeDicts,
+      scaledFront,
+      scaledBack,
+      resolvedAttributeDicts,
       autoTriangulate,
       holes: holes,
     );
@@ -2900,6 +3335,7 @@ class SkpBuilder implements GeometryHost {
     List<(Point3, (double, double))>? backUv,
     Map<String, Object>? attributes,
     String attributeDictName = 'attributes',
+    List<(String, Map<String, Object>)> attributeDicts = const [],
   }) {
     _checkMaterialHandle(material, 'material');
     _checkMaterialHandle(backMaterial, 'backMaterial');
@@ -2908,12 +3344,14 @@ class SkpBuilder implements GeometryHost {
       throw SkpWriteError('numSegments must be between 3 and 255, got $numSegments');
     }
     final n = _normalize3(normal);
+    final resolvedAttributeDicts = _attrDicts(attributes, attributeDictName, attributeDicts);
+    final scaledFront = _scalePins(frontUv, _appliedSizes, material);
+    final scaledBack = _scalePins(backUv, _appliedSizes, backMaterial);
     _ensureGeometryWriter();
     final (u, w) = _circleBasis(n);
     final xaxis = (radius * u.$1, radius * u.$2, radius * u.$3);
     final CurveParams curveParams = (center, n, xaxis, 0.0, 2.0 * pi, radius, numSegments);
     final points = _circlePoints(center, n, radius, numSegments, u, w);
-    final attributeDicts = _attrDicts(attributes, attributeDictName);
     _newEntityCount += _geometryWriter!.writeFace(
       points,
       _vertexSlots,
@@ -2922,9 +3360,9 @@ class SkpBuilder implements GeometryHost {
       faceLayer: layer ?? 0,
       backMaterial: backMaterial ?? 0,
       hidden: hidden,
-      frontUv: frontUv,
-      backUv: backUv,
-      attributeDicts: attributeDicts,
+      frontUv: scaledFront,
+      backUv: scaledBack,
+      attributeDicts: resolvedAttributeDicts,
       curveParams: curveParams,
     );
     _faceCount++;
@@ -3004,22 +3442,104 @@ class SkpBuilder implements GeometryHost {
 
   /// Add a FREE linear dimension between two explicit points (inches,
   /// world space). [offset] is the dimension line's offset from the
-  /// measured segment, in inches (signed). See
+  /// measured segment in inches (signed), or pass [offsetVector] to place
+  /// the dimension line using a 3D vector whose component perpendicular to
+  /// `p1 -> p2` determines the plane and side. See
   /// [_ArchiveWriter.writeDimension] for the record's ground truth.
-  void addDimension(Point3 p1, Point3 p2, {double offset = 10.0}) {
+  void addDimension(
+    Point3 p1,
+    Point3 p2, {
+    double? offset,
+    Point3? offsetVector,
+    int? layer,
+    bool hidden = false,
+  }) {
+    _checkLayerHandle(layer);
+    if (offset != null && offsetVector != null) {
+      throw SkpWriteError('pass either offset or offsetVector, not both');
+    }
+    if (offsetVector != null) {
+      if (!p1.$1.isFinite ||
+          !p1.$2.isFinite ||
+          !p1.$3.isFinite ||
+          !p2.$1.isFinite ||
+          !p2.$2.isFinite ||
+          !p2.$3.isFinite ||
+          !offsetVector.$1.isFinite ||
+          !offsetVector.$2.isFinite ||
+          !offsetVector.$3.isFinite) {
+        throw SkpWriteError('addDimension coordinates must be finite');
+      }
+      final dx = p2.$1 - p1.$1;
+      final dy = p2.$2 - p1.$2;
+      final dz = p2.$3 - p1.$3;
+      final length = sqrt(dx * dx + dy * dy + dz * dz);
+      if (!length.isFinite || length == 0.0) {
+        throw SkpWriteError('addDimension segment length must be finite and nonzero');
+      }
+    } else {
+      final scalarOffset = offset ?? 10.0;
+      if (!p1.$1.isFinite ||
+          !p1.$2.isFinite ||
+          !p1.$3.isFinite ||
+          !p2.$1.isFinite ||
+          !p2.$2.isFinite ||
+          !p2.$3.isFinite ||
+          !scalarOffset.isFinite) {
+        throw SkpWriteError('addDimension coordinates must be finite');
+      }
+    }
+    if (p1.$1 == p2.$1 && p1.$2 == p2.$2 && p1.$3 == p2.$3) {
+      throw SkpWriteError('addDimension endpoints coincide');
+    }
     _ensureGeometryWriter();
-    _geometryWriter!.writeDimension(p1, p2, offset: offset);
+    _geometryWriter!.writeDimension(
+      p1,
+      p2,
+      offset: offset ?? 10.0,
+      offsetVector: offsetVector,
+      layer: layer,
+      hidden: hidden,
+    );
     _newEntityCount++;
     _faceCount++; // reuses the "at least one root entity" check in toBytes
   }
 
-  /// Add a leader text (SketchUp's Text tool) anchored at [point] (inches,
-  /// world space), with the label floating at `point + leader` and a
-  /// leader line joining them. See [_ArchiveWriter.writeText] for the
-  /// record's ground truth.
-  void addText(String text, Point3 point, {Point3 leader = (15.0, 15.0, 15.0)}) {
+  /// Add a leader or screen text anchored at [point] (inches, world space),
+  /// with the label floating at `point + leader`.
+  void addText(
+    String text,
+    Point3 point, {
+    Point3 leader = (15.0, 15.0, 15.0),
+    int? layer,
+    bool hidden = false,
+    int leaderType = 2,
+    int arrowType = 3,
+    (double, double)? screenPosition,
+    bool displayLeader = true,
+  }) {
+    _checkLayerHandle(layer);
+    _prepareText(
+      text,
+      point,
+      leader,
+      leaderType,
+      arrowType,
+      screenPosition,
+      displayLeader,
+    );
     _ensureGeometryWriter();
-    _geometryWriter!.writeText(text, point, leader: leader);
+    _geometryWriter!.writeText(
+      text,
+      point,
+      leader: leader,
+      layer: layer,
+      hidden: hidden,
+      leaderType: leaderType,
+      arrowType: arrowType,
+      screenPosition: screenPosition,
+      displayLeader: displayLeader,
+    );
     _newEntityCount++;
     _faceCount++; // reuses the "at least one root entity" check in toBytes
   }
@@ -3030,9 +3550,17 @@ class SkpBuilder implements GeometryHost {
   /// unbounded guide line through [point], matching
   /// `Entities#add_cline(point, vector)`). See
   /// [_ArchiveWriter.writeConstructionLine] for the record's ground truth.
-  void addConstructionLine(Point3 point, {Point3? point2, Point3? direction}) {
+  void addConstructionLine(Point3 point, {Point3? point2, Point3? direction, int? layer, bool hidden = false}) {
+    _checkLayerHandle(layer);
+    _resolveConstructionLineParams(point, point2: point2, direction: direction);
     _ensureGeometryWriter();
-    _geometryWriter!.writeConstructionLine(point, point2: point2, direction: direction);
+    _geometryWriter!.writeConstructionLine(
+      point,
+      point2: point2,
+      direction: direction,
+      layer: layer ?? 0,
+      hidden: hidden,
+    );
     _newEntityCount++;
     _faceCount++; // reuses the "at least one root entity" check in toBytes
   }
@@ -3040,9 +3568,15 @@ class SkpBuilder implements GeometryHost {
   /// Add a construction/guide point (SketchUp's Construction Point tool)
   /// at [position] (inches, world space). See
   /// [_ArchiveWriter.writeConstructionPoint] for the record's ground truth.
-  void addConstructionPoint(Point3 position) {
+  void addConstructionPoint(Point3 position, {int? layer, bool hidden = false}) {
+    _checkLayerHandle(layer);
+    _validateFinitePoint3(position, 'addConstructionPoint');
     _ensureGeometryWriter();
-    _geometryWriter!.writeConstructionPoint(position);
+    _geometryWriter!.writeConstructionPoint(
+      position,
+      layer: layer ?? 0,
+      hidden: hidden,
+    );
     _newEntityCount++;
     _faceCount++; // reuses the "at least one root entity" check in toBytes
   }
@@ -3089,10 +3623,19 @@ class SkpBuilder implements GeometryHost {
     // SketchUp overwrites them in place rather than growing the file by 4
     // extra bytes here.
     final prefix = List<int>.from(_data.sublist(0, _materialInsertPos - 4));
-    // The model's pid counter: the last pid handed out, in every section. A
-    // 32-bit field, so a model with more than 65 535 entities keeps a truthful
-    // counter.
-    _patchU32(prefix, _pidCounterPos, _nextPid() - 1);
+    if (_modelGuid != null) {
+      prefix.setRange(
+        _blankDoc.modelGuidOffset,
+        _blankDoc.modelGuidOffset + 16,
+        _modelGuid!,
+      );
+    }
+    if (_documentOptions != null) {
+      _patchDocumentPrefix(prefix, _documentOptions!);
+    }
+    // The model's 64-bit next-persistent-ID counter: the next unused pid
+    // after every section has allocated its entities.
+    _patchU64(prefix, _pidCounterPos, _nextPid());
     prefix.setRange(
       _isoCameraPrefixOffset,
       _isoCameraPrefixOffset + _isoCameraPrefixPatch.length,
@@ -3136,6 +3679,10 @@ class SkpBuilder implements GeometryHost {
     out.addAll(_geometryWriter!.buf);
 
     final tail = List<int>.from(_data.sublist(_tailPos));
+    if (_documentOptions != null) {
+      _patchStyleItems(tail, _blankDoc.savedStyleItemsTailRel, _documentOptions!);
+      _patchStyleItems(tail, _blankDoc.workingStyleItemsTailRel, _documentOptions!);
+    }
     final totalTailShift = materialShift + layerShift + definitionShift + geometryShift;
     // _tailRefPositions and _isoCameraTailPatches's positions both index
     // into this same tail buffer. A ref-shift that widens to the 6-byte
@@ -3165,29 +3712,6 @@ class SkpBuilder implements GeometryHost {
   void save(String path) {
     File(path).writeAsBytesSync(toBytes());
   }
-}
-
-/// FF FF <2-byte wildcard schema> 06 00 'CLayer' - the byte pattern of a
-/// new-class declaration for CLayer, wherever it first appears in the
-/// scaffold. Mirrors create.py's `_CLAYER_PATTERN` regex search (`re.
-/// escape(b"\xff\xff") + b".." + re.escape(struct.pack("<H", 6) +
-/// b"CLayer")`), reimplemented as a plain byte scan since Dart's RegExp
-/// only operates on strings, not arbitrary binary wildcards.
-int _findClayerClassPattern(Uint8List data) {
-  final suffix = [0x06, 0x00, ...ascii.encode('CLayer')];
-  final limit = data.length - 4 - suffix.length;
-  for (var i = 0; i <= limit; i++) {
-    if (data[i] != 0xFF || data[i + 1] != 0xFF) continue;
-    var ok = true;
-    for (var j = 0; j < suffix.length; j++) {
-      if (data[i + 4 + j] != suffix[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return i;
-  }
-  return -1;
 }
 
 /// Start building a new legacy-format (v17) `.skp` file from scratch.

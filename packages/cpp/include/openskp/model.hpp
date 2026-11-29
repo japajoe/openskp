@@ -175,6 +175,10 @@ struct Edge {
   bool casts_shadows{true};
   bool receives_shadows{true};
   ParsedAttrDictionaries attribute_dictionaries;
+  /// Name of the layer (tag) the edge is assigned to, resolved like Face::layer; "" when the edge
+  /// carries no layer reference. An edge's layer is its own: it can differ from the layers of the
+  /// faces it bounds, as on a sky dome whose rim edges sit on its layer.
+  std::string layer;
 };
 
 /// The analytic arc behind a curve: SketchUp's own ArcCurve.
@@ -238,9 +242,8 @@ struct Face {
   /// Whether the face is hidden (SketchUp's "Hide" on this specific face,
   /// not a layer/tag visibility toggle).
   bool hidden{};
-  /// Name of the layer (tag) the face is assigned to. "" for faces on the
-  /// default layer (Layer0), and for every face in a VFF file, which does
-  /// not record it per face.
+  /// Name of the layer (tag) the face is assigned to, or "" when the face carries no explicit
+  /// layer reference (default layer).
   std::string layer;
   /// Native persistent ID; zero when absent. Legacy archive slots are not persistent IDs.
   std::uint64_t persistent_id{};
@@ -524,6 +527,19 @@ struct ConstructionPoint {
   std::uint64_t persistent_id{};
 };
 
+/// Bits of `Page::capture_flags`, named after SketchUp's public Ruby API
+/// (`Sketchup::Page#use_camera?` and so on).
+inline constexpr std::uint32_t PAGE_USE_CAMERA = 0x001u;
+inline constexpr std::uint32_t PAGE_USE_RENDERING_OPTIONS = 0x002u;
+inline constexpr std::uint32_t PAGE_USE_SHADOW_INFO = 0x004u;
+inline constexpr std::uint32_t PAGE_USE_AXES = 0x008u;
+inline constexpr std::uint32_t PAGE_USE_HIDDEN =
+    0x010u;  // before SketchUp 2020.1: geometry + objects
+inline constexpr std::uint32_t PAGE_USE_HIDDEN_LAYERS = 0x020u;
+inline constexpr std::uint32_t PAGE_USE_SECTION_PLANES = 0x040u;
+inline constexpr std::uint32_t PAGE_USE_HIDDEN_GEOMETRY = 0x080u;
+inline constexpr std::uint32_t PAGE_USE_HIDDEN_OBJECTS = 0x100u;
+
 /// A saved scene (SketchUp's "Scenes" tabs; "pages" in the SDK).
 struct Page {
   /// Scene name as shown on its tab.
@@ -543,8 +559,71 @@ struct Page {
   double ortho_height{};
   /// Names of the layers this scene hides.
   std::vector<std::string> hidden_layers;
+  /// Persistent ids of the entities this scene hides (SketchUp's "Hidden Objects" and "Hidden
+  /// Geometry" scene properties), in file order: groups and component instances, and edges or
+  /// faces a scene hides as geometry. They resolve through Instance::id and the entities'
+  /// persistent_id, nested placements included. Empty when the scene saves no hidden objects,
+  /// and in a pre-2017 file, which stores no persistent ids. SketchUp 2017 to 2019 files keep
+  /// only the model-level entities a scene hides (SketchUp itself reads no more from them).
+  std::vector<EntityId> hidden_entity_ids;
   /// The scene selected when the model was saved (at most one).
   bool selected{};
+  /// Which properties the scene saves ("Properties to save" in SketchUp's Scenes panel), as the
+  /// u32 the file stores, or unset when unknown.
+  std::optional<std::uint32_t> capture_flags;
+
+  /// The scene saves its camera ("Camera Location"), `0x001`.
+  std::optional<bool> use_camera() const noexcept { return flag_(PAGE_USE_CAMERA); }
+
+  /// The scene saves its style ("Style and Fog"), `0x002`.
+  std::optional<bool> use_rendering_options() const noexcept {
+    return flag_(PAGE_USE_RENDERING_OPTIONS);
+  }
+
+  /// The scene saves its shadows ("Shadow Settings"), `0x004`.
+  std::optional<bool> use_shadow_info() const noexcept { return flag_(PAGE_USE_SHADOW_INFO); }
+
+  /// The scene saves the axes ("Axes Location"), `0x008`.
+  std::optional<bool> use_axes() const noexcept { return flag_(PAGE_USE_AXES); }
+
+  /// The scene saves which layers it hides ("Visible Tags"), `0x020`.
+  std::optional<bool> use_hidden_layers() const noexcept { return flag_(PAGE_USE_HIDDEN_LAYERS); }
+
+  /// The scene saves the active section ("Active Section Planes"), `0x040`.
+  std::optional<bool> use_section_planes() const noexcept { return flag_(PAGE_USE_SECTION_PLANES); }
+
+  /// The scene saves which edges and faces it hides ("Hidden Geometry"), `0x080`.
+  std::optional<bool> use_hidden_geometry() const noexcept {
+    return hidden_(PAGE_USE_HIDDEN_GEOMETRY);
+  }
+
+  /// The scene saves which groups and components it hides ("Hidden Objects"), `0x100`.
+  std::optional<bool> use_hidden_objects() const noexcept {
+    return hidden_(PAGE_USE_HIDDEN_OBJECTS);
+  }
+
+  bool operator==(const Page& o) const {
+    return name == o.name && eye == o.eye && target == o.target && up == o.up && fov == o.fov &&
+           parallel == o.parallel && ortho_height == o.ortho_height &&
+           hidden_layers == o.hidden_layers && hidden_entity_ids == o.hidden_entity_ids &&
+           selected == o.selected && capture_flags == o.capture_flags;
+  }
+
+  bool operator!=(const Page& o) const { return !(*this == o); }
+
+ private:
+  std::optional<bool> flag_(std::uint32_t bit) const noexcept {
+    if (!capture_flags) return std::nullopt;
+    return (*capture_flags & bit) != 0u;
+  }
+
+  std::optional<bool> hidden_(std::uint32_t bit) const noexcept {
+    if (!capture_flags) return std::nullopt;
+    if (*capture_flags & (PAGE_USE_HIDDEN_GEOMETRY | PAGE_USE_HIDDEN_OBJECTS)) {
+      return (*capture_flags & bit) != 0u;
+    }
+    return (*capture_flags & PAGE_USE_HIDDEN) != 0u;
+  }
 };
 
 /// A view camera (VFF `34BC` record), as scenes and the model's current view
@@ -573,6 +652,21 @@ struct ThumbnailCamera {
   bool perspective = true;
   /// Visible height in inches for parallel projection, independent of eye/target.
   double ortho_height = 1.0;
+};
+
+/// One chained run of loose edges: its edges in walk order, the vertex ids
+/// along it, and whether it returns to its first vertex (which is then NOT
+/// repeated at the end).
+struct LooseEdgeRun {
+  std::vector<EntityId> edge_ids;
+  std::vector<EntityId> vertex_ids;
+  bool closed{};
+
+  bool operator==(const LooseEdgeRun& other) const {
+    return edge_ids == other.edge_ids && vertex_ids == other.vertex_ids && closed == other.closed;
+  }
+
+  bool operator!=(const LooseEdgeRun& other) const { return !(*this == other); }
 };
 
 /// Reusable geometry container (component definition or group).
@@ -617,7 +711,8 @@ struct Definition {
   /// 2021+ file, a flag in the definition record in an older one - not from how often
   /// the definition is placed.
   bool is_group{};
-  /// Native definition attributes from VFF files, preserving booleans, nil and arrays.
+  /// Native definition attribute dictionaries from VFF and classic pre-2021 files, preserving
+  /// booleans, nil and arrays.
   ParsedAttrDictionaries parsed_dictionaries;
   /// Native persistent ID; zero when absent. Legacy archive slots are not persistent IDs.
   std::uint64_t persistent_id{};
@@ -628,7 +723,16 @@ struct Definition {
   std::optional<ThumbnailCamera> thumbnail_camera;
   /// Whether the file explicitly supplied component/group type information.
   bool type_known{};
+  /// Native scale-grip suppression bits: X, Y, Z, XZ, YZ, XY, XYZ (bits 0-6).
+  std::uint32_t no_scale_mask{};
+
+  /// Groups this definition's loose edges (edges no face uses) into ordered
+  /// polyline runs using SketchUp's own Edge#curve (Edge::curve_id) grouping.
+  OPENSKP_EXPORT std::vector<LooseEdgeRun> loose_edge_runs() const;
 };
+
+/// Free-function form of Definition::loose_edge_runs().
+OPENSKP_EXPORT std::vector<LooseEdgeRun> loose_edge_runs(const Definition& definition);
 
 /// Top-level model container holding all definitions, layers, materials, and styles.
 class OPENSKP_EXPORT SkpModel {
@@ -650,6 +754,13 @@ class OPENSKP_EXPORT SkpModel {
   /// the file at this view whichever scene is selected, even when the scene
   /// was not updated. Unset for classic pre-2021 files.
   std::optional<ViewCamera> camera;
+  /// How many top-level entities of a classic (pre-2021) file the reader
+  /// couldn't read. It keeps what it read before the first root record it
+  /// can't parse and drops that record and everything after it, so a nonzero
+  /// count means the model lost geometry, components, groups, text or
+  /// dimensions. Phantom entries the root count includes but the file never
+  /// writes are not counted. Always 0 for VFF files.
+  std::size_t unread_root_entities{};
   /// All VFF linear dimensions with world-space endpoints (compatibility view).
   /// Both VFF and legacy also expose owner-local geometry and drawing properties
   /// through `root().dimensions` and `Definition::dimensions`.
@@ -658,12 +769,26 @@ class OPENSKP_EXPORT SkpModel {
   std::deque<Material> materials;
   /// Model rendering styles.
   std::vector<Style> styles;
+  /// The colour SketchUp shows on the front side of a face with no paint on
+  /// that side, `(r, g, b)` 0-255: the model's current rendering options, which
+  /// is what SketchUp displays even when the style was changed and not saved
+  /// (so it can differ from every entry in `styles`). Read from 2021+ files and
+  /// from classic files of SketchUp 4 to 2020; unset when the file does not
+  /// give it (SketchUp 3).
+  std::optional<Color3> face_front_color;
+  /// The same for the back side of a face.
+  std::optional<Color3> face_back_color;
+  /// Whether SketchUp's "Color by Tag" (`DisplayColorByLayer`) style setting is
+  /// enabled in the model's active rendering options. Read from 2021+ files and
+  /// from classic files of SketchUp 4 to 2020; `false` when off or when the
+  /// file does not give it (SketchUp 3).
+  bool color_by_tag{false};
   /// Every attribute dictionary attached to the model itself (Ruby's
   /// `Sketchup::Model#attribute_dictionaries`), keyed by the dictionary's
   /// own declared name - where extensions typically persist model-wide
   /// settings. Values keep their native types, same as
-  /// `Instance::attribute_dictionaries`. Populated for modern (VFF) files;
-  /// empty for legacy (pre-2021 MFC) files.
+  /// `Instance::attribute_dictionaries`. Populated for both modern (VFF) and
+  /// classic (pre-2021 MFC) files, and shared on `root().parsed_dictionaries`.
   ParsedAttrDictionaries attribute_dictionaries;
 
   /// Access the implicit root model definition.

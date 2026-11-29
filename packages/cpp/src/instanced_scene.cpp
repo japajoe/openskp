@@ -1,12 +1,16 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <regex>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
+#include "curves.hpp"
 #include "face_groups.hpp"
 #include "internal.hpp"
 
@@ -93,17 +97,79 @@ std::array<double, 16> mul4(const std::array<double, 16>& a, const std::array<do
   return out;
 }
 
-std::string resource_key(std::optional<EntityId> defid, const FaceColorKey& color) {
+struct ByteContentKeyer {
+  std::unordered_map<const ByteBuffer*, std::size_t> by_ptr;
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> buckets;
+  std::vector<const ByteBuffer*> seen;
+
+  std::size_t key_for(const ByteBuffer& data) {
+    if (const auto hit = by_ptr.find(&data); hit != by_ptr.end()) return hit->second;
+    std::uint64_t h = 14695981039346656037ull;
+    for (const auto b : data) {
+      h ^= static_cast<std::uint64_t>(b);
+      h *= 1099511628211ull;
+    }
+    auto& bucket = buckets[h];
+    for (const auto cand : bucket) {
+      if (*seen[cand] == data) {
+        by_ptr.emplace(&data, cand);
+        return cand;
+      }
+    }
+    const std::size_t id = seen.size();
+    seen.push_back(&data);
+    bucket.push_back(id);
+    by_ptr.emplace(&data, id);
+    return id;
+  }
+};
+
+std::uint64_t double_bits(double v) noexcept {
+  if (v == 0.0) return 0;
+  std::uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
+std::string resource_key(std::optional<EntityId> defid, const FaceColorKey& color,
+                         const FaceColorKey& back_color,
+                         const std::shared_ptr<RawMaterial>& inherited_material,
+                         ByteContentKeyer& byte_keyer) {
   std::string key = defid ? std::to_string(*defid) : "ROOT";
   key += '|';
   key += std::to_string(color[0]) + ',' + std::to_string(color[1]) + ',' +
          std::to_string(color[2]) + ',' + std::to_string(color[3]);
+  if (back_color != color) {
+    key += '/' + std::to_string(back_color[0]) + ',' + std::to_string(back_color[1]) + ',' +
+           std::to_string(back_color[2]) + ',' + std::to_string(back_color[3]);
+  }
+  if (inherited_material) {
+    key += '|';
+    key += inherited_material->name;
+    key += inherited_material->colorized ? ":1:" : ":0:";
+    key += std::to_string(inherited_material->colorize_type);
+    key += ':';
+    if (inherited_material->texture) {
+      const auto& tex = *inherited_material->texture;
+      if (tex.data && !tex.data->empty()) {
+        key += std::to_string(byte_keyer.key_for(*tex.data));
+      } else {
+        key += '-';
+      }
+      const double tile_w = tex.x_scale > 1e-9 ? tex.x_scale : 1.0;
+      const double tile_h = tex.y_scale > 1e-9 ? tex.y_scale : 1.0;
+      key += ':' + std::to_string(double_bits(tile_w)) + 'x' + std::to_string(double_bits(tile_h));
+    } else {
+      key += '-';
+    }
+  }
   return key;
 }
 
 }  // namespace
 
 InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
+  const auto style_colors = unpainted_style_colors(p, o.unpainted_faces);
   InstancedScene scene;
   emit_log(o, LogLevel::information,
            "Building instanced scene: " + std::to_string(p.definitions.size()) +
@@ -111,78 +177,142 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
   std::size_t instance_counter = 0;
   std::set<EntityId> active;
 
-  // Textures deduplicated by bytes, exactly as the baked path does.
-  std::map<std::string, std::size_t> texture_index_by_key;
-  auto texture_index_for =
-      [&](const std::shared_ptr<RawMaterial>& mat) -> std::optional<std::size_t> {
-    if (!mat || !mat->texture || !mat->texture->data || mat->texture->data->empty()) {
-      return std::nullopt;
-    }
-    const auto& data = *mat->texture->data;
-    auto mime_type = sniff_image_mime(data);
-    if (!mime_type) return std::nullopt;
-    std::ostringstream key_stream;
-    key_stream << data.size() << ':';
-    for (std::size_t i = 0; i < data.size() && i < 16; ++i) {
-      key_stream << std::hex << static_cast<int>(data[i]);
-    }
-    const auto key = key_stream.str();
-    auto found = texture_index_by_key.find(key);
-    if (found != texture_index_by_key.end()) return found->second;
-    const auto idx = scene.textures.size();
-    scene.textures.push_back(SceneTexture{data, *mime_type, mat->texture->filename});
-    texture_index_by_key.emplace(key, idx);
-    return idx;
-  };
+  // Textures deduplicated by full content, matching scene.cpp.
+  auto texture_index_for = make_texture_index_for(scene.textures, o);
 
   // Materials deduped globally (same key that groups faces, matching
   // scene.cpp's own reuse of GroupKey for both purposes).
   std::map<GroupKey, std::size_t> material_index_by_key;
 
   auto get_material_index = [&](const GroupKey& key) -> std::size_t {
-    auto found = material_index_by_key.find(key);
+    GroupKey mat_key = key;
+    mat_key.unpainted_back = false;
+    auto found = material_index_by_key.find(mat_key);
     if (found != material_index_by_key.end()) return found->second;
     const auto idx = scene.gltf_materials.size();
     GltfMaterial gm;
+    gm.name = key.material_name;
     gm.pbr_metallic_roughness.base_color_factor = {key.color[0] / 255., key.color[1] / 255.,
                                                    key.color[2] / 255., key.color[3] / 255.};
     gm.pbr_metallic_roughness.base_color_texture = key.texture_index;
     gm.double_sided = key.double_sided;
+    gm.colorized = key.colorized && key.texture_index.has_value();
+    gm.colorize_type = gm.colorized ? key.colorize_type : 0;
     scene.gltf_materials.push_back(gm);
-    material_index_by_key.emplace(key, idx);
+    material_index_by_key.emplace(mat_key, idx);
     return idx;
   };
 
   std::map<std::string, std::size_t> resource_index_by_key;
+  ByteContentKeyer byte_keyer;
 
-  // Identity of a mesh resource: (definition, effective fallback color) -
-  // the ONLY inputs that can change what build_local_face_groups produces
-  // for this definition, since (faithfully to the baked path this was
-  // extracted from - see face_groups.hpp's own docs) it resolves each
-  // face's material from the face's OWN material id only, never from an
-  // instance's painted material. Caching on the definition id alone would
-  // still be wrong: the same definition renders a different fallback
-  // color depending on the layer/paint context it's placed in, and
-  // merging those would silently repaint geometry.
+  // Identity of a mesh resource: (definition, effective fallback color,
+  // inherited material name/colorize/texture+tile) - every input that can
+  // change what build_local_face_groups produces for this definition.
+  std::map<std::optional<EntityId>, FaceLayerSummary> face_layer_cache;
+  auto get_face_layer_summary = [&](std::optional<EntityId> defid,
+                                    const GeometryBuilder& b) -> const FaceLayerSummary& {
+    auto it = face_layer_cache.find(defid);
+    if (it != face_layer_cache.end()) return it->second;
+    return face_layer_cache.emplace(defid, summarize_face_layers(p, b, o)).first->second;
+  };
+
+  std::map<std::string, std::optional<std::string>> curve_resource_id_by_key;
+  std::map<std::optional<EntityId>, PreparedDefCurves> prepared_curves_cache;
+  auto curve_resource_for_builder = [&](const GeometryBuilder& builder, const std::string& defname,
+                                        std::optional<EntityId> defid,
+                                        const std::string& layer) -> std::optional<std::string> {
+    if (!o.include_curve_sets) return std::nullopt;
+    const std::string effective_layer =
+        layer == "Layer0" ? get_face_layer_summary(defid, builder).uniform_layer.value_or(layer)
+                          : layer;
+    const std::string key =
+        (defid ? std::to_string(*defid) : std::string("ROOT")) + "|" + effective_layer;
+    auto hit = curve_resource_id_by_key.find(key);
+    if (hit != curve_resource_id_by_key.end()) return hit->second;
+
+    auto prep_it = prepared_curves_cache.find(defid);
+    if (prep_it == prepared_curves_cache.end()) {
+      prep_it = prepared_curves_cache.emplace(defid, prepare_def_curves(p, builder, o)).first;
+    }
+    const auto& prepared = prep_it->second;
+    if (prepared.runs.empty()) {
+      curve_resource_id_by_key.emplace(key, std::nullopt);
+      return std::nullopt;
+    }
+
+    std::vector<LocalCurve> local_curves;
+    local_curves.reserve(prepared.runs.size());
+    for (const auto& run : prepared.runs) {
+      std::vector<std::array<double, 3>> pts;
+      pts.reserve(run.local_verts.size());
+      for (const auto& v : run.local_verts) {
+        pts.push_back({round6(v[0] * kCurvesInchesToM), round6(v[2] * kCurvesInchesToM),
+                       round6(-v[1] * kCurvesInchesToM)});
+      }
+      LocalCurve lc;
+      lc.closed = run.closed;
+      lc.layer = run.explicit_layer.value_or(effective_layer);
+      lc.arc = solve_run_arc(builder, run.edge_ids, nullptr, pts, run.closed,
+                             &prepared.curve_edge_counts);
+      lc.points_m = std::move(pts);
+      local_curves.push_back(std::move(lc));
+    }
+    if (local_curves.empty()) {
+      curve_resource_id_by_key.emplace(key, std::nullopt);
+      return std::nullopt;
+    }
+
+    InstancedCurveResource resource;
+    resource.id = "curve_" + std::to_string(scene.curve_resources.size());
+    resource.definition_id = defid;
+    resource.definition_name = defname;
+    resource.curves = std::move(local_curves);
+    const std::string id = resource.id;
+    curve_resource_id_by_key.emplace(key, id);
+    scene.curve_resources.push_back(std::move(resource));
+    return id;
+  };
   std::function<std::optional<std::string>(const GeometryBuilder&, const std::string&,
-                                           std::optional<EntityId>, std::optional<FaceColorKey>,
-                                           const std::string&)>
+                                           std::optional<EntityId>,
+                                           const std::shared_ptr<RawMaterial>&, const std::string&)>
       mesh_resource_for_builder;
   mesh_resource_for_builder = [&](const GeometryBuilder& builder, const std::string& defname,
                                   std::optional<EntityId> defid,
-                                  std::optional<FaceColorKey> inherited,
+                                  const std::shared_ptr<RawMaterial>& inherited_material,
                                   const std::string& layer) -> std::optional<std::string> {
     if (builder.faces.empty()) return std::nullopt;
 
-    const auto fallback = inherited.value_or(default_color(p, layer));
-    const auto key = resource_key(defid, fallback);
+    FaceColorKey fallback{};
+    FaceColorKey fallback_back{};
+    bool use_face_tag_colors = false;
+    std::string key;
+    if (auto inherited_color = material_color(inherited_material)) {
+      fallback = fallback_back = *inherited_color;
+      key = resource_key(defid, fallback, fallback_back, inherited_material, byte_keyer);
+    } else if (style_colors) {
+      std::tie(fallback, fallback_back) = *style_colors;
+      key = resource_key(defid, fallback, fallback_back, inherited_material, byte_keyer);
+    } else {
+      const auto& summary = get_face_layer_summary(defid, builder);
+      const std::string color_layer = summary.uniform_layer.value_or(layer);
+      fallback = fallback_back = default_color(p, color_layer);
+      use_face_tag_colors = !inherited_material;
+      if (!inherited_material && !summary.has_untagged_face && !summary.uniform_layer) {
+        key = (defid ? std::to_string(*defid) : "ROOT") + std::string("|tags");
+      } else {
+        key = resource_key(defid, fallback, fallback_back, inherited_material, byte_keyer);
+      }
+    }
     auto hit = resource_index_by_key.find(key);
     if (hit != resource_index_by_key.end()) {
       return scene.mesh_resources[hit->second].id;
     }
 
     auto groups =
-        build_local_face_groups(p, builder, FaceGroupContext{texture_index_for, fallback});
+        build_local_face_groups(p, builder,
+                                FaceGroupContext{texture_index_for, fallback, fallback_back,
+                                                 inherited_material, use_face_tag_colors, o});
 
     std::vector<LocalPrimitive> primitives;
     for (auto& kv : groups) {
@@ -230,6 +360,8 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
       }
 
       prim.material_index = get_material_index(kv.first);
+      prim.unpainted_back = kv.first.unpainted_back;
+      prim.back_triangles = g.back_tris;
       primitives.push_back(std::move(prim));
     }
 
@@ -254,11 +386,11 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
   // path's metadata); the geometry itself never sees it.
   std::function<std::vector<InstancedNode>(const GeometryBuilder&, std::optional<EntityId>,
                                            const std::vector<double>&, const std::string&,
-                                           std::optional<FaceColorKey>)>
+                                           const std::shared_ptr<RawMaterial>&)>
       walk;
   walk = [&](const GeometryBuilder& builder, std::optional<EntityId> defid,
              const std::vector<double>& current_matrix, const std::string& parent_layer,
-             std::optional<FaceColorKey> inherited) {
+             const std::shared_ptr<RawMaterial>& inherited_material) {
     std::vector<InstancedNode> nodes;
     for (auto& i : builder.instances) {
       const auto new_matrix = multiply_matrices(current_matrix, i.matrix);
@@ -274,8 +406,8 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
         }
       }
 
-      auto inst_color = inherited;
-      if (auto color = material_color(find_material(p, i.material_id))) inst_color = color;
+      auto inst_material = find_material(p, i.material_id);
+      if (!inst_material) inst_material = inherited_material;
 
       // def_name is looked up before building the node, since the name-
       // resolution fallback chain below needs it - same order as Python's
@@ -331,6 +463,7 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
         if (omitted_from_scene(dict.first)) continue;
         node.attribute_dictionaries.emplace(dict.first, stringify_attr_dict(dict.second));
       }
+      node.hidden = i.hidden;
 
       if (i.ref_idx) {
         if (active.count(*i.ref_idx)) {
@@ -342,8 +475,14 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
           active.insert(*i.ref_idx);
           node.definition_name = d->second.name;
           node.mesh_resource_id = mesh_resource_for_builder(d->second.builder, d->second.name,
-                                                            *i.ref_idx, inst_color, l_name);
-          node.children = walk(d->second.builder, *i.ref_idx, new_matrix, l_name, inst_color);
+                                                            *i.ref_idx, inst_material, l_name);
+          node.children = walk(d->second.builder, *i.ref_idx, new_matrix, l_name, inst_material);
+          if (l_name == "Layer0" && node.children.empty()) {
+            const auto& child_summary = get_face_layer_summary(*i.ref_idx, d->second.builder);
+            if (child_summary.uniform_layer) node.layer = *child_summary.uniform_layer;
+          }
+          node.curve_resource_id =
+              curve_resource_for_builder(d->second.builder, d->second.name, *i.ref_idx, l_name);
           active.erase(*i.ref_idx);
         }
       }
@@ -356,22 +495,28 @@ InstancedScene build_instanced_scene_raw(RawParsed&& p, const ParseOptions& o) {
   };
 
   std::vector<double> identity{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
-  auto root_children = walk(p.root.builder, std::nullopt, identity, "Layer0", std::nullopt);
+  auto root_children = walk(p.root.builder, std::nullopt, identity, "Layer0", nullptr);
 
   // Loose geometry drawn straight into the model (not inside any
   // component/group) is kept, as the baked path keeps it: it becomes the
   // root node's own mesh resource.
   auto root_mesh_resource_id =
-      mesh_resource_for_builder(p.root.builder, "ROOT_MODEL", std::nullopt, std::nullopt, "Layer0");
+      mesh_resource_for_builder(p.root.builder, "ROOT_MODEL", std::nullopt, nullptr, "Layer0");
+  auto root_curve_resource_id =
+      curve_resource_for_builder(p.root.builder, "ROOT_MODEL", std::nullopt, "Layer0");
 
   scene.layer_hidden = p.layer_hidden;
+  scene.unread_root_entities = p.unread_root_entities;
+  scene.pages = build_pages(p);
 
   scene.scene_hierarchy = InstancedNode{};
   scene.scene_hierarchy.name = "ROOT";
   scene.scene_hierarchy.definition_name = "ROOT_MODEL";
   scene.scene_hierarchy.layer = "Layer0";
   scene.scene_hierarchy.matrix = kIdentityGltf;
+  scene.scene_hierarchy.hidden = false;
   scene.scene_hierarchy.mesh_resource_id = root_mesh_resource_id;
+  scene.scene_hierarchy.curve_resource_id = root_curve_resource_id;
   scene.scene_hierarchy.children = std::move(root_children);
 
   // Bounds of the scene AS PLACED: walk the tree, transform each

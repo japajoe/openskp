@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use common::{bytes, concat, f64s, tlv};
 use openskp::internal::{
-    collect_definitions, collect_geometry, parse_tlv_recursive, GeometryBuilder, RawDefinition,
+    build_model, collect_definitions, collect_geometry, parse_tlv_recursive, GeometryBuilder,
+    RawDefinition, RawParsed,
 };
-use openskp::{AttributeKind, ParsedAttrDictionaries, ParsedAttribute};
+use openskp::{AttributeKind, ParseOptions, ParsedAttrDictionaries, ParsedAttribute};
 
 fn geometry(b: &[u8]) -> GeometryBuilder {
     let mut builder = GeometryBuilder::default();
@@ -259,6 +260,21 @@ fn attribute_dictionaries_decode_length_and_float_as_distinct_tags_both_f64() {
     assert_eq!(price.to_string(), "120");
 }
 
+// `set_attribute(..., Time.at(1700000000))` in SketchUp 2025: A438 { AC38 u32 }.
+#[test]
+fn attribute_dictionaries_decode_time_value() {
+    let entries = concat(&[
+        &entry("time", &tlv("AC38", &1_700_000_000u32.to_le_bytes())),
+        &entry("late", &tlv("AC38", &u32::MAX.to_le_bytes())),
+        &entry("short", &tlv("AC38", &[1, 2, 3])),
+    ]);
+    let dicts = attribute_dicts_for(&named_dict("d", &entries));
+    assert_eq!(dicts["d"]["time"], ParsedAttribute::Time(1_700_000_000));
+    assert_eq!(dicts["d"]["late"], ParsedAttribute::Time(4_294_967_295));
+    assert_eq!(dicts["d"]["late"].to_string(), "4294967295");
+    assert_eq!(dicts["d"]["short"], ParsedAttribute::Null);
+}
+
 // SketchUp 2024 `set_attribute(..., true)` on a face or instance: A438 { AA38 01 }.
 #[test]
 fn attribute_dictionaries_decode_boolean_value() {
@@ -365,6 +381,42 @@ fn attribute_dictionaries_decode_nested_array() {
     assert_eq!(cords.array().len(), 2);
     assert_eq!(cords.array()[0].kind(), AttributeKind::Array);
     assert_eq!(cords.to_string(), "25.17,0.07,25.17,15.35");
+}
+
+#[test]
+fn attribute_dictionaries_keep_commas_for_leading_empty_array_elements() {
+    let leading_null = concat(&[&entry_value(&[]), &entry_value(&tlv("AD38", &bytes("x")))]);
+    let two_nulls = concat(&[&entry_value(&[]), &entry_value(&[])]);
+    let leading_empty_str = concat(&[
+        &entry_value(&tlv("AD38", &[])),
+        &entry_value(&tlv("AD38", &bytes("x"))),
+    ]);
+    let leading_empty_arr = concat(&[
+        &entry_value(&tlv("AE38", &[])),
+        &entry_value(&tlv("AD38", &bytes("x"))),
+    ]);
+    let middle_null = concat(&[
+        &entry_value(&tlv("A738", &1i32.to_le_bytes())),
+        &entry_value(&[]),
+        &entry_value(&tlv("AD38", &bytes("x"))),
+    ]);
+    let trailing_null = concat(&[&entry_value(&tlv("AD38", &bytes("x"))), &entry_value(&[])]);
+    let entries = concat(&[
+        &entry("leading_null", &tlv("AE38", &leading_null)),
+        &entry("two_nulls", &tlv("AE38", &two_nulls)),
+        &entry("leading_empty_str", &tlv("AE38", &leading_empty_str)),
+        &entry("leading_empty_arr", &tlv("AE38", &leading_empty_arr)),
+        &entry("middle_null", &tlv("AE38", &middle_null)),
+        &entry("trailing_null", &tlv("AE38", &trailing_null)),
+    ]);
+    let dicts = attribute_dicts_for(&named_dict("dynamic_attributes", &entries));
+    let props = openskp::stringify_attr_dict(&dicts["dynamic_attributes"]);
+    assert_eq!(props["leading_null"], ",x");
+    assert_eq!(props["two_nulls"], ",");
+    assert_eq!(props["leading_empty_str"], ",x");
+    assert_eq!(props["leading_empty_arr"], ",x");
+    assert_eq!(props["middle_null"], "1,,x");
+    assert_eq!(props["trailing_null"], "x,");
 }
 
 // A type tag this decoder doesn't know is left as Null rather than
@@ -484,4 +536,81 @@ fn oversized_entity_id_is_an_error() {
     let mut builder = GeometryBuilder::default();
     let nodes = parse_tlv_recursive(&bad, 0, bad.len()).unwrap();
     assert!(collect_geometry(&nodes, &mut builder).is_err());
+}
+
+#[test]
+fn vff_definition_and_instance_guids_use_canonical_uuid_order() {
+    let native = [
+        0xc5, 0xe9, 0x14, 0x16, 0x0b, 0x8c, 0x33, 0x40, 0x88, 0x81, 0xdd, 0xe6, 0x2e, 0x6e, 0x2d,
+        0x80,
+    ];
+    let canonical = "1614E9C58C0B40338881DDE62E6E2D80";
+    let def_bytes = tlv(
+        "7C15",
+        &concat(&[
+            &tlv("DE05", &[1]),
+            &tlv("7D15", &native),
+            &tlv("7E15", &bytes("Shelf")),
+        ]),
+    );
+    let mut raw = RawParsed::default();
+    let nodes = parse_tlv_recursive(&def_bytes, 0, def_bytes.len()).unwrap();
+    collect_definitions(&nodes, &mut raw.definitions).unwrap();
+    raw.root.builder = geometry(&tlv("6419", &tlv("6819", &native)));
+    assert_eq!(raw.definitions.len(), 1);
+    assert_eq!(raw.definitions[&1].guid, canonical);
+    assert_eq!(raw.root.builder.instances.len(), 1);
+    assert_eq!(raw.root.builder.instances[0].ref_guid, canonical);
+    assert!(raw.root.builder.instances[0].ref_idx.is_none());
+    let model = build_model(raw, &ParseOptions::default());
+    assert_eq!(model.root().instances[0].guid, model.definitions[&1].guid);
+}
+
+#[test]
+fn definition_dictionaries_keep_native_types_without_child_attributes() {
+    let values = concat(&[
+        &entry("flag", &tlv("AA38", &[1])),
+        &entry("count", &tlv("A738", &(-7i32).to_le_bytes())),
+        &entry("nothing", &[]),
+        &entry(
+            "values",
+            &tlv(
+                "AE38",
+                &concat(&[
+                    &entry_value(&tlv("A938", &f64s(&[2.5]))),
+                    &entry_value(&tlv("AD38", &bytes("abc"))),
+                ]),
+            ),
+        ),
+    ]);
+    let plugin_dict = named_dict("Plugin", &values);
+    let own = tlv("8813", &tlv("D007", &tlv("DC05", &plugin_dict)));
+    let child_dict = named_dict("Plugin", &entry("flag", &tlv("AA38", &[0])));
+    let child = tlv(
+        "6419",
+        &concat(&[&tlv("6719", &[2]), &tlv("D007", &tlv("DC05", &child_dict))]),
+    );
+    let raw_bytes = concat(&[
+        &tlv("7C15", &concat(&[&tlv("DE05", &[1]), &own, &child])),
+        &tlv("7C15", &concat(&[&tlv("DE05", &[2]), &child])),
+    ]);
+    let mut raw = RawParsed::default();
+    let nodes = parse_tlv_recursive(&raw_bytes, 0, raw_bytes.len()).unwrap();
+    collect_definitions(&nodes, &mut raw.definitions).unwrap();
+    assert_eq!(raw.definitions.len(), 2);
+    let model = build_model(raw, &ParseOptions::default());
+    let attrs = &model.definitions[&1].parsed_dictionaries["Plugin"];
+    assert_eq!(attrs["flag"], ParsedAttribute::Boolean(true));
+    assert_eq!(attrs["count"], ParsedAttribute::Integer(-7));
+    assert_eq!(attrs["nothing"], ParsedAttribute::Null);
+    let array = attrs["values"].array();
+    assert_eq!(array.len(), 2);
+    assert_eq!(array[0], ParsedAttribute::Float(2.5));
+    assert_eq!(array[1], ParsedAttribute::String("abc".into()));
+    assert!(model.definitions[&2].parsed_dictionaries.is_empty());
+    assert_eq!(model.definitions[&1].instances.len(), 1);
+    assert_eq!(
+        model.definitions[&1].instances[0].attribute_dictionaries["Plugin"]["flag"],
+        ParsedAttribute::Boolean(false)
+    );
 }

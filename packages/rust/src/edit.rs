@@ -1,11 +1,11 @@
 //! Load an existing legacy-format `.skp` file and rebuild it as a new, independent
 //! [`SkpBuilder`] (`edit.hpp` / `edit.cpp`, itself a port of Python's `openskp.edit`).
 //!
-//! [`create`](mod@crate::create) only ever builds a brand-new file by splicing new geometry into its
-//! own bundled blank scaffold - there is no way to append to or patch an arbitrary existing file's
-//! bytes in place, because real SketchUp itself doesn't do that either: it fully re-serializes the
-//! whole document on every save, so there is no stable "original bytes + appended bytes"
-//! structure to target for a file this project didn't create.
+//! [`create`](mod@crate::create) only ever builds a brand-new file starting from the empty classic
+//! v17 document built in code by `create::blank_document` - there is no way to append to or patch
+//! an arbitrary existing file's bytes in place, because real SketchUp itself doesn't do that
+//! either: it fully re-serializes the whole document on every save, so there is no stable
+//! "original bytes + appended bytes" structure to target for a file this project didn't create.
 //!
 //! This module takes the other viable approach instead: fully parse the existing file with this
 //! crate's own reader, then *replay* everything it understood back through the
@@ -69,12 +69,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::create::{
     create, AttributeDict, AttributeValue, ComponentDefinitionBuilder, DefinitionHandle,
-    DefinitionOptions, FaceOptions, GuideOptions, InstanceOptions, LayerOptions, Matrix3x3, Point3,
-    SkpBuilder, SkpWriteError, UvCorrespondence,
+    DefinitionOptions, DocumentOptions, FaceOptions, GuideOptions, InstanceOptions, LayerOptions,
+    Matrix3x3, Point3, SkpBuilder, SkpWriteError, UvCorrespondence,
 };
 use crate::errors::SkpParseError;
 use crate::internal::is_legacy;
-use crate::model::{CoEdge, Definition, EntityId, Face, Instance, SkpModel, Vec3};
+use crate::model::{
+    CoEdge, ConstructionLine, Definition, EntityId, Face, Instance, SkpModel, Vec3,
+};
 use crate::observability::ParseOptions;
 use crate::parser::parse_skp;
 
@@ -279,13 +281,26 @@ fn replay_materials(
                     tmp_path.display()
                 ))
             })?;
-            // applied_height: 1.0 - every textured face is replayed with an explicit
-            // front_uv/back_uv (see replay_uv), whose pins already bake in the SOURCE's real tile
-            // size via compute_face_uv - the material's own stored applied height must be a no-op
-            // divisor (1.0) or the read-side UV formula divides by it a second time. This happens
-            // to match add_texture_material's own default too, but is kept explicit since it's a
-            // hard requirement of this call site specifically, not just a safe default.
-            let result = builder.add_texture_material(&mat.name, &tmp_path, Some(1.0), None, None);
+            // The source's real applied size travels with the material, and the replayed pins -
+            // in tiles, from compute_face_uv - are scaled by it inside add_face, so the read-side
+            // division by the applied size lands back on the same UV.
+            let app_h = if texture.height != 0.0 {
+                texture.height
+            } else {
+                1.0
+            };
+            let app_w = if texture.width != 0.0 {
+                texture.width
+            } else {
+                1.0
+            };
+            let tex_opts = crate::create::TextureMaterialOptions {
+                applied_height: Some(app_h),
+                applied_width: Some(app_w),
+                filename: Some(texture.filename.clone()),
+                ..Default::default()
+            };
+            let result = builder.add_texture_material_with_options(&mat.name, &tmp_path, &tex_opts);
             let _ = std::fs::remove_file(&tmp_path);
             let slot = result?;
             if mat.colorized {
@@ -391,6 +406,27 @@ fn definition_order(model: &SkpModel) -> Result<Vec<EntityId>, SkpWriteError> {
     Ok(order)
 }
 
+fn is_replayable_construction_line(cl: &ConstructionLine) -> bool {
+    match (cl.start, cl.end) {
+        (Some(s), Some(e)) => {
+            let dx = e[0] - s[0];
+            let dy = e[1] - s[1];
+            let dz = e[2] - s[2];
+            let length = (dx * dx + dy * dy + dz * dz).sqrt();
+            length.is_finite() && length > 0.0
+        }
+        (None, None) => {
+            if cl.point.iter().any(|v| !v.is_finite()) {
+                return false;
+            }
+            let d = cl.direction;
+            let dlen = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            dlen.is_finite() && dlen > 0.0
+        }
+        _ => false,
+    }
+}
+
 fn definition_has_content(
     defn: &Definition,
     def_builders: &BTreeMap<EntityId, DefinitionHandle>,
@@ -411,7 +447,11 @@ fn definition_has_content(
     {
         return true;
     }
-    !defn.construction_points.is_empty() || !defn.construction_lines.is_empty()
+    !defn.construction_points.is_empty()
+        || defn
+            .construction_lines
+            .iter()
+            .any(is_replayable_construction_line)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -554,10 +594,8 @@ impl ReplayContext<'_> {
     }
 
     /// Explicit `front_uv`/`back_uv` for EVERY textured face, not just already-positioned ones -
-    /// `compute_face_uv` already computes the correct final UV for the untouched-projection case
-    /// too (`uv_transform` is unset) using the source's real tile size, so this reproduces a
-    /// default-projected face's true rendering exactly without needing the material's own applied
-    /// width/height to match (which, post-replay, is intentionally 1.0 - see replay_materials).
+    /// `compute_face_uv` computes final tile UVs for both positioned and untouched-projection
+    /// faces, which `add_face` scales back by the material's applied width and height.
     #[allow(clippy::too_many_arguments)] // the C++ signature
     fn replay_uv(
         &self,
@@ -820,6 +858,13 @@ impl ReplayContext<'_> {
 fn replay_model(model: &SkpModel) -> Result<OpenExistingResult, SkpWriteError> {
     let mut warnings = Vec::new();
     let mut builder = create();
+    // The model's own scale-grip mask; the other document options are not read back.
+    if model.root().no_scale_mask != 0 {
+        builder.set_document_options(&DocumentOptions {
+            no_scale_mask: model.root().no_scale_mask,
+            ..DocumentOptions::default()
+        })?;
+    }
 
     let material_slots = replay_materials(&mut builder, model, &mut warnings)?;
     let layer_slots = replay_layers(&mut builder, model)?;
@@ -850,7 +895,11 @@ fn replay_model(model: &SkpModel) -> Result<OpenExistingResult, SkpWriteError> {
             layer_slots: &layer_slots,
             def_builders: &def_builders,
         };
-        let mut db = builder.add_component_definition(&defn.name, &DefinitionOptions::default())?;
+        let options = DefinitionOptions {
+            no_scale_mask: defn.no_scale_mask,
+            ..DefinitionOptions::default()
+        };
+        let mut db = builder.add_component_definition(&defn.name, &options)?;
         ctx.replay_body(&mut db, defn, &mut warnings, &context);
         let handle = db.close()?;
         def_builders.insert(def_id, handle);

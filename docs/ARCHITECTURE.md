@@ -2,11 +2,14 @@
 
 ## Design principles
 
-1. **One reverse-engineered specification, five independent implementations.**
-   Python, TypeScript, .NET, Dart, and C++ each parse the same binary format
-   from scratch in their own idiomatic style — not bindings around a shared
-   native core. [BINARY_FORMAT.md](BINARY_FORMAT.md) is the one canonical
-   reference all five are checked against.
+1. **Reverse-engineered specifications, five independent implementations.**
+   Python, TypeScript, .NET, Dart, and C++ (plus an unpublished Rust port) each
+   parse the binary formats from scratch in their own idiomatic style — not
+   bindings around a shared native core. [BINARY_FORMAT.md](BINARY_FORMAT.md)
+   documents the **2021+ VFF/TLV container** (`model.dat`), while the **classic
+   pre-2021 MFC `CArchive` container** (parsed by every port's `legacy.*` reader
+   and emitted as a SketchUp 2017 scaffold by every port's `create.*` writer) is
+   documented in the `legacy.*` and `create.*` module docstrings.
 2. **Zero SketchUp SDK.** Pure implementations, no proprietary dependencies,
    no license required.
 3. **Two-tier API, split for memory, not just abstraction.** `parse()`
@@ -17,15 +20,15 @@
    the heavier work. See [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md#two-entry-points-parse-and-buildscene).
 4. **Streaming over materializing.** The whole file's TLV tree is never
    held in memory at once — see [Memory architecture](#memory-architecture)
-   below. This is the single most consequential architectural decision in
-   the codebase; real production files can have 100,000+ component
-   definitions, and the naive "parse everything into one tree, then walk
-   it" approach crashed outright on files in the hundreds-of-MB range.
+   below. Real production files can have 100,000+ component definitions
+   (verified in Python, .NET, and Dart; TypeScript still hits V8's
+   per-object heap ceiling on ~300 MB files — see
+   [#where-typescripts-fix-falls-short](#where-typescripts-fix-falls-short)).
 5. **Cross-validated, not just cross-implemented.** Every non-trivial
    feature (materials, styles, legacy MFC support, scene-baking,
    triangulation, memory behavior) is checked against real `.skp` files
-   and against the other three languages' output for the same file, not
-   just unit-tested against synthetic fixtures.
+   and against the other four published languages' output for the same
+   file, not just unit-tested against synthetic fixtures.
 
 ## Two container eras, one output shape
 
@@ -36,7 +39,7 @@ handles both:
 graph TD
     A[".skp file bytes"] --> B{"Header + byte\npattern detection"}
     B -->|"2021+, VFF/ZIP"| C["VFF container walker"]
-    B -->|"2013-2020, MFC CArchive"| D["Legacy walker"]
+    B -->|"4-2020, MFC CArchive"| D["Legacy walker"]
     C --> E["Shared raw-parse shape\n(defs, layers, materials, styles)"]
     D --> E
     E --> F["parse() -> SkpModel\n(light, no scene resolution)"]
@@ -56,8 +59,9 @@ locate the absolute slot base, since the pre-model region's classes are
 walked opaquely) and adapts its output to the *same* shape the VFF path
 produces, so everything downstream — `parse()`, `buildScene()`, error
 handling, observability — is identical regardless of which walker ran.
-See [DEVELOPER_GUIDE.md's legacy section](DEVELOPER_GUIDE.md#legacy-format-support-sketchup-20132020)
-for what's specific to this format.
+See [DEVELOPER_GUIDE.md's legacy section](DEVELOPER_GUIDE.md#legacy-format-support-sketchup-42020)
+for what's specific to this format, and [LANGUAGE_PARITY.md § 4](LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)
+for per-version reader support.
 
 ## Memory architecture
 
@@ -73,11 +77,15 @@ whole file's total node count.
 `FlatHeaders`) finds each **top-level** record's (offset, size) — O(sibling
 count), not O(total node count) — and `iter_top_level_lazy()` /
 `iterTopLevelLazy()` / `IterTopLevelLazy()` yields one top-level record's
-**fully-built** subtree at a time. The caller (the definitions/layers/
-materials collection loop) processes it and drops the reference before the
-next one is built, so it's eligible for garbage collection immediately.
-Peak memory is bounded by the size of the **single largest** top-level
-record — a huge component definition, say — not the file's total size.
+**fully-built** subtree at a time. In Python, TypeScript, and C++ (plus
+Rust), that pre-scan also unwraps the `F901 > 7017 > 7117` definition-list
+wrapper chain ([#264](https://github.com/iamahsanmehmood/openskp/issues/264)),
+so each `7C15` component definition is built and dropped individually; `.NET`
+and `Dart` currently unwrap `F401` top-level siblings only. Where definitions
+are streamed individually, peak **walk** memory is bounded by the single
+largest record rather than the file's total size (for TypeScript's final
+materialized `SkpModel` ceiling, see
+[#where-typescripts-fix-falls-short](#where-typescripts-fix-falls-short) below).
 
 ```mermaid
 graph LR
@@ -87,8 +95,7 @@ graph LR
     B --> E["... record N"]
 ```
 
-This one change is what every language's memory fix is built on — the
-per-tag extraction logic (every field, every tag's decoding) was **not
+The per-tag extraction logic (every field, every tag's decoding) was **not
 touched**; only the orchestration loop that decides how much of the tree
 exists in memory at once changed. It's also what makes progress reporting
 free: the flat header scan already knows the total record count, so
@@ -109,7 +116,7 @@ shared streaming-iteration change; see `packages/dotnet/OpenSkp/ChunkedBuffer.cs
 ### Where TypeScript's fix falls short
 
 The lazy top-level iteration bounds the **walk's** peak memory in
-TypeScript exactly like the other three languages. What it doesn't change
+TypeScript like the other four published languages. What it doesn't change
 is the size of the **final** `SkpModel` result: for a file with millions
 of vertices/edges/faces, that result is millions of small JS object
 literals, and V8's per-object overhead makes that final result
@@ -122,9 +129,11 @@ internal representation is tracked as follow-up work.
 ## Writer architecture
 
 All five languages can also write: create a new `.skp` file from nothing,
-or load and extend one that already exists. The writer only ever targets
-the **legacy MFC `CArchive`** container (never VFF) — the same format the
-legacy reader above decodes, just inverted.
+or load and extend one that already exists. The TypeScript, .NET, Dart and
+C++ writers only ever emit a **SketchUp 2017 (`{17.0.1}`) classic MFC
+`CArchive`** container — the same format the legacy reader above decodes,
+just inverted. Python additionally has an experimental VFF (2021+) writer,
+described below.
 
 Real SketchUp never patches a file in place; it fully re-serializes the
 whole document on every save. `create()` follows the same discipline in
@@ -145,6 +154,18 @@ slots — including widening to the format's 6-byte "big-tag" escape form
 if a shift crosses the 0x7FFE short-reference ceiling, and cascading that
 growth through any later fixed position in the same buffer.
 
+Python's `create_vff` module writes the modern VFF container. It does not
+synthesize SketchUp's scaffold: it parses a SketchUp-written template's
+`model.dat` record tree, appends new records to the model's own pools,
+allocates ids above the template's next-id counter, and repacks the archive
+(recomputing every ZIP CRC and the header integrity word). New records use
+the same TLV tags the reader documents in
+[BINARY_FORMAT.md § 7](BINARY_FORMAT.md#7-vff-writer-python-2021). The shared
+methods mirror `create()`'s names, argument order, defaults and errors, so
+one model-building function can target either writer. This first version
+covers faces, materials, tags, definitions, instances and groups; textures,
+curves, attributes, annotations and scenes are deferred to follow-up PRs.
+
 `open_existing()` takes the complementary approach for a file that
 already has real content: rather than trying to patch or append to an
 arbitrary existing file's own byte layout (which has no stable region to
@@ -156,9 +177,11 @@ producing a brand-new file with equivalent content that more geometry can
 still be added to before saving. This is the "full-parse-and-replay, not
 byte-patching" design each language's `edit.*` module follows.
 
-Ported to all five languages against the same feature set, each verified
-against the real SketchUp SDK and cross-checked against Python's own
-already-validated output — see
+Ported across all five published languages (plus Rust): Python and C++ are
+checked against SketchUp's C library, while TypeScript, .NET, and Dart are
+verified byte-for-byte against Python in CI (and Rust against C++) — see
+[LANGUAGE_PARITY.md § Writer validation](LANGUAGE_PARITY.md#writer-validation)
+for how each port is checked and where feature sets differ, and
 [Write capabilities](DEVELOPER_GUIDE.md#write-capabilities) in the
 Developer Guide for the full API and the per-language naming convention.
 
@@ -184,48 +207,48 @@ platform:
 | Geometry extraction | `_core.py` | `geometry.ts` | `Geometry.cs` | `geometry.dart` | `geometry.cpp` |
 | Public model | `model.py` | `model.ts` | `Model.cs` | `model.dart` | `model.cpp` |
 | Scene baking | `scene.py` | `model.ts` | `Scene.cs` | `scene.dart` | `scene.cpp` |
-| Exporters (GLB, OBJ, STL, PLY, DXF, IFC, JSON) | `export/` | `obj.ts`, `stl.ts`, `ply.ts`, `dxf.ts`, `ifc.ts` | `GlbExport.cs`, `ObjExport.cs`, `StlExport.cs`, `PlyExport.cs`, `DxfExport.cs`, `IfcExport.cs`, `JsonExport.cs` | `glb_export.dart`, `obj_export.dart`, `stl_export.dart`, `ply_export.dart`, `dxf_export.dart`, `ifc_export.dart`, `json_export.dart` | `glb_export.cpp`, `obj_export.cpp`, `stl_export.cpp`, `ply_export.cpp`, `dxf_export.cpp`, `ifc_export.cpp`, `json_export.cpp` |
+| Exporters (GLB, OBJ, STL, PLY, DXF, IFC, JSON) | `export/` | `index.ts`, `instanced-glb.ts`, `obj.ts`, `stl.ts`, `ply.ts`, `dxf.ts`, `ifc.ts` | `Glb.cs`, `InstancedGlb.cs`, `ObjExport.cs`, `StlExport.cs`, `PlyExport.cs`, `DxfExport.cs`, `IfcExport.cs`, `JsonExport.cs` | `glb.dart`, `instanced_glb.dart`, `obj_export.dart`, `stl_export.dart`, `ply_export.dart`, `dxf_export.dart`, `ifc_export.dart`, `json_export.dart` | `glb.cpp`, `instanced_glb.cpp`, `obj_export.cpp`, `stl_export.cpp`, `ply_export.cpp`, `dxf_export.cpp`, `ifc_export.cpp`, `json_export.cpp` |
 | Triangulation | `triangulator.py` | `triangulator.ts` | `Triangulator.cs` + `Earcut.cs` | `triangulator.dart` + `earcut.dart` | `triangulator.cpp` + `earcut.cpp` |
 | Transform math | `transforms.py` | `transforms.ts` | `Transforms.cs` | `transforms.dart` | `transforms.cpp` |
 | Errors / observability | `errors.py` / logging | `errors.ts` / `observability.ts` | `Errors.cs` / `Observability.cs` | `errors.dart` / `observability.dart` | `errors.cpp` / `observability.cpp` |
 | Public entry point | `model.py` | `index.ts` | `Parser.cs` | `parser.dart` | `parser.cpp` |
 | Writer (create new files) | `create.py` | `create.ts` | `Create.cs` | `create.dart` | `create.hpp` / `create.cpp` |
+| Writer (create VFF 2021+ files) | `create_vff.py` + `_vff_writer/` | — | — | — | — |
 | Writer (edit existing files) | `edit.py` | `edit.ts` | `Edit.cs` | `edit.dart` | `edit.hpp` / `edit.cpp` |
 | Writer (generate rebuild code) | `codegen.py` | `codegen.ts` | `Codegen.cs` | `codegen.dart` | `codegen.hpp` / `codegen.cpp` |
 
 Note Python has no dedicated `observability.py` — it's instrumented
 directly at each call site using the standard-library `logging` module,
-which needs no shared helper module the way the other three languages'
-callback-based approach does. See
+which needs no shared helper module the way the other four published
+languages' (and Rust's) callback-based approach does. See
 [OBSERVABILITY.md](OBSERVABILITY.md#per-language-mechanism) for why.
 
-### Triangulation: not the same algorithm everywhere (by design, now)
+### Triangulation: earcut across all ports (with Shapely retained in Python for overlapping holes)
 
 Python originally used `shapely` (a full computational-geometry library,
 Delaunay-style). TypeScript used [earcut](https://github.com/mapbox/earcut)
-(Mapbox's compact, dependency-free ear-clipping algorithm with hole
-support) from the start. When scene-baking was ported to .NET and Dart,
-the natural instinct was to treat `shapely`'s Delaunay approach as "the"
-reference — but reading TypeScript's actual `triangulator.ts` source
-revealed it uses earcut, not Delaunay. `earcut` was ported faithfully
-(same linked-list-node algorithm, function-by-function) to both C#
-(`Earcut.cs`) and Dart (`earcut.dart`) instead of attempting an
-independent Delaunay-equivalent — lower risk, and it's what TypeScript
-had already proven correct on real files. Python's `triangulator.py`
-still uses `shapely`; the two algorithms can legitimately produce
-different (but each individually valid) triangulations of the same
-polygon, which is expected and fine — the *rendered result* is
-equivalent, not the internal triangle split.
+(Mapbox's compact ear-clipping algorithm with hole support) from the start.
+When scene-baking was ported to .NET, Dart, C++, and Rust, `earcut` was ported
+faithfully (`Earcut.cs`, `earcut.dart`, `earcut.cpp`, `earcut.rs`), and Python's own scene
+builder (`_core.py`) likewise switched to `mapbox_earcut` (with a fan fast-path
+for convex polygons and `shapely.ops.unary_union` retained to merge
+overlapping or touching holes before ear-clipping; only the standalone
+`triangulator.py` helper still calls `shapely.ops.triangulate`). Where
+`shapely` and `earcut` are compared, the two algorithms can legitimately
+produce different (but each individually valid) triangulations of the same
+polygon — the *rendered result* is equivalent, not the internal triangle split.
 
 ## Cross-platform dependency map
 
-| Component | Python | TypeScript | .NET | Dart | C++ |
-|---|---|---|---|---|---|
-| ZIP/VFF extraction | `zipfile` | `fflate` | `System.IO.Compression` | `archive` | private miniz 3.1.2 |
-| XML parsing | `ElementTree` | manual/DOM | `System.Xml` | `xml` | focused scanner |
-| Triangulation | `shapely` | `earcut` | ported earcut | ported earcut | native C++ |
-| Matrix math | `numpy` | native | native | native | native |
-| GLB/OBJ/STL/PLY/DXF/IFC/JSON export | all (native / `trimesh`) | all (native) | all (native) | all (native) | all (native + private TinyGLTF 2.9.7) |
+| Component | Python | TypeScript | .NET | Dart | C++ | Rust *(git)* |
+|---|---|---|---|---|---|---|
+| ZIP / DEFLATE | `zipfile` / `zlib` | `fflate` (`^0.8.0`) | `System.IO.Compression` | `archive` (`^4.0.9`) | private `miniz` 3.1.2 | in-tree `inflate.rs` / `deflate.rs` / `zip.rs` (`std` only) |
+| XML parsing | `defusedxml` (`>=0.7.1`) | manual / DOM | `System.Xml` | `xml` (`^7.0.1`) | focused scanner | focused scanner |
+| Triangulation | `mapbox_earcut` (`>=1.0`; `shapely >=1.8` for overlapping holes & `triangulator.py`) | `earcut` (`^3.1.0`) | ported earcut | ported earcut | ported earcut | ported earcut |
+| Matrix math, hashing & annotations | `numpy` (`>=2.2.6`) + `hashlib` | native | native + `System.Security.Cryptography` | native + `crypto` (`^3.0.3`), `meta` (`^1.9.0`) | native | native (`std` only) |
+| GLB/OBJ/STL/PLY/DXF/IFC/JSON export | native + `trimesh` (`>=3.0`) | all native | all native | all native | native + private `TinyGLTF` 2.9.7 | all native |
+| GLB colorized texture baking | optional `pillow` (`>=12.3.0`, `openskp[textures]`) | built-in PNG (`fflate`); optional `imageCodec` for JPEG | built-in PNG (BCL); optional `ISkpImageCodec` for JPEG | built-in PNG (`archive`); optional `SkpImageCodec` for JPEG | private `stb_image` / `stb_image_write` (from `TinyGLTF` 2.9.7) | built-in PNG (`inflate`/`deflate`); optional `ImageCodec` for JPEG |
+| Fragments (`.frag`) serialization | optional `flatbuffers` (`>=24.0`, `openskp[fragments]`) | `flatbuffers` (`^25.9.23`) | `Google.FlatBuffers` (`25.2.10`, in `OpenSkp.Fragments`) | `flat_buffers` (`^25.9.23`, in `openskp_fragments`) | private `FlatBuffers` 25.12.19 headers | in-tree `flatbuffers.rs` (`std` only) |
 
 ## Testing philosophy
 
@@ -234,7 +257,12 @@ fixture (not just synthetic byte sequences) checked in under
 `tests/fixtures/` (or the language's equivalent), with assertions on exact
 face/edge/vertex counts, specific vertex coordinates, material names, and
 bounding boxes — cross-validated against the other languages' output for
-the *same file*. Beyond the checked-in small fixtures, larger real
+the *same file*. In CI, `.github/workflows/ci-writer-parity.yml` diffs writer
+output byte-for-byte across languages, `.github/workflows/ci-cpp.yml` runs the
+C++ test suite under AddressSanitizer and UndefinedBehaviorSanitizer, and
+`.github/workflows/ci-fuzz.yml` mutates the checked-in fixtures (bit flips,
+truncations, insertions, deep nesting) across all six readers under per-file
+time and memory limits. Beyond the checked-in small fixtures, larger real
 production files (tens to hundreds of MB, sourced from actual SketchUp/BIM
 workflows) are used for memory and performance verification but are not
 committed to the repository.

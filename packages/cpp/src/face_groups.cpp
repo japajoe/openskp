@@ -1,8 +1,12 @@
 #include "face_groups.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <sstream>
+#include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace openskp {
@@ -114,6 +118,60 @@ FaceColorKey default_color(const RawParsed& parsed, const std::string& layer) {
   return {color[0], color[1], color[2], 255};
 }
 
+std::optional<std::string> face_layer_name(const RawParsed& parsed, const RawFace& f,
+                                           const ParseOptions& options) {
+  if (!f.layer.empty() && f.layer != "0") {
+    try {
+      const auto id = std::stoll(f.layer);
+      if (id != 0) {
+        auto li = parsed.layer_id_to_name.find(id);
+        if (li != parsed.layer_id_to_name.end() && !li->second.empty() && li->second != "Layer0") {
+          return li->second;
+        }
+      }
+    } catch (...) {
+      emit_log(options, LogLevel::debug,
+               "Failed to resolve face layer id '" + f.layer + "' to a name");
+    }
+  }
+  return std::nullopt;
+}
+
+FaceLayerSummary summarize_face_layers(const RawParsed& parsed, const GeometryBuilder& b,
+                                       const ParseOptions& options) {
+  FaceLayerSummary out;
+  if (b.faces.empty()) return out;
+  bool all_same = true;
+  std::optional<std::string> common_name;
+  for (const auto& [fid, f] : b.faces) {
+    const auto fname = face_layer_name(parsed, f, options);
+    if (fname) {
+      if (!common_name) {
+        common_name = *fname;
+      } else if (*common_name != *fname) {
+        all_same = false;
+      }
+    } else {
+      all_same = false;
+      out.has_untagged_face = true;
+    }
+  }
+  if (all_same) out.uniform_layer = common_name;
+  return out;
+}
+
+std::optional<std::pair<FaceColorKey, FaceColorKey>> unpainted_style_colors(
+    const RawParsed& parsed, const std::string& unpainted_faces) {
+  if (unpainted_faces != "style" && unpainted_faces != "tag") {
+    throw std::invalid_argument("unpainted_faces must be \"style\" or \"tag\", not \"" +
+                                unpainted_faces + "\"");
+  }
+  if (unpainted_faces != "style" || !parsed.face_colors) return std::nullopt;
+  const auto& [front, back] = *parsed.face_colors;
+  return std::pair<FaceColorKey, FaceColorKey>{{front[0], front[1], front[2], 255},
+                                               {back[0], back[1], back[2], 255}};
+}
+
 // Identifies an image's MIME type from its magic bytes. Returns nullopt
 // for anything glTF cannot carry (glTF only allows PNG and JPEG).
 std::optional<std::string> sniff_image_mime(const ByteBuffer& data) {
@@ -127,9 +185,179 @@ std::optional<std::string> sniff_image_mime(const ByteBuffer& data) {
   return std::nullopt;
 }
 
+namespace {
+
+bool ascii_at(const ByteBuffer& data, std::size_t offset, const char* text) {
+  const std::size_t len = std::strlen(text);
+  if (offset + len > data.size()) return false;
+  return std::memcmp(data.data() + offset, text, len) == 0;
+}
+
+std::string basename_of(const std::string& filename) {
+  const auto pos = filename.find_last_of("/\\");
+  return pos == std::string::npos ? filename : filename.substr(pos + 1);
+}
+
+std::string describe_image_format(const ByteBuffer& data, const std::string& filename = {}) {
+  if (data.size() >= 4 &&
+      ((data[0] == 0x49 && data[1] == 0x49 && data[2] == 0x2a && data[3] == 0x00) ||
+       (data[0] == 0x4d && data[1] == 0x4d && data[2] == 0x00 && data[3] == 0x2a))) {
+    return "TIFF";
+  }
+  if (ascii_at(data, 0, "BM")) return "BMP";
+  if (ascii_at(data, 0, "GIF87a") || ascii_at(data, 0, "GIF89a")) return "GIF";
+  if (ascii_at(data, 0, "RIFF") && ascii_at(data, 8, "WEBP")) return "WebP";
+  if (ascii_at(data, 0, "8BPS")) return "PSD";
+  if (ascii_at(data, 0, "DDS ")) return "DDS";
+  if (data.size() >= 8 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x00 &&
+      data[3] == 0x0c && ascii_at(data, 4, "jP  ")) {
+    return "JPEG 2000";
+  }
+  const std::size_t tail_start = data.size() > 26 ? data.size() - 26 : 0;
+  for (std::size_t i = tail_start; i + 16 <= data.size(); ++i) {
+    if (ascii_at(data, i, "TRUEVISION-XFILE")) return "TGA";
+  }
+  const auto base = basename_of(filename);
+  const auto dot = base.rfind('.');
+  if (dot != std::string::npos) {
+    auto ext = base.substr(dot + 1);
+    if (!ext.empty() && ext.size() <= 5) {
+      for (auto& ch : ext) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      }
+      return ext;
+    }
+  }
+  return "an unrecognized format";
+}
+
+}  // namespace
+
+std::optional<std::string> original_image_mime(const ByteBuffer& data) {
+  const auto fmt = describe_image_format(data);
+  if (fmt == "TIFF") return "image/tiff";
+  if (fmt == "GIF") return "image/gif";
+  if (fmt == "BMP") return "image/bmp";
+  if (fmt == "TGA") return "image/x-tga";
+  if (fmt == "WebP") return "image/webp";
+  if (fmt == "PSD") return "image/vnd.adobe.photoshop";
+  if (fmt == "DDS") return "image/vnd.ms-dds";
+  if (fmt == "JPEG 2000") return "image/jp2";
+  return std::nullopt;
+}
+
+void warn_skipped_texture(const ParseOptions& options,
+                          std::set<std::pair<std::string, std::string>>& warned,
+                          const std::shared_ptr<RawMaterial>& material) {
+  if (!material || !material->texture || !material->texture->data) return;
+  const auto& data = *material->texture->data;
+  const auto& filename = material->texture->filename;
+  const auto fmt = describe_image_format(data, filename);
+  if (!warned.emplace(material->name, fmt).second) return;
+  const auto base = basename_of(filename);
+  const bool keepable = original_image_mime(data).has_value();
+  std::string msg = "Texture of material '";
+  msg += material->name.empty() ? "(unnamed)" : material->name;
+  msg += "'";
+  if (!base.empty()) msg += " (" + base + ")";
+  msg += " is " + fmt +
+         ", which a scene cannot carry (only PNG and JPEG): the material is built without its "
+         "texture";
+  if (keepable) {
+    msg += " (pass original_textures = true to keep it in its own format)";
+  }
+  emit_log(options, LogLevel::warning, msg);
+}
+
+namespace {
+
+std::uint64_t fnv1a64(const ByteBuffer& data) noexcept {
+  std::uint64_t h = 14695981039346656037ull;
+  for (const auto b : data) {
+    h ^= static_cast<std::uint64_t>(b);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+struct TextureDeduper {
+  std::unordered_map<const ByteBuffer*, std::size_t> by_ptr;
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> buckets;
+  std::vector<std::shared_ptr<RawMaterial>> kept_refs;
+  std::set<std::pair<std::string, std::string>> skipped;
+};
+
+}  // namespace
+
+std::function<std::optional<std::size_t>(const std::shared_ptr<RawMaterial>&)>
+make_texture_index_for(std::vector<SceneTexture>& textures, const ParseOptions& options) {
+  auto state = std::make_shared<TextureDeduper>();
+  return [&textures, &options,
+          state](const std::shared_ptr<RawMaterial>& mat) -> std::optional<std::size_t> {
+    if (!mat || !mat->texture || !mat->texture->data || mat->texture->data->empty()) {
+      return std::nullopt;
+    }
+    const auto* ptr = &*mat->texture->data;
+    if (const auto hit = state->by_ptr.find(ptr); hit != state->by_ptr.end()) {
+      return hit->second;
+    }
+    const auto& data = *ptr;
+    auto mime_type = sniff_image_mime(data);
+    if (!mime_type && options.original_textures) mime_type = original_image_mime(data);
+    if (!mime_type) {
+      warn_skipped_texture(options, state->skipped, mat);
+      return std::nullopt;
+    }
+    const auto hash = fnv1a64(data);
+    auto& bucket = state->buckets[hash];
+    for (const auto cand : bucket) {
+      if (textures[cand].data == data) {
+        state->kept_refs.push_back(mat);
+        state->by_ptr.emplace(ptr, cand);
+        return cand;
+      }
+    }
+    const auto idx = textures.size();
+    textures.push_back(SceneTexture{data, *mime_type, mat->texture->filename});
+    bucket.push_back(idx);
+    state->kept_refs.push_back(mat);
+    state->by_ptr.emplace(ptr, idx);
+    return idx;
+  };
+}
+
+FilteredGltfTextures filter_gltf_textures(
+    const std::vector<SceneTexture>& raw_textures, bool embed,
+    const std::function<void(LogLevel, std::string_view)>& log) {
+  FilteredGltfTextures out;
+  if (!embed || raw_textures.empty()) return out;
+  out.remap.resize(raw_textures.size());
+  std::set<std::pair<std::string, std::string>> warned;
+  for (std::size_t i = 0; i < raw_textures.size(); ++i) {
+    const auto& tex = raw_textures[i];
+    if (tex.mime_type == "image/png" || tex.mime_type == "image/jpeg") {
+      out.remap[i] = static_cast<int>(out.textures.size());
+      out.textures.push_back(&tex);
+    } else {
+      out.remap[i] = std::nullopt;
+      const auto base = basename_of(tex.filename);
+      const auto fmt = describe_image_format(tex.data, tex.filename);
+      if (warned.emplace(base, fmt).second && log) {
+        std::string msg = "Texture";
+        if (!base.empty()) msg += " '" + base + "'";
+        msg += " is " + fmt +
+               ", which glTF 2.0 cannot carry (only PNG and JPEG): leaving it out of the GLB";
+        log(LogLevel::warning, msg);
+      }
+    }
+  }
+  return out;
+}
+
 std::map<GroupKey, Group> build_local_face_groups(const RawParsed& parsed, const GeometryBuilder& b,
                                                   const FaceGroupContext& ctx) {
   std::map<GroupKey, Group> groups;
+  const auto fallback_back = ctx.fallback_back_color.value_or(ctx.fallback_color);
 
   // Built once per definition, not per face: rebuilding it inside the loop
   // makes the whole pass O(faces x vertices).
@@ -138,10 +366,19 @@ std::map<GroupKey, Group> build_local_face_groups(const RawParsed& parsed, const
 
   for (auto& fv : b.faces) {
     auto& f = fv.second;
-    const auto front_mat = find_material(parsed, f.material_id);
-    const auto back_mat = find_material(parsed, f.back_material_id);
-    const auto front = material_color(front_mat).value_or(ctx.fallback_color);
-    const auto back = material_color(back_mat).value_or(ctx.fallback_color);
+    auto front_mat = find_material(parsed, f.material_id);
+    if (!front_mat) front_mat = ctx.fallback_material;
+    auto back_mat = find_material(parsed, f.back_material_id);
+    if (!back_mat) back_mat = ctx.fallback_material;
+    std::optional<FaceColorKey> face_fallback;
+    if (ctx.use_face_tag_colors && (!front_mat || !back_mat)) {
+      if (const auto fname = face_layer_name(parsed, f, ctx.options)) {
+        face_fallback = default_color(parsed, *fname);
+      }
+    }
+    const auto front =
+        material_color(front_mat).value_or(face_fallback.value_or(ctx.fallback_color));
+    const auto back = material_color(back_mat).value_or(face_fallback.value_or(fallback_back));
 
     std::vector<std::vector<EntityId>> loops;
     for (auto& l : f.loops) {
@@ -180,17 +417,35 @@ std::map<GroupKey, Group> build_local_face_groups(const RawParsed& parsed, const
           for (int axis = 0; axis < 3; ++axis)
             normal[axis] += reverse ? -f.normal[axis] : f.normal[axis];
         }
+        if (reverse) {
+          group.back_tris.push_back(static_cast<std::uint32_t>(group.tris.size()));
+        }
         group.tris.push_back(indices);
       }
     };
-    if (front == back) {
+    const bool same_side = (!front_mat && !back_mat) ? (front == back) : (front_mat == back_mat);
+    if (same_side) {
       const auto [tw, th] = tile_size(front_mat);
-      add_side({front, true, ctx.texture_index_for(front_mat)}, false, f.uv_transform, tw, th);
+      const auto tex = ctx.texture_index_for(front_mat);
+      const bool col = front_mat && tex.has_value() && front_mat->colorized;
+      const int ctype = col ? front_mat->colorize_type : 0;
+      add_side({front, true, tex, false, col, ctype, front_mat ? front_mat->name : std::string{}},
+               false, f.uv_transform, tw, th);
     } else {
       const auto [ftw, fth] = tile_size(front_mat);
-      add_side({front, false, ctx.texture_index_for(front_mat)}, false, f.uv_transform, ftw, fth);
+      const auto ftex = ctx.texture_index_for(front_mat);
+      const bool fcol = front_mat && ftex.has_value() && front_mat->colorized;
+      const int fctype = fcol ? front_mat->colorize_type : 0;
+      add_side(
+          {front, false, ftex, false, fcol, fctype, front_mat ? front_mat->name : std::string{}},
+          false, f.uv_transform, ftw, fth);
       const auto [btw, bth] = tile_size(back_mat);
-      add_side({back, false, ctx.texture_index_for(back_mat)}, true, f.uv_transform_back, btw, bth);
+      const auto btex = ctx.texture_index_for(back_mat);
+      const bool bcol = back_mat && btex.has_value() && back_mat->colorized;
+      const int bctype = bcol ? back_mat->colorize_type : 0;
+      add_side({back, false, btex, !front_mat && !back_mat, bcol, bctype,
+                back_mat ? back_mat->name : std::string{}},
+               true, f.uv_transform_back, btw, bth);
     }
   }
 

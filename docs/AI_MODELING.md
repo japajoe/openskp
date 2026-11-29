@@ -17,8 +17,10 @@ slot numbering. It just calls a generic, documented API
 (`add_face`/`add_material`/`add_component_definition`/`add_instance`,
 the same shape in every language — see
 [Write capabilities](DEVELOPER_GUIDE.md#write-capabilities)) and the
-writer handles the rest, with every feature independently validated
-against the real SketchUp SDK.
+writer handles the rest — validated against SketchUp's C library in Python
+(and C++ via `check_native_skp.py`), with TypeScript, .NET, and Dart
+checked byte-for-byte against Python in CI (see
+[Writer validation](LANGUAGE_PARITY.md#writer-validation)).
 
 No object-specific helper library is involved on purpose — no
 `add_chair()` or `add_staircase()`. A raw, generic API is more work
@@ -125,7 +127,7 @@ Point your AI coding agent at:
   narrow, deliberate exception to "no object-specific helpers" — it's a
   geometric primitive (a lathe), not a domain-specific one (`add_chair`
   is still out of scope) — contributed as a CC0 gift by
-  [IngeTrazo](https://github.com/iamahsanmehmood) after the same pattern
+  [IngeTrazo](https://ingetrazo.com/) after the same pattern
   showed up repeatedly in their own AI Assistant's generated code.
 
 The workflow that produced every showcase model above: describe the
@@ -153,7 +155,7 @@ project rather than in this repo:
   a `.skp` file" is that the agent has no way to *see* what it built
   without a human opening SketchUp — closing that loop needs an actual
   3D viewport, which is out of scope for a library that only reads and
-  writes files. [IngeTrazo](https://github.com/iamahsanmehmood), a
+  writes files. [IngeTrazo](https://ingetrazo.com/), a
   desktop `.skp` editor built on this project's reader and writer, has
   shipped exactly this: an in-app AI Assistant that runs an agent's
   recipe against the live scene, screenshots the viewport, and feeds the

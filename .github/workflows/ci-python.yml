@@ -19,6 +19,7 @@ jobs:
           filters: |
             python:
               - 'packages/python/**'
+              - '.github/workflows/ci-python.yml'
 
   test:
     needs: changes
@@ -27,7 +28,11 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ['3.10', '3.11', '3.12']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        # macOS runners are few and shared by every open pull request, so a
+        # pull request tests one Python version there (Linux and Windows still
+        # test all five). A push to main tests all of them on macOS too.
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-latest","python-version":"3.10"},{"os":"macos-latest","python-version":"3.11"},{"os":"macos-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.14"}]' || '[]') }}
 
     steps:
       - uses: actions/checkout@v7

@@ -234,6 +234,11 @@ std::string to_cpp_code(const SkpModel& model) {
   }
   push("ByteBuffer build() {");
   push("  auto builder = create();");
+  if (model.root().no_scale_mask != 0) {
+    push("  openskp::DocumentOptions document;");
+    push("  document.no_scale_mask = " + std::to_string(model.root().no_scale_mask) + "u;");
+    push("  builder->set_document_options(document);");
+  }
   push("");
   push("  // --- Materials (" + std::to_string(model.materials.size()) + ") ---");
   {
@@ -269,11 +274,15 @@ std::string to_cpp_code(const SkpModel& model) {
              cpp_string(suffix) + ");");
         double app_h = (mat.texture && mat.texture->height > 1e-9) ? mat.texture->height : 1.0;
         double app_w = (mat.texture && mat.texture->width > 1e-9) ? mat.texture->width : 1.0;
+        std::string stored_name = mat.texture ? mat.texture->filename : std::string();
         std::ostringstream extra_args_ss;
         extra_args_ss << ", " << round4(app_h) << ", " << round4(app_w);
         if (mat.transparency < 1.0 - 1e-6) {
           extra_args_ss << ", " << round4(mat.transparency);
+        } else {
+          extra_args_ss << ", std::nullopt";
         }
+        extra_args_ss << ", " << cpp_string(stored_name);
         push("    " + var_name + " = builder->add_texture_material(" + cpp_string(mat.name) +
              ", tex_path_" + std::to_string(i) + extra_args_ss.str() + ");");
         push("    std::remove(tex_path_" + std::to_string(i) + ".c_str());");
@@ -483,8 +492,13 @@ std::string to_cpp_code(const SkpModel& model) {
     push("");
     push("  // " + defn.name + " - " + std::to_string(defn.faces.size()) + " faces, " +
          std::to_string(defn.instances.size()) + " nested instances");
+    if (defn.no_scale_mask != 0) {
+      push("  openskp::DefinitionOptions " + var_name + "_options;");
+      push("  " + var_name + "_options.no_scale_mask = " + std::to_string(defn.no_scale_mask) +
+           "u;");
+    }
     push("  auto& " + var_name + " = builder->add_component_definition(" + cpp_string(def_name) +
-         ");");
+         (defn.no_scale_mask != 0 ? ", " + var_name + "_options" : "") + ");");
     emit_faces(defn, var_name, ".", "  ");
     for (const auto& inst : defn.instances) {
       if (!inst.ref_idx) continue;

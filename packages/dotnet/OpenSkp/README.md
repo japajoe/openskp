@@ -9,6 +9,10 @@ Parse, write, and convert `.skp` files without SketchUp. No SDK. No license. Jus
 
 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer](https://iamahsanmehmood.github.io/openskp/) · 📖 [Docs](https://iamahsanmehmood.github.io/openskp/docs/) · [Changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md)
 
+![A house model read from a .skp file, turning around](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
+
+Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions). If OpenSKP is useful to you, a [star on GitHub](https://github.com/iamahsanmehmood/openskp) helps others find it.
+
 > [!IMPORTANT]
 > This project was built by reverse engineering a proprietary binary format. It is not affiliated with or endorsed by Trimble Inc. or SketchUp.
 
@@ -16,10 +20,10 @@ Parse, write, and convert `.skp` files without SketchUp. No SDK. No license. Jus
 
 ## 🌟 What is OpenSKP?
 
-OpenSKP is the first and only open-source, cross-platform parser for
+OpenSKP is an open-source, cross-platform parser for
 SketchUp binary files — reverse-engineered from both the modern **VFF
 container** (SketchUp 2021+) and the classic **MFC `CArchive`** container
-(SketchUp 2013–2020). It gives .NET developers (desktop, cloud, and
+(SketchUp 4–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives .NET developers (desktop, cloud, and
 mobile) full programmatic access to geometry, materials, components,
 layers, and metadata, with no SketchUp installation and no proprietary SDK
 required. The same parser and export API also ship as first-class packages
@@ -28,16 +32,17 @@ for Python, TypeScript, Dart, and C++ — see the
 cross-language picture.
 
 This package can also *write* new `.skp` files from scratch, and edit
-existing ones, validated feature-by-feature against the real SketchUp
-SDK (see [Writing](#-writing) below).
+existing ones, checked byte-for-byte in CI against the SDK-validated
+Python writer (see [Writing](#-writing) below and
+[Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)).
 
 ## ✨ Features
 
 - **Full-fidelity parsing** — vertices, edges, faces, normals, UV
   coordinates, nested component hierarchies, layers/tags, materials,
   textures, styles, and dynamic-component attributes.
-- **Both SketchUp file generations** — modern VFF (2021+) and legacy MFC
-  (2013–2020) containers, transparently, behind one `SkpFile.Open()` call.
+- **Both SketchUp file generations** — modern VFF (2021+) and classic MFC
+  (SketchUp 4–2020) containers, transparently, behind one `SkpFile.Open()` call.
 - **Scene baking** — an opt-in `SkpFile.BuildScene()` pass resolves the
   full placed scene graph to world-space, triangulated, export-ready
   geometry.
@@ -58,8 +63,10 @@ SDK (see [Writing](#-writing) below).
   materials (solid + PNG/JPEG textures), layers, nested component
   definitions and groups, instance rotation/visibility, and custom
   attribute dictionaries — or load and extend an existing file with
-  `SkpEdit.OpenExisting()`. No SDK involved; every feature validated
-  against the real SketchUp SDK. See [Writing](#-writing) below.
+  `SkpEdit.OpenExisting()`. No SDK at runtime; checked byte-for-byte in CI
+  against the SDK-validated Python writer (see
+  [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)
+  and [Writing](#-writing) below).
 
 ### 🌐 [Try the Live Web Viewer (Drag-and-Drop)](https://iamahsanmehmood.github.io/openskp/)
 
@@ -110,7 +117,7 @@ class Program
         Console.WriteLine("Materials:");
         foreach (var material in model.Materials)
         {
-            Console.WriteLine($"- {material.Name} (Transparency: {material.Transparency})");
+            Console.WriteLine($"- {material.Name} (Opacity: {material.Transparency})");
         }
 
         // Walk component definitions and their geometry
@@ -135,13 +142,57 @@ class Program
 }
 ```
 
+STL contains only the front winding of each SketchUp face, including faces
+painted differently on each side; STL does not carry colour. GLB and the
+colour-capable OBJ, PLY, DXF, IFC and Fragments exports retain separately
+painted sides.
+
+### 2. Colorized Textures in GLB
+
+When `Textures = true` is passed to `GlbExport.ToGlb` / `ExportGlb` or
+`InstancedGlbExport.ToInstancedGlb` / `ExportInstancedGlb`, colorized PNG
+textures are baked natively with zero external dependencies (matching
+SketchUp's own shift and tint modes within 1/255). To also bake colorized JPEG
+textures, pass an optional `ISkpImageCodec` — for example using
+[`StbImageSharp`](https://www.nuget.org/packages/StbImageSharp) and
+[`StbImageWriteSharp`](https://www.nuget.org/packages/StbImageWriteSharp)
+(neither is a dependency of `OpenSkp`):
+
+```csharp
+using System.IO;
+using OpenSkp;
+
+sealed class StbJpegCodec : ISkpImageCodec
+{
+    public (int Width, int Height, byte[] Rgba)? Decode(byte[] data, string mimeType)
+    {
+        var img = StbImageSharp.ImageResult.FromMemory(
+            data, StbImageSharp.ColorComponents.RedGreenBlueAlpha);
+        return (img.Width, img.Height, img.Data);
+    }
+
+    public byte[] Encode(byte[] rgba, int width, int height, string mimeType, int quality = 95)
+    {
+        using var ms = new MemoryStream();
+        new StbImageWriteSharp.ImageWriter().WriteJpg(
+            rgba, width, height, StbImageWriteSharp.ColorComponents.RedGreenBlueAlpha, ms, quality);
+        return ms.ToArray();
+    }
+}
+
+byte[] glb = GlbExport.ToGlb(
+    scene,
+    new GlbOptions { Textures = true, ImageCodec = new StbJpegCodec() });
+```
+
 ---
 
 ## ✏️ Writing
 
 OpenSKP can also *create* new `.skp` files from scratch — a genuine,
-from-scratch binary writer for the legacy MFC `CArchive` format (SketchUp
-2013–2020), with no SketchUp SDK involved at any point. Ports the same
+from-scratch binary writer that emits a **SketchUp 2017 (`{17.0.1}`)** classic
+MFC `CArchive` file (spliced into a bundled blank-document scaffold, readable in
+SketchUp 2017+), with no SketchUp SDK involved at any point. Ports the same
 feature set as the Python package's writer, verified byte-identical to
 Python's own output on the same input: geometry, materials (solid +
 PNG/JPEG textures), layers (with color and default visibility),
@@ -152,7 +203,7 @@ attribute dictionaries, circular faces and partial arcs, freeform
 polyline curves, faces with holes cut out, and non-planar
 auto-triangulation. `SkpEdit.OpenExisting()` loads an *existing*
 legacy-format file and rebuilds it as a new builder, so more geometry can
-be added before saving. See [`Create.cs`](Create.cs) for the full scope
+be added before saving. See [`Create.cs`](https://github.com/iamahsanmehmood/openskp/blob/main/packages/dotnet/OpenSkp/Create.cs) for the full scope
 notes.
 
 ```csharp
@@ -185,6 +236,8 @@ builder.Save("output.skp");
 ### Editing an existing file
 
 ```csharp
+using OpenSkp;
+
 var result = SkpEdit.OpenExisting("building.skp");
 foreach (var w in result.Warnings) Console.WriteLine($"not fully reproduced: {w}");
 
@@ -207,6 +260,8 @@ re-runnable transcript of `SkpCreate.NewFile()` calls that rebuilds an
 equivalent file when run:
 
 ```csharp
+using OpenSkp;
+
 SkpModel model = SkpFile.Open("building.skp");
 Console.WriteLine(Codegen.ToCSharpCode(model));
 ```
@@ -226,13 +281,19 @@ OpenSKP targets **.NET Standard 2.0**, ensuring full compatibility with:
 - **.NET Framework 4.6.1+** (WPF, WinForms)
 - **Mono / Xamarin / .NET MAUI** (iOS, Android)
 
+The core `OpenSkp` package has **zero NuGet dependencies** (BCL only). Direct
+ThatOpen Fragments (`.frag`) export and import ship in the companion
+[`OpenSkp.Fragments`](https://www.nuget.org/packages/OpenSkp.Fragments) NuGet
+package (`Google.FlatBuffers >= 25.2.10`). Building and running the repository's
+test projects requires the **.NET 9.0+ SDK** (`net9.0`).
+
 ---
 
 ## 🏭 Used in Production
 
 OpenSKP powers the SketchUp import pipeline for
-[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform with
-nearly 200 active users) and [IngeTrazo](https://ingetrazo.com/) (a
+[FrameSmart](https://frame-smart.com/) (a 3D collaboration platform) and
+[IngeTrazo](https://ingetrazo.com/) (a
 SketchUp-alternative 3D modeler with a BIM → IFC bridge). Using OpenSKP in
 your own project? [Open an issue](https://github.com/iamahsanmehmood/openskp/issues)
 or a PR to get added here.

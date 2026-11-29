@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub enum LogLevel {
     Debug,
     Information,
+    Warning,
 }
 
 /// The stage of the parse pipeline a progress report or error refers to.
@@ -59,12 +60,36 @@ pub type ProgressFn = dyn Fn(&ParseProgress) + Send + Sync;
 /// Log callback type.
 pub type LogFn = dyn Fn(LogLevel, &str) + Send + Sync;
 
-/// Optional progress and logging callbacks. Both are invoked synchronously on
-/// the calling thread.
-#[derive(Clone, Default)]
+/// Optional progress and logging callbacks, plus scene-building options.
+/// Callbacks are invoked synchronously on the calling thread.
+#[derive(Clone)]
 pub struct ParseOptions {
     pub progress: Option<Arc<ProgressFn>>,
     pub log: Option<Arc<LogFn>>,
+    /// `"style"` (default) gives unpainted faces the model's front and back
+    /// face colours; `"tag"` gives them their tag's colour.
+    pub unpainted_faces: String,
+    /// Keeps a texture that is not PNG or JPEG in `Scene::textures` and
+    /// `InstancedScene::textures` in its own format (`image/tiff`, `image/gif`,
+    /// `image/bmp`, `image/x-tga`, `image/webp`, `image/vnd.adobe.photoshop`,
+    /// `image/vnd.ms-dds`, `image/jp2`) instead of leaving it out with a
+    /// warning. Off by default because glTF carries only PNG and JPEG.
+    pub original_textures: bool,
+    /// Bake loose edges (edges no face uses) into `Scene::curve_sets` and
+    /// `InstancedScene::curve_resources`. Defaults to `true`.
+    pub include_curve_sets: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            progress: None,
+            log: None,
+            unpainted_faces: "style".to_owned(),
+            original_textures: false,
+            include_curve_sets: true,
+        }
+    }
 }
 
 impl ParseOptions {
@@ -84,6 +109,25 @@ impl ParseOptions {
         self.log = Some(Arc::new(f));
         self
     }
+
+    /// Sets how unpainted faces are coloured (`"style"` or `"tag"`).
+    pub fn with_unpainted_faces(mut self, mode: impl Into<String>) -> Self {
+        self.unpainted_faces = mode.into();
+        self
+    }
+
+    /// Sets whether non-PNG/JPEG textures are kept in their own format.
+    pub fn with_original_textures(mut self, keep: bool) -> Self {
+        self.original_textures = keep;
+        self
+    }
+
+    /// Sets whether loose edges are baked into `Scene::curve_sets` and
+    /// `InstancedScene::curve_resources`.
+    pub fn with_include_curve_sets(mut self, include: bool) -> Self {
+        self.include_curve_sets = include;
+        self
+    }
 }
 
 impl fmt::Debug for ParseOptions {
@@ -91,6 +135,9 @@ impl fmt::Debug for ParseOptions {
         f.debug_struct("ParseOptions")
             .field("progress", &self.progress.is_some())
             .field("log", &self.log.is_some())
+            .field("unpainted_faces", &self.unpainted_faces)
+            .field("original_textures", &self.original_textures)
+            .field("include_curve_sets", &self.include_curve_sets)
             .finish()
     }
 }

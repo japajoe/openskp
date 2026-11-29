@@ -21,7 +21,7 @@ others, that's stated plainly rather than smoothed over.
 - [Installation](#installation)
 - [Two entry points: parse() and buildScene()](#two-entry-points-parse-and-buildscene)
 - [The data model](#the-data-model)
-- [Legacy format support (SketchUp 2013–2020)](#legacy-format-support-sketchup-20132020)
+- [Legacy format support (SketchUp 4–2020)](#legacy-format-support-sketchup-42020)
 - [Memory and performance](#performance)
 - [Observability: progress and errors](#observability)
 - [Error handling](#error-handling)
@@ -69,10 +69,11 @@ geometry processing, or anything that doesn't need a renderable mesh.
 
 **`buildScene()`** walks the *entire placed scene graph*: every instance
 of every component, nested arbitrarily deep, each with its transform
-resolved to world space, each face triangulated (via Ear Clipping - `earcut` in
-TypeScript, Dart, .NET, and C++; Delaunay triangulation in Python) and grouped by resolved color into
-GLB-ready mesh primitives. For a file that reuses a handful of definitions
-GLB-ready mesh primitives. For a file that reuses a handful of definitions
+resolved to world space, each face triangulated via ear clipping (`mapbox_earcut`
+in Python, with `shapely` retained to merge overlapping holes; `earcut` in
+TypeScript; and ported `earcut` in .NET, Dart, C++, and Rust) and grouped by
+resolved color into GLB-ready mesh primitives. For a file that reuses a handful
+of definitions
 across many thousands of placements (a park bench repeated 400 times, say),
 this can produce **far more data** than the file's raw, un-instanced
 geometry — that's the whole reason it's a separate, opt-in call rather than
@@ -127,7 +128,7 @@ with `toInstancedGLB()` (`to_instanced_glb()` in Python and C++,
 one mesh instead of duplicating it per placement. It produces exactly the
 same triangles as `buildScene()` — lossless instancing preservation, not
 mesh decimation — and is worth reaching for whenever a file reuses
-definitions across many placements (see the [Unreleased] entry in
+definitions across many placements (see the 1.2.0 entry in
 [CHANGELOG.md](../CHANGELOG.md) for size/speed numbers on a repeated-1,000-times case).
 
 ## The data model
@@ -161,11 +162,14 @@ uniform** — see [Known cross-language differences](#known-cross-language-diffe
 below for the full, honest breakdown; don't assume the shape from one
 language's docs applies to another's.
 
-## Legacy format support (SketchUp 2013–2020)
+<a id="legacy-format-support-sketchup-20132020"></a>
+## Legacy format support (SketchUp 4–2020)
 
 SketchUp 2021 switched `.skp`'s container from a classic MFC `CArchive`
-object-graph serialization (versions 8 through 2020, internally versions
-13–20) to the VFF/ZIP container the rest of this guide describes. OpenSKP
+object-graph serialization (SketchUp 3 through 2020; OpenSKP supports SketchUp
+4–2020 across all ports — see [LANGUAGE_PARITY.md § 4](LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)
+for per-version status and open gaps) to the VFF/ZIP container the rest of this
+guide describes. OpenSKP
 reads **both**, transparently — `SkpFile.open()`/`.parse()` auto-detects
 which era a file uses (by header bytes) and routes to the matching walker.
 There is no separate API to call for old files; the same code path handles
@@ -195,21 +199,25 @@ definitions. The naive approach — parse the entire file into one in-memory
 tree, then walk it — means peak memory scales with the *whole file's* node
 count, which is what made large files crash outright before this was fixed.
 
-All five languages now parse **one top-level record at a time**:
+All five languages parse **one top-level `F401` record at a time**:
 `iter_top_level_lazy()` / `iterTopLevelLazy()` / `IterTopLevelLazy()` do a
 cheap flat header scan (O(sibling count), not O(total node count)) to find
-each top-level definition/layer-manager/material-manager/root block, fully
-build *only that one record's* subtree, hand it to the caller, and let it
-be garbage-collected before the next one is built. Peak memory during the
-walk is bounded by the size of the **single largest** top-level record, not
-the file's total size — this is also what makes the [progress
-reporting](#observability) free: the same header scan that drives the loop
-gives you the total record count for "N of total" with no extra pass over
-the file.
+each top-level block, build *only that one record's* subtree, hand it to
+the caller, and let it be reclaimed before the next one is built. In Python
+([#265](https://github.com/iamahsanmehmood/openskp/pull/265)), TypeScript,
+and C++ ([#300](https://github.com/iamahsanmehmood/openskp/pull/300), plus
+Rust), that pre-scan also unwraps the `F901 > 7017 > 7117` definition-list
+wrapper chain ([#264](https://github.com/iamahsanmehmood/openskp/issues/264))
+so each `7C15` definition is built and dropped individually; `.NET` and
+`Dart` currently unwrap `F401` only. Where definitions are streamed
+individually, peak **walk** memory is bounded by the size of the **single
+largest** record rather than the file's total size (see below for
+TypeScript's materialized-model V8 heap ceiling) — and the same header scan
+gives the total record count for [progress reporting](#observability) with
+no extra pass over the file.
 
-**This fixed the crash on large files uniformly** — the underlying
-per-tag extraction logic (every tag's decoding, every field) was untouched;
-only the orchestration loop changed, in all five languages, the same way.
+The underlying per-tag extraction logic (every tag's decoding, every field)
+was untouched; only the orchestration loop changed.
 
 ### .NET's additional fix: no array-size ceiling
 
@@ -352,7 +360,7 @@ model = skp.parse()
 scene = skp.build_scene()
 
 glb.export(skp, "output.glb")               # takes the SkpFile, writes .glb + .json via trimesh
-obj.export(scene, "output.obj")              # takes a built Scene, writes vertices/faces only
+obj.export(scene, "output.obj")              # takes a built Scene, writes .obj + companion .mtl
 stl.export(scene, "output.stl", binary=True) # writes 3D printing STL (ASCII/binary)
 ply.export(scene, "output.ply", binary=True) # writes Stanford PLY mesh
 dxf.export(scene, "output.dxf")              # writes AutoCAD R2000 3D Polyface Mesh DXF
@@ -369,9 +377,11 @@ Notes on each:
   - so every fix made to `scene.build_scene()` reaches real `.glb` output
   automatically, with no separate scene-baking pipeline to fall out of
   sync.
-- **`obj.export(scene, output_path)`** takes a built `Scene` (not the raw
-  model) and writes one `o` group per `GlbPrimitive` with `v`/`f` records
-  only — no materials, normals, or UVs.
+- **`obj.export(scene, output_path)`** (and `to_obj()` / `to_mtl()`) takes
+  a built `Scene` (not the raw model) and writes one `o` group per
+  `GlbPrimitive` with `v` positions, `vt` UVs, `vn` normals, `mtllib` /
+  `usemtl` material assignments, and a companion `.mtl` material library
+  (`Kd`, `d`, `map_Kd`).
 - **`json_export.to_dict(model, scene=None)` / `.export(...)`** serialize
   definitions/layers/materials from `model` always; `scene_hierarchy` is
   `None` unless a built `Scene` is passed via `scene=`, in which case it's
@@ -397,29 +407,22 @@ dependency — .NET added a small internal JSON serializer since
 `netstandard2.0` has none built in; C++'s writer uses a private, pinned
 TinyGLTF dependency that does not appear in installed consumer
 interfaces; Dart's uses `dart:convert`'s built-in JSON support directly.
-OBJ export is native in all five languages, not just Python — see the
-capability table above (`openskp.export.obj` / `toOBJ`/`exportOBJ` /
-`ObjExport.ExportObj` / `toObj`/`exportObj` / `to_obj`/`export_obj`). Each
-takes a built `Scene` (not the raw model) and writes one `o` group per
-`GlbPrimitive` with `v`/`f` records only — no materials, normals, or UVs,
-matching Python's `obj.export(scene, output_path)` documented above. Since
-every language's `buildScene()` returns the same `Scene` shape
-(`GlbPrimitive[]` with triangulated `positions` and `indices`), a custom
-OBJ variant — say, with per-primitive groups or vertex normals the
-built-in writer omits — is only a short loop over `scene.glbPrimitives`
-away in any language, but the built-in exporters above cover the common
-case without writing that loop yourself.
+OBJ+MTL export is native in all five languages, not just Python — see the
+capability table above (`openskp.export.obj` / `toOBJ`+`toMTL`+`exportOBJ` /
+`ObjExport.ToObj`+`ToMtl`+`ExportObj` / `toObj`+`toMtl`+`exportObj` /
+`to_obj`+`to_mtl`+`export_obj`), writing `v`/`vt`/`vn`/`usemtl` records and
+the companion `.mtl` library from the baked `Scene`.
 
 ### Fragments export
 
-> **Available in all 5 languages as of 1.3.0** (`pip install openskp`,
-> `npm install openskp`, `dotnet add package OpenSkp`, `dart pub add
-> openskp`, or the C++17/CMake Quick Start in [README.md](../README.md)).
-> See [docs/LANGUAGE_PARITY.md](LANGUAGE_PARITY.md) for the full parity
-> picture, including the one thing not yet ported anywhere but Python:
-> reading a `.frag` file back. C++ measured roughly 5-9x faster end to end
-> than the Python pipeline on the same real files (parse + scene build +
-> export).
+> **Install & package status** (see [docs/LANGUAGE_PARITY.md § Fragments](LANGUAGE_PARITY.md#fragments-frag-support) for the full table):
+> - **Python:** `pip install "openskp[fragments]"` (pulls `flatbuffers>=24.0`)
+> - **TypeScript / JS:** `npm install openskp` (included in `openskp`)
+> - **.NET:** `dotnet add package OpenSkp.Fragments` (separate NuGet package alongside `OpenSkp`)
+> - **Dart:** `packages/dart_fragments` (`openskp_fragments` — on `main`, **not published to pub.dev**; depend via Git or path)
+> - **C++17 / CMake:** included in `OpenSkp::OpenSkp` (`<openskp/fragments_export.hpp>`, `FlatBuffers` headers fetched by CMake)
+>
+> Both exporting to `.frag` and reading `.frag` back are implemented across all five ports.
 
 `openskp.export.fragments` / `openskp::to_fragments()` write [ThatOpen's Fragments](https://github.com/ThatOpen/engine_fragment)
 format — a public FlatBuffers-based binary format designed for fast loading
@@ -491,30 +494,35 @@ What's carried through from the source `.skp` file:
   the format.
 - `Model.guid` — the single model-level identifier, distinct from each
   item's own per-instance guid above — is still an unpopulated placeholder.
-- All 5 languages have this as of 1.3.0. TypeScript uses the real,
-  canonical ThatOpen FlatBuffers schema (not hand-rolled), with TRS
-  decomposition and scale/mirror baking matching Python/C++, verified via
-  a real round-trip through the `@thatopen/fragments` npm package's own
-  `SingleThreadedFragmentsModel`, not just this project's own generated
-  bindings.
-- C++'s attribute dictionary values are strings only (no native
-  `Point3d`/`Length`/nested-list types like Python has) — matches its
-  existing string-only property handling elsewhere. See
-  [docs/LANGUAGE_PARITY.md](LANGUAGE_PARITY.md).
+- Published in Python (`openskp[fragments]`), TypeScript, .NET
+  (`OpenSkp.Fragments`), and C++, and on `main` (not published to pub.dev)
+  in Dart (`openskp_fragments`) — see
+  [docs/LANGUAGE_PARITY.md § Fragments](LANGUAGE_PARITY.md#fragments-frag-support).
+  TypeScript uses the real, canonical ThatOpen FlatBuffers schema (not
+  hand-rolled), with TRS decomposition and scale/mirror baking matching
+  Python/C++, verified via a real round-trip through the
+  `@thatopen/fragments` npm package's own `SingleThreadedFragmentsModel`,
+  not just this project's own generated bindings.
+- C++'s raw model (`ParsedAttribute` in `model.hpp`) preserves typed
+  attribute values (`String`, `Integer`, `Float`, `Length`, `Boolean`,
+  `Vec`, `Array`, and `Null` across both classic and VFF files), while
+  scene, JSON, IFC, and `.frag` exports stringify named dictionaries (same
+  as the other ports). See [docs/LANGUAGE_PARITY.md](LANGUAGE_PARITY.md).
 
 ### Reading a `.frag` file back
 
-> **All five languages.** The last remaining cross-language gap from the
-> 1.3.0 synchronized release - see
-> [docs/LANGUAGE_PARITY.md](LANGUAGE_PARITY.md).
+> **Implemented across all five ports** (published in Python, TypeScript,
+> .NET `OpenSkp.Fragments`, and C++; on `main`, not published to pub.dev,
+> in Dart `openskp_fragments`) — see
+> [docs/LANGUAGE_PARITY.md § Fragments](LANGUAGE_PARITY.md#fragments-frag-support).
 
 The mirror direction: `openskp.export.fragments.read()`/`from_fragments()`
-(Python), `fromFragments()` (TypeScript and Dart, same name in both),
-`FragmentsExport.FromFragments()` (.NET), or `openskp::from_fragments()`
-(C++) parse a real `.frag` file straight into an `InstancedScene` —
-OpenSKP's 6th input format alongside `.skp`. Any file works, not just one
-this project wrote — ThatOpen's own real `IfcImporter` output, or anyone
-else's:
+(Python), `fromFragments()` (TypeScript), `readFragments()`/`fromFragments()`
+(Dart `openskp_fragments`), `FragmentsExport.ReadFragments()`/`FromFragments()`
+(.NET `OpenSkp.Fragments`), or `openskp::read_fragments()`/`from_fragments()`
+(C++) parse `.frag` `SHELL` geometry into an `InstancedScene` — OpenSKP's
+6th input format alongside `.skp` (see below for verification scope per
+language and `CIRCLE_EXTRUSION` handling):
 
 ```python
 from openskp.export import fragments
@@ -625,34 +633,35 @@ independently-improved version):
 
 Everything above this section is about reading `.skp` files. All five
 languages can also go the other direction: create a new `.skp` file from
-nothing, or load and extend a file that already exists. The write path has
-matured well past a proof of concept — every feature below has been
-validated feature-by-feature against the real SketchUp SDK, and it holds
-up rebuilding complex, real architectural models, not just synthetic test
-fixtures. It landed in Python first; TypeScript, .NET, Dart, and C++ were
-ported to the identical feature set, each cross-checked against Python's
-own already-SDK-validated output (byte-identical for TypeScript/.NET/Dart;
-structurally verified plus full CI for C++, which has no local compiler in
-this project's own development environment).
+nothing, or load and extend a file that already exists. The write path
+landed in Python first, where features are validated against SketchUp's C
+library; TypeScript, .NET, and Dart are checked byte-for-byte against
+Python's output in CI, C++ is checked against SketchUp via
+`packages/cpp/tools/check_native_skp.py` and tested across GCC, Clang, and
+MSVC in CI, and the unpublished Rust port is checked byte-for-byte against
+C++. See [LANGUAGE_PARITY.md § Writer validation](LANGUAGE_PARITY.md#writer-validation)
+for exact per-language verification and feature differences (for example,
+writing scenes is Python-only today).
 
 | Language | Write new `.skp` files | Start building | Edit an existing file |
 |---|---|---|---|
-| Python | ✅ legacy-format (2013–2020) only | `openskp.create()` | `openskp.open_existing()` |
-| TypeScript | ✅ legacy-format (2013–2020) only | `create()` | `openExisting()` |
-| .NET | ✅ legacy-format (2013–2020) only | `SkpCreate.NewFile()` | `SkpEdit.OpenExisting()` |
-| Dart | ✅ legacy-format (2013–2020) only | `create()` | `openExisting()` |
-| C++ | ✅ legacy-format (2013–2020) only | `openskp::create()` | `openskp::open_existing()` |
+| Python | ✅ SketchUp 2017 classic (`{17.0.1}` scaffold) | `openskp.create()` | `openskp.open_existing()` |
+| TypeScript | ✅ SketchUp 2017 classic (`{17.0.1}` scaffold) | `create()` | `openExisting()` |
+| .NET | ✅ SketchUp 2017 classic (`{17.0.1}` scaffold) | `SkpCreate.NewFile()` | `SkpEdit.OpenExisting()` |
+| Dart | ✅ SketchUp 2017 classic (`{17.0.1}` scaffold) | `create()` | `openExisting()` |
+| C++ | ✅ SketchUp 2017 classic (`{17.0.1}` scaffold) | `openskp::create()` | `openskp::open_existing()` |
 
 Every language's entry point returns an `SkpBuilder` that assembles a
-legacy MFC `CArchive`-format `.skp` file byte-for-byte — geometry,
+classic MFC `CArchive`-format `.skp` file byte-for-byte — geometry,
 materials (solid-color and PNG/JPEG-textured), named layers, reusable
 component definitions with multiple positioned instances, and groups —
 then a save call writes it to disk. No SketchUp SDK is involved at
 import, build, or save time; the writer works by inverting this project's
 own reader logic (the same class-ref/back-ref object-graph protocol and
-entity encodings documented in [BINARY_FORMAT.md](BINARY_FORMAT.md)),
-against a small bundled blank-document scaffold it splices new entities
-into.
+entity encodings), against a small bundled **SketchUp 2017 (`{17.0.1}`)**
+blank-document scaffold (`blank_v17.skp`) it splices new entities into
+(readable natively by SketchUp 2017 and newer; see
+[LANGUAGE_PARITY.md § 4](LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)).
 
 Method names follow each language's own convention on top of the same
 underlying shape — the examples below are all Python, but the mapping is
@@ -1002,8 +1011,10 @@ builder.add_circle((0, 0, 100), (0, 0, 1), radius=50)
 builder.save("building_edited.skp")
 ```
 
-Only a legacy-format (SketchUp 2013-2020) source file is accepted, for
-the same reason `openskp.create` only ever writes that format. The
+Only a classic MFC (pre-2021) source file is accepted (see
+[LANGUAGE_PARITY.md § 4](LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)
+for supported classic versions), and the saved output is always a fresh
+SketchUp 2017 (`{17.0.1}`) classic file. The
 returned `warnings` list is the honest account of what couldn't be
 faithfully reproduced for that specific file - per-edge flags collapsed
 to a per-face approximation, a projected/distorted texture falling back
@@ -1210,7 +1221,7 @@ entirely — also fixed, earlier in the same session.)
 
 ### GLB/OBJ/STL/PLY/DXF/IFC/JSON export
 
-Covered above under [Export capabilities](#export-capabilities) — GLB, Wavefront OBJ, STL (3D Printing), PLY (Stanford Mesh), DXF 3D (AutoCAD R2000 compliant), IFC4 (BIM ISO STEP), and JSON metadata conversion are natively supported in all five languages. All ports provide both in-memory string/buffer formatting (`to_ifc`/`toIFC`/`toIfc`/`ToIfc`) and direct file output functions (`export_ifc`/`exportIFC`/`exportIfc`/`ExportIfc`).
+Covered above under [Export capabilities](#export-capabilities) — GLB, Wavefront OBJ+MTL, STL (3D Printing), PLY (Stanford Mesh), DXF 3D (AutoCAD R2000 compliant), IFC4 (BIM ISO STEP), and JSON metadata conversion are natively supported in all five languages. Both in-memory formatting (`to_ifc`/`toIFC`/`toIfc`/`ToIfc`, etc.) and direct file output (`export_ifc`/`exportIFC`/`exportIfc`/`ExportIfc`, etc.) are provided everywhere except TypeScript's GLB (`toGLB`, bytes only) and TypeScript/.NET/Dart's JSON (`toJSON` / `JsonExport.ToDict` / `toJson`, in-memory object/dictionary only).
 
 ### Progress/logging mechanism
 

@@ -130,5 +130,126 @@ void main() {
         throwsA(isA<SkpWriteError>()),
       );
     });
+
+    test('round-trips construction guides inside a nested definition', () {
+      // Construction line is last in the nested definition on purpose: its
+      // nrel=0 tail used to calibrate clineTail to 7 on v17, desyncing the
+      // archive walk and corrupting subsequent root-level guides.
+      final builder = create();
+      final nested = builder.addComponentDefinition('GuideGroup', (def) {
+        def.addFace(square);
+        def.addConstructionPoint((4.0, 5.0, 6.0));
+        def.addConstructionLine((1.0, 1.0, 1.0), point2: (2.0, 2.0, 2.0));
+      });
+      builder.addInstance(nested);
+      builder.addConstructionPoint((1.0, 2.0, 3.0));
+      builder.addConstructionLine((0.0, 0.0, 0.0), point2: (12.0, 0.0, 0.0));
+      builder.addConstructionLine((0.0, 0.0, 4.0), direction: (0.0, 0.0, 1.0));
+
+      final model = SkpFile.fromBuffer(builder.toBytes()).parse();
+      expect(model.root.constructionPoints, hasLength(1));
+      expect(model.root.constructionPoints[0].position, (1.0, 2.0, 3.0));
+      expect(model.root.constructionLines, hasLength(2));
+      expect(model.root.constructionLines[0].end, (12.0, 0.0, 0.0));
+      expect(model.root.constructionLines[1].start, isNull);
+      expect(model.root.constructionLines[1].end, isNull);
+      expect(model.root.constructionLines[1].point, (0.0, 0.0, 4.0));
+
+      final group = model.definitions.values.firstWhere((d) => d.name == 'GuideGroup');
+      expect(group.constructionPoints, hasLength(1));
+      expect(group.constructionPoints[0].position, (4.0, 5.0, 6.0));
+      expect(group.constructionLines, hasLength(1));
+      expect(group.constructionLines[0].start!.$1, closeTo(1.0, 1e-6));
+      expect(group.constructionLines[0].end!.$1, closeTo(2.0, 1e-6));
+    });
+
+    test('rejects non-finite guide coordinates before starting geometry writer', () {
+      final builder = create();
+      for (final bad in <(double, double, double)>[
+        (double.nan, 0.0, 0.0),
+        (double.infinity, 0.0, 0.0),
+        (double.negativeInfinity, 1.0, 2.0),
+      ]) {
+        expect(() => builder.addConstructionPoint(bad), throwsA(isA<SkpWriteError>()));
+        expect(
+          () => builder.addConstructionLine(bad, point2: (1.0, 0.0, 0.0)),
+          throwsA(isA<SkpWriteError>()),
+        );
+        expect(
+          () => builder.addConstructionLine((0.0, 0.0, 0.0), point2: bad),
+          throwsA(isA<SkpWriteError>()),
+        );
+        expect(
+          () => builder.addConstructionLine((0.0, 0.0, 0.0), direction: bad),
+          throwsA(isA<SkpWriteError>()),
+        );
+      }
+      expect(
+        () => builder.addConstructionLine((0.0, 0.0, 0.0), point2: (0.0, 0.0, 0.0)),
+        throwsA(isA<SkpWriteError>()),
+      );
+
+      final tag = builder.addLayer('GuidesAfterReject');
+      final nested = builder.addComponentDefinition('NestedGuides', (def) {
+        expect(
+          () => def.addConstructionPoint((double.nan, 0.0, 0.0)),
+          throwsA(isA<SkpWriteError>()),
+        );
+        expect(
+          () => def.addConstructionLine((0.0, 0.0, 0.0), direction: (0.0, double.infinity, 0.0)),
+          throwsA(isA<SkpWriteError>()),
+        );
+        def.addFace(square, layer: tag);
+      });
+      builder.addInstance(nested, layer: tag);
+      final model = SkpFile.fromBuffer(builder.toBytes()).parse();
+      expect(model.layers.any((l) => l.name == 'GuidesAfterReject'), isTrue);
+    });
+
+    test('round-trips guide hidden flag and layer', () {
+      final builder = create();
+      final guides = builder.addLayer('Guides');
+      final nested = builder.addComponentDefinition('NestedGuides', (def) {
+        def.addConstructionPoint((1.0, 1.0, 1.0), layer: guides, hidden: true);
+        def.addConstructionLine((0.0, 0.0, 0.0), point2: (5.0, 0.0, 0.0), hidden: true);
+      });
+      builder.addInstance(nested);
+      builder.addConstructionPoint((1.0, 2.0, 3.0), hidden: true);
+      builder.addConstructionPoint((4.0, 5.0, 6.0), layer: guides, hidden: false);
+      builder.addConstructionLine((0.0, 0.0, 0.0), point2: (10.0, 0.0, 0.0), layer: guides, hidden: true);
+      builder.addConstructionLine((0.0, 0.0, 4.0), direction: (0.0, 0.0, 1.0));
+
+      final model = SkpFile.fromBuffer(builder.toBytes()).parse();
+      expect(model.root.constructionPoints, hasLength(2));
+      expect(model.root.constructionPoints[0].hidden, isTrue);
+      expect(model.root.constructionPoints[0].layer, '');
+      expect(model.root.constructionPoints[1].hidden, isFalse);
+      expect(model.root.constructionPoints[1].layer, 'Guides');
+
+      expect(model.root.constructionLines, hasLength(2));
+      expect(model.root.constructionLines[0].hidden, isTrue);
+      expect(model.root.constructionLines[0].layer, 'Guides');
+      expect(model.root.constructionLines[1].hidden, isFalse);
+      expect(model.root.constructionLines[1].layer, '');
+
+      final defn = model.definitions.values.firstWhere((d) => d.name == 'NestedGuides');
+      expect(defn.constructionPoints[0].layer, 'Guides');
+      expect(defn.constructionPoints[0].hidden, isTrue);
+      expect(defn.constructionLines[0].layer, '');
+      expect(defn.constructionLines[0].hidden, isTrue);
+    });
+
+    test('rejects a foreign layer handle on guides', () {
+      final builder = create();
+      builder.addFace(square);
+      expect(
+        () => builder.addConstructionPoint((1.0, 2.0, 3.0), layer: 42),
+        throwsA(isA<SkpWriteError>()),
+      );
+      expect(
+        () => builder.addConstructionLine((0.0, 0.0, 0.0), point2: (10.0, 0.0, 0.0), layer: 42),
+        throwsA(isA<SkpWriteError>()),
+      );
+    });
   });
 }

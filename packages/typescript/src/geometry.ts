@@ -5,7 +5,9 @@ import { DefaultVertexStore, type VertexStore } from './vertex-store';
 import { DefaultEdgeStore, type EdgeStore } from './edge-store';
 
 export interface GeometryBuilderInstance {
+  persistentId?: string;
   offset: number;
+  id?: number | null;
   refGuid: string;
   refIdx: number;
   name: string;
@@ -21,6 +23,9 @@ export interface GeometryBuilderInstance {
    * instances don't set this, since their properties come from a lazy
    * D007/DC05 TLV walk over `children` instead (see model.ts). */
   properties?: Record<string, string>;
+  /** Every attribute dictionary precomputed for legacy (pre-2021 MFC)
+   * instances (see legacy.ts's extractLegacyAttributeDictionaries). */
+  attributeDicts?: Record<string, Record<string, VffAttrValue>>;
 }
 
 export interface GeometryBuilderFace {
@@ -33,6 +38,9 @@ export interface GeometryBuilderFace {
   uvProjected?: boolean;
   uvProjectedBack?: boolean;
   hidden?: boolean;
+  persistentId?: number;
+  /** Layer ID this face belongs to (VFF D007 -> D207, or classic drawbase), or null. */
+  layerId?: number | null;
 }
 
 /** The analytic frame of a Curve that is one arc: the points
@@ -57,23 +65,64 @@ export class GeometryBuilder {
   /** Edge id -> display flag byte (D307). Backed by a Uint8Array rather
    * than a Map: the value is one byte, and a Map entry costs ~30. */
   edgeFlags = new EdgeFlagStore();
+  /** Edge id -> layer entity id (VFF D207 or classic drawbase layer id). */
+  edgeLayers = new Map<number, number>();
   /** Edge id -> the entity id of the Curve the edge belongs to (SketchUp's
    * `Edge#curve`). Absent means the edge belongs to no curve. */
   edgeCurves = new Map<number, number>();
+  /** Legacy edge slot -> persistent id (undefined for VFF, where edge id is already persistent). */
+  edgePids?: Map<number, number>;
   /** Curve id -> its analytic arc, for the curves that are arcs. */
   arcCurves = new Map<number, ArcFrame>();
   faces = new Map<number, GeometryBuilderFace>(); // id -> face data
   instances: GeometryBuilderInstance[] = [];
   sectionPlanes: { plane: [number, number, number, number]; name: string; label: string; hidden: boolean }[] = [];
-  texts: { text: string; hidden: boolean }[] = [];
-  dimensions: { text: string; hidden: boolean }[] = [];
+  texts: {
+    text: string;
+    hidden: boolean;
+    layer?: string;
+    layerId?: number | null;
+    point?: [number, number, number] | null;
+    labelPoint?: [number, number, number] | null;
+    screenPosition?: [number, number] | null;
+    leaderType?: number;
+    arrowType?: number;
+    displayLeader?: boolean;
+  }[] = [];
+  dimensions: {
+    text: string;
+    hidden: boolean;
+    layer?: string;
+    layerId?: number | null;
+    a?: [number, number, number] | null;
+    b?: [number, number, number] | null;
+    offset?: number;
+    planeX?: [number, number, number] | null;
+    normal?: [number, number, number] | null;
+    offsetVector?: [number, number, number] | null;
+  }[] = [];
   constructionLines: {
     point: [number, number, number];
     direction: [number, number, number];
     start: [number, number, number] | null;
     end: [number, number, number] | null;
+    layerId?: number | null;
+    hidden?: boolean;
   }[] = [];
-  constructionPoints: { position: [number, number, number] }[] = [];
+  constructionPoints: { position: [number, number, number]; layerId?: number | null; hidden?: boolean }[] = [];
+}
+
+const WIN_GUID_ORDER = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/** Convert 16 Windows-order GUID bytes into a canonical 32-char uppercase UUID. */
+export function guidFromWindowsBytes(bytes: Uint8Array): string {
+  if (bytes.length !== 16) throw new Error('GUID must contain exactly 16 bytes');
+  let hex = '';
+  for (const idx of WIN_GUID_ORDER) {
+    const h = bytes[idx].toString(16).toUpperCase();
+    hex += h.length === 1 ? '0' + h : h;
+  }
+  return hex;
 }
 
 export interface ParsedDefinition {
@@ -83,16 +132,41 @@ export interface ParsedDefinition {
   isGroup?: boolean;
   alwaysFacesCamera: boolean;
   shadowsFaceSun?: boolean;
+  attributeDictionaries?: Record<string, Record<string, VffAttrValue>>;
   sectionPlanes?: { plane: [number, number, number, number]; name: string; label: string; hidden: boolean }[];
-  texts?: { text: string; hidden: boolean }[];
-  dimensions?: { text: string; hidden: boolean }[];
+  texts?: {
+    text: string;
+    hidden: boolean;
+    layer?: string;
+    layerId?: number | null;
+    point?: [number, number, number] | null;
+    labelPoint?: [number, number, number] | null;
+    screenPosition?: [number, number] | null;
+    leaderType?: number;
+    arrowType?: number;
+    displayLeader?: boolean;
+  }[];
+  dimensions?: {
+    text: string;
+    hidden: boolean;
+    layer?: string;
+    layerId?: number | null;
+    a?: [number, number, number] | null;
+    b?: [number, number, number] | null;
+    offset?: number;
+    planeX?: [number, number, number] | null;
+    normal?: [number, number, number] | null;
+    offsetVector?: [number, number, number] | null;
+  }[];
   constructionLines?: {
     point: [number, number, number];
     direction: [number, number, number];
     start: [number, number, number] | null;
     end: [number, number, number] | null;
+    layerId?: number | null;
+    hidden?: boolean;
   }[];
-  constructionPoints?: { position: [number, number, number] }[];
+  constructionPoints?: { position: [number, number, number]; layerId?: number | null; hidden?: boolean }[];
   builder: GeometryBuilder;
 }
 
@@ -243,6 +317,10 @@ export function extractGeometryFromNodes(
           if (d307 && d307.payload.length > 0) {
             builder.edgeFlags.set(eId, d307.payload[0]);
           }
+          const d207 = d007.children.find((c) => c.tag === 'D207');
+          if (d207 && d207.payload.length > 0) {
+            builder.edgeLayers.set(eId, parseVarInt(d207.payload, 0, d207.payload.length));
+          }
         }
 
         // BB0B = the parent Curve's entity id (Edge#curve).
@@ -324,6 +402,7 @@ export function extractGeometryFromNodes(
           }
         }
         let faceMatId: number | null = null;
+        let faceLayerId: number | null = null;
         let uvFront: number[] | null = null;
         let uvBack: number[] | null = null;
         let faceHidden = false;
@@ -332,6 +411,10 @@ export function extractGeometryFromNodes(
           const d107 = d007.children.find((c) => c.tag === 'D107');
           if (d107) {
             faceMatId = parseVarInt(d107.payload, 0, d107.payload.length);
+          }
+          const d207 = d007.children.find((c) => c.tag === 'D207');
+          if (d207 && d207.payload.length > 0) {
+            faceLayerId = parseVarInt(d207.payload, 0, d207.payload.length);
           }
           const dc05 = d007.children.find((c) => c.tag === 'DC05');
           if (dc05) {
@@ -362,6 +445,7 @@ export function extractGeometryFromNodes(
           uvTransform: uvFront,
           uvTransformBack: uvBack,
           hidden: faceHidden,
+          layerId: faceLayerId,
         });
       }
     } else if (tag === '6419') {
@@ -373,12 +457,7 @@ export function extractGeometryFromNodes(
 
       const guidNode = findChildTag(nodesToSearch, '6819');
       if (guidNode && guidNode.payload.length === 16) {
-        let hex = '';
-        for (let i = 0; i < 16; i++) {
-          const h = guidNode.payload[i].toString(16).toUpperCase();
-          hex += h.length === 1 ? '0' + h : h;
-        }
-        guid = hex;
+        guid = guidFromWindowsBytes(guidNode.payload);
       }
 
       const defIdxNode = findChildTag(nodesToSearch, '6719');
@@ -390,7 +469,7 @@ export function extractGeometryFromNodes(
       if (nameNode) {
         try {
           const decoder = new TextDecoder('utf-8');
-          name = decoder.decode(nameNode.payload).replace(/\0/g, '').trim();
+          name = decoder.decode(nameNode.payload);
         } catch (e) {
           name = '';
           emitLog(options, 'debug', `Failed to decode instance name: ${(e as Error).message}`);
@@ -411,8 +490,21 @@ export function extractGeometryFromNodes(
       let instMatId: number | null = null;
       let instLayerId: number | null = null;
       let instHidden = false;
+      let instPid = '';
       const d007 = el.children.find((c) => c.tag === 'D007');
       if (d007) {
+        const dc05 = d007.children.find((c) => c.tag === 'DC05');
+        if (dc05 && dc05.payload.length > 0) {
+          let idb = dc05.payload;
+          if (idb.length >= 6 && idb[0] === 0xde && idb[1] === 0x05) {
+            const z = readU32(idb, 2);
+            if (z <= idb.length - 6) idb = idb.subarray(6, 6 + z);
+          }
+          for (let k = 0; k < idb.length; k++) {
+            const h = idb[k].toString(16).toUpperCase();
+            instPid += h.length === 1 ? '0' + h : h;
+          }
+        }
         const d107 = d007.children.find((c) => c.tag === 'D107');
         if (d107) {
           instMatId = parseVarInt(d107.payload, 0, d107.payload.length);
@@ -431,7 +523,9 @@ export function extractGeometryFromNodes(
       }
 
       builder.instances.push({
+        persistentId: instPid,
         offset: el.offset,
+        id: extractEntityId(el),
         refGuid: guid || '',
         refIdx: defIdx !== null ? defIdx : -1,
         name: name || '',
@@ -443,7 +537,8 @@ export function extractGeometryFromNodes(
       });
     } else if (tag === '6942') {
       // VFF guide line (9113 -> 6942 -> 6A42): 3 point doubles,
-      // 3 direction doubles, then the start/end distance parameters.
+      // 3 direction doubles, then the start/end distance parameters;
+      // 6842 -> D007 holds D307 (display flags, +0x01 hidden) and D207 (layer id).
       const body = findChildTag(el.children, '6A42');
       if (body && body.payload.length >= 64) {
         const p = body.payload;
@@ -457,19 +552,37 @@ export function extractGeometryFromNodes(
                 point[2] + direction[2] * distance,
               ]
             : null;
+        const flagsNode = findChildTag(el.children, 'D307');
+        const hidden = flagsNode && flagsNode.payload.length > 0 ? (flagsNode.payload[0] & 0x01) !== 0 : false;
+        const layerNode = findChildTag(el.children, 'D207');
+        const layerId =
+          layerNode && layerNode.payload.length > 0
+            ? parseVarInt(layerNode.payload, 0, layerNode.payload.length)
+            : null;
         builder.constructionLines.push({
           point,
           direction,
           start: endpoint(readF64(p, 48)),
           end: endpoint(readF64(p, 56)),
+          layerId,
+          hidden,
         });
       }
     } else if (tag === '6C42') {
       // VFF guide point (9213 -> 6C42 -> 6D42).
       const pos = findChildTag(el.children, '6D42');
       if (pos && pos.payload.length >= 24) {
+        const flagsNode = findChildTag(el.children, 'D307');
+        const hidden = flagsNode && flagsNode.payload.length > 0 ? (flagsNode.payload[0] & 0x01) !== 0 : false;
+        const layerNode = findChildTag(el.children, 'D207');
+        const layerId =
+          layerNode && layerNode.payload.length > 0
+            ? parseVarInt(layerNode.payload, 0, layerNode.payload.length)
+            : null;
         builder.constructionPoints.push({
           position: [readF64(pos.payload, 0), readF64(pos.payload, 8), readF64(pos.payload, 16)],
+          layerId,
+          hidden,
         });
       }
     } else if (el.children && el.children.length > 0) {
@@ -482,7 +595,9 @@ export function collectLayers(
   nodes: TlvNode[],
   layerIdToName: Map<number, string> = new Map(),
   options?: ParseOptions,
-  layerHidden?: Map<string, boolean>
+  layerHidden?: Map<string, boolean>,
+  layerStyles?: Map<string, number>,
+  layerFolderToName?: Map<string, string>
 ): Map<number, string> {
   for (const el of nodes) {
     if (el.tag === '993A') {
@@ -502,11 +617,37 @@ export function collectLayers(
             let lName = '';
             try {
               const decoder = new TextDecoder('utf-8');
-              lName = decoder.decode(nameNode.payload).replace(/\0/g, '').trim();
+              lName = decoder.decode(nameNode.payload);
             } catch (e) {
               emitLog(options, 'debug', `Failed to decode layer name for id ${lId}: ${(e as Error).message}`);
             }
             layerIdToName.set(lId, lName);
+
+            if (layerFolderToName) {
+              const matWrap = findChildTag(child.children, '8F3C');
+              if (matWrap && matWrap.payload.length >= 6) {
+                const pl = matWrap.payload;
+                let pos = 0;
+                while (pos <= pl.length - 6) {
+                  const subSize = readU32(pl, pos + 2);
+                  if (pos + 6 + subSize > pl.length) break;
+                  if (pl[pos] === 0xc8 && pl[pos + 1] === 0x32) {
+                    let ip = pos + 6;
+                    const iend = pos + 6 + subSize;
+                    while (ip <= iend - 6) {
+                      const iSize = readU32(pl, ip + 2);
+                      if (ip + 6 + iSize > iend) break;
+                      if (pl[ip] === 0xcc && pl[ip + 1] === 0x32) {
+                        const decoder = new TextDecoder('utf-8');
+                        layerFolderToName.set(decoder.decode(pl.subarray(ip + 6, ip + 6 + iSize)), lName);
+                      }
+                      ip += 6 + iSize;
+                    }
+                  }
+                  pos += 6 + subSize;
+                }
+              }
+            }
 
             // 8E3C: a single byte, 1 = hidden / 0 = visible - confirmed
             // byte-for-byte against a real production file's own Tags
@@ -522,15 +663,67 @@ export function collectLayers(
                 layerHidden.set(lName, hiddenNode.payload[0] === 1);
               }
             }
+            if (layerStyles) {
+              const styleNode = findChildTag(child.children, '913C');
+              if (styleNode && styleNode.payload.length > 0) {
+                const sp = styleNode.payload;
+                const sid =
+                  sp.length >= 6 && sp[0] === 0xDE && sp[1] === 0x05
+                    ? parseVarInt(sp, 6, readU32(sp, 2))
+                    : parseVarInt(sp, 0, sp.length);
+                if (sid) {
+                  layerStyles.set(lName, sid);
+                }
+              }
+            }
           }
         }
       }
     }
     if (el.children && el.children.length > 0) {
-      collectLayers(el.children, layerIdToName, options, layerHidden);
+      collectLayers(el.children, layerIdToName, options, layerHidden, layerStyles, layerFolderToName);
     }
   }
   return layerIdToName;
+}
+
+function collectLineStylesBuf(payload: Uint8Array, out: Map<number, string>): void {
+  const decoder = new TextDecoder('utf-8');
+  for (const [rtag, rbody] of tlvFlat(payload)) {
+    if (rtag === '7640') {
+      let id = 0;
+      let name = '';
+      for (const [ctag, cbody] of tlvFlat(rbody)) {
+        if (ctag === 'DC05' && cbody.length > 0) {
+          id =
+            cbody.length >= 6 && cbody[0] === 0xDE && cbody[1] === 0x05
+              ? parseVarInt(cbody, 6, readU32(cbody, 2))
+              : parseVarInt(cbody, 0, cbody.length);
+        } else if (ctag === '7740') {
+          name = decoder.decode(cbody);
+        }
+      }
+      if (id && name.length > 0) {
+        out.set(id, name);
+      }
+    } else if (rbody.length > 0) {
+      collectLineStylesBuf(rbody, out);
+    }
+  }
+}
+
+export function collectLineStyles(
+  nodes: TlvNode[],
+  lineStyles: Map<number, string> = new Map()
+): Map<number, string> {
+  for (const el of nodes) {
+    if (el.tag === '0802' && el.payload.length > 0) {
+      collectLineStylesBuf(el.payload, lineStyles);
+    } else if (el.children && el.children.length > 0) {
+      collectLineStyles(el.children, lineStyles);
+    }
+  }
+  return lineStyles;
 }
 
 export function collectDefs(
@@ -548,16 +741,11 @@ export function collectDefs(
       let shadowsFaceSun = false;
       for (const child of el.children) {
         if (child.tag === '7D15' && child.payload.length === 16) {
-          let hex = '';
-          for (let i = 0; i < 16; i++) {
-            const h = child.payload[i].toString(16).toUpperCase();
-            hex += h.length === 1 ? '0' + h : h;
-          }
-          guid = hex;
+          guid = guidFromWindowsBytes(child.payload);
         } else if (child.tag === '7E15') {
           try {
             const decoder = new TextDecoder('utf-8');
-            name = decoder.decode(child.payload).replace(/\0/g, '').trim();
+            name = decoder.decode(child.payload);
           } catch (e) {
             name = '';
             emitLog(options, 'debug', `Failed to decode definition name: ${(e as Error).message}`);
@@ -599,6 +787,7 @@ export function collectDefs(
           isGroup,
           alwaysFacesCamera: facesCamera,
           shadowsFaceSun,
+          attributeDictionaries: entityAttributeDictionaries(el.children, options),
           builder,
         });
       }
@@ -649,16 +838,16 @@ export function extractDynamicProperties(d007: TlvNode, options?: ParseOptions):
         // Property key name (UTF-8 string)
         try {
           const decoder = new TextDecoder('utf-8');
-          currentKey = decoder.decode(n.payload).replace(/\0/g, '').trim();
+          currentKey = decoder.decode(n.payload);
         } catch (e) {
           currentKey = null;
           emitLog(options, 'debug', `Failed to decode dynamic property key: ${(e as Error).message}`);
         }
-      } else if (tag === 'AD38' && currentKey) {
+      } else if (tag === 'AD38' && currentKey !== null) {
         // Property value (UTF-8 string) matching preceding key
         try {
           const decoder = new TextDecoder('utf-8');
-          const val = decoder.decode(n.payload).replace(/\0/g, '').trim();
+          const val = decoder.decode(n.payload);
           properties[currentKey] = val;
         } catch (e) {
           emitLog(
@@ -685,7 +874,7 @@ export function extractDynamicProperties(d007: TlvNode, options?: ParseOptions):
 // flat 3-tuple (B438 Point3d / B538 Vector3d), a recursively-decoded
 // array (AE38), or null (an unrecognized tag, or an A438 with no value
 // child at all).
-export type VffAttrValue = string | number | [number, number, number] | VffAttrValue[] | null;
+export type VffAttrValue = string | number | boolean | [number, number, number] | VffAttrValue[] | null;
 
 // AF38 (Length) and A938 (plain Float) both encode as a flat 8-byte
 // float64 but are genuinely different tags - real SketchUp/FrameBuilder
@@ -708,13 +897,16 @@ export function decodeVffAttrValue(a438Node: TlvNode): VffAttrValue {
   const payload = child.payload;
   if (tag === 'AD38') {
     try {
-      return new TextDecoder('utf-8').decode(payload).replace(/\0/g, '').trim();
+      return new TextDecoder('utf-8').decode(payload);
     } catch {
       return null;
     }
   }
+  if (tag === 'AA38' && payload.length === 1) return payload[0] !== 0;
   if (VFF_ATTR_DOUBLE_TAGS.has(tag) && payload.length === 8) return readF64(payload, 0);
   if (tag === 'A738' && payload.length === 4) return readI32(payload, 0);
+  // a time: Unix seconds, unsigned as in classic files
+  if (tag === 'AC38' && payload.length === 4) return readI32(payload, 0) >>> 0;
   if ((tag === 'B438' || tag === 'B538') && payload.length === 24) {
     return [readF64(payload, 0), readF64(payload, 8), readF64(payload, 16)];
   }
@@ -731,6 +923,7 @@ export function decodeVffAttrValue(a438Node: TlvNode): VffAttrValue {
  */
 export function stringifyVffAttrValue(value: VffAttrValue): string {
   if (value === null || value === undefined) return '';
+  if (typeof value === 'boolean') return value ? '1' : '0';
   if (Array.isArray(value)) {
     return value.map((v) => stringifyVffAttrValue(v)).join(',');
   }
@@ -791,12 +984,12 @@ export function extractAttributeDictionaries(
       if (tag === 'B636') {
         try {
           const decoder = new TextDecoder('utf-8');
-          currentKey = decoder.decode(n.payload).replace(/\0/g, '').trim();
+          currentKey = decoder.decode(n.payload);
         } catch (e) {
           currentKey = null;
           emitLog(options, 'debug', `Failed to decode attribute dictionary key: ${(e as Error).message}`);
         }
-      } else if (tag === 'A438' && currentKey) {
+      } else if (tag === 'A438' && currentKey !== null) {
         entries[currentKey] = decodeVffAttrValue(n);
         currentKey = null;
       } else if (n.children && n.children.length > 0) {
@@ -811,7 +1004,7 @@ export function extractAttributeDictionaries(
         let name = '';
         try {
           const decoder = new TextDecoder('utf-8');
-          name = decoder.decode(nodes[i].payload).replace(/\0/g, '').trim();
+          name = decoder.decode(nodes[i].payload);
         } catch (e) {
           emitLog(options, 'debug', `Failed to decode attribute dictionary name: ${(e as Error).message}`);
         }
@@ -829,6 +1022,22 @@ export function extractAttributeDictionaries(
 
   walk(propElements);
   return dictionaries;
+}
+
+/**
+ * Every attribute dictionary on the entity whose direct children are `nodes`
+ * (a component definition `7C15` or the model `F601`): reads only its direct
+ * `8813` entity base -> `D007`, never child instances/faces/edges.
+ */
+export function entityAttributeDictionaries(
+  nodes: TlvNode[],
+  options?: ParseOptions
+): Record<string, Record<string, VffAttrValue>> {
+  const entity = nodes.find((n) => n.tag === '8813');
+  if (!entity) return {};
+  const d007 = entity.children.find((n) => n.tag === 'D007');
+  if (!d007) return {};
+  return extractAttributeDictionaries(d007, options);
 }
 
 // Matches SketchUp's own auto-generated placeholder definition names
@@ -959,10 +1168,10 @@ export function parseMaterialXml(xmlText: string): {
     const attrRegex = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
     const m = attrsString.match(attrRegex);
     const raw = m ? (m[1] !== undefined ? m[1] : m[2]) : null;
-    return raw === null ? null : decodeXmlEntities(raw);
+    return raw === null ? null : decodeXmlEntities(raw.replace(/\r\n?/g, '\n'));
   };
 
-  const name = getAttr('name') || 'unknown';
+  const name = getAttr('name') ?? 'unknown';
   const colorRed = parseInt(getAttr('colorRed') || '128', 10);
   const colorGreen = parseInt(getAttr('colorGreen') || '128', 10);
   const colorBlue = parseInt(getAttr('colorBlue') || '128', 10);
@@ -1137,4 +1346,45 @@ export function resolveTextureBytes(
   }
 
   return { data, filename: resolvedFilename };
+}
+
+export interface FaceLayerSummary {
+  uniformLayer: string | null;
+  hasUntaggedFace: boolean;
+}
+
+/**
+ * Summarize a definition's face layers once per definition: `uniformLayer` is
+ * set only when every face of the definition has the same tag (other than
+ * `Layer0`); `hasUntaggedFace` records whether at least one face has no
+ * explicit non-`Layer0` tag.
+ */
+export function summarizeFaceLayers(
+  builder: GeometryBuilder,
+  layerIdToName: Map<number, string>
+): FaceLayerSummary {
+  if (builder.faces.size === 0) {
+    return { uniformLayer: null, hasUntaggedFace: false };
+  }
+  let allSame = true;
+  let hasUntaggedFace = false;
+  let commonName: string | null = null;
+  for (const f of builder.faces.values()) {
+    const lid = f.layerId;
+    const fname = lid ? (layerIdToName.get(lid) ?? '') : '';
+    if (fname && fname !== 'Layer0') {
+      if (commonName === null) {
+        commonName = fname;
+      } else if (fname !== commonName) {
+        allSame = false;
+      }
+    } else {
+      allSame = false;
+      hasUntaggedFace = true;
+    }
+  }
+  return {
+    uniformLayer: allSame ? commonName : null,
+    hasUntaggedFace,
+  };
 }
