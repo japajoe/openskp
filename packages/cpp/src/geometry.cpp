@@ -59,17 +59,6 @@ static std::string text(const ByteBuffer& p) {
   return {reinterpret_cast<const char*>(p.data()), p.size()};
 }
 
-static std::string hex(const ByteBuffer& p) {
-  static char h[] = "0123456789ABCDEF";
-  std::string s;
-  s.reserve(p.size() * 2);
-  for (auto b : p) {
-    s += h[b >> 4];
-    s += h[b & 15];
-  }
-  return s;
-}
-
 static const ByteBuffer* flat_find(const std::vector<std::pair<std::string, ByteBuffer>>& s,
                                    const std::string& t) {
   for (auto& v : s)
@@ -275,13 +264,16 @@ void collect_geometry(const std::vector<TlvNode>& es, GeometryBuilder& b) {
         if (auto* drawing = find_node(e.children, "D007"))
           if (auto* attrs = find_node(drawing->children, "DC05"))
             extract_attribute_dictionaries(attrs->payload, b.edge_dictionaries[*id]);
-        for (auto& z : e.children)
-          if (z.tag == "D007")
-            for (auto& w : z.children)
+        for (auto& z : e.children) {
+          if (z.tag == "D007") {
+            for (auto& w : z.children) {
               if (w.tag == "D307" && !w.payload.empty())
                 b.edge_flags[*id] = w.payload[0];
               else if (w.tag == "D207" && !w.payload.empty())
                 b.edge_layers[*id] = std::to_string(parse_varint(w.payload, 0, w.payload.size()));
+            }
+          }
+        }
         // BB0B = the parent Curve's entity id (Edge#curve).
         auto* bb = find_node(e.children, "BB0B");
         if (bb && !bb->payload.empty()) {
@@ -365,7 +357,7 @@ void collect_geometry(const std::vector<TlvNode>& es, GeometryBuilder& b) {
         for (auto& x : e.children)
           if (x.tag == "AF0D" && !x.payload.empty())
             f.back_material_id = parse_varint(x.payload, 0, x.payload.size());
-        b.faces[*id] = std::move(f);
+        b.add_face(*id, std::move(f));
       }
     } else if (e.tag == "6419") {
       RawInstance i;
@@ -444,13 +436,23 @@ void collect_geometry(const std::vector<TlvNode>& es, GeometryBuilder& b) {
         b.construction_lines.push_back(std::move(cl));
       }
     } else if (e.tag == "6C42") {
-      // VFF CConstructionPoint (list `9213`): 6D42 position, 6E42 a second
-      // 3×f64 block (often zeros, not decoded), 6F42 u8.
+      // VFF CConstructionPoint (list `9213`): 6D42 position, 6E42 the from
+      // position, 6F42 u8 set when SketchUp draws the point as a line back to
+      // it (SketchUp 2027 ground truth: a Tape Measure point from the origin
+      // stores a zero 6E42 with the flag set; Ruby's add_cpoint stores zeros
+      // and a clear flag).
       auto* p = find_node(e.children, "6D42");
       if (p && p->payload.size() >= 24) {
         ConstructionPoint cp;
         cp.persistent_id = entity_id(e).value_or(0);
         cp.position = {read_f64(p->payload, 0), read_f64(p->payload, 8), read_f64(p->payload, 16)};
+        if (auto* from = find_node(e.children, "6E42"); from && from->payload.size() >= 24) {
+          cp.from_position = {read_f64(from->payload, 0), read_f64(from->payload, 8),
+                              read_f64(from->payload, 16)};
+        }
+        if (auto* flag = find_node(e.children, "6F42"); flag && !flag->payload.empty()) {
+          cp.display_as_line = flag->payload[0] != 0;
+        }
         read_guide_drawbase(e, cp);
         b.construction_points.push_back(std::move(cp));
       }

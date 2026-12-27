@@ -205,6 +205,60 @@ namespace OpenSkp.Tests
             Assert.Equal(3, face.Loops.Count);
         }
 
+        private static List<List<(double X, double Y, double Z)>> ReadBackLoops(
+            (double, double, double)[] wall, (double, double, double)[] hole)
+        {
+            var builder = SkpCreate.NewFile();
+            builder.AddFace(wall, holes: new[] { hole });
+            var root = SkpFile.Parse(builder.ToBytes()).Root;
+            return root.Faces.Values.Single().Loops.Select(loop => loop.Select(coEdge =>
+            {
+                var edge = root.Edges[coEdge.EdgeId];
+                var v = root.Vertices[coEdge.Orientation == 1 ? edge.V1Id : edge.V2Id];
+                return (v.X, v.Y, v.Z);
+            }).ToList()).ToList();
+        }
+
+        private static double NewellZ(IReadOnlyList<(double X, double Y, double Z)> ring)
+        {
+            double z = 0;
+            for (int i = 0; i < ring.Count; i++)
+            {
+                var p = ring[i];
+                var q = ring[(i + 1) % ring.Count];
+                z += (p.X - q.X) * (p.Y + q.Y);
+            }
+            return z;
+        }
+
+        // SketchUp always saves a hole wound opposite to its face's outer
+        // boundary and readers can depend on it (#815), so the writer
+        // reverses a hole passed wound the same way as the boundary.
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public void HoleIsSavedWoundOppositeToTheOuterBoundary(bool flipWall, bool flipHole)
+        {
+            var wall = new (double, double, double)[] { (0, 0, 0), (200, 0, 0), (200, 100, 0), (0, 100, 0) };
+            var window = new (double, double, double)[] { (80, 30, 0), (120, 30, 0), (120, 70, 0), (80, 70, 0) };
+            if (flipWall) Array.Reverse(wall);
+            if (flipHole) Array.Reverse(window);
+            var loops = ReadBackLoops(wall, window);
+            Assert.Equal(wall, loops[0]);
+            Assert.Equal(4, loops[1].Count);
+            Assert.True(NewellZ(loops[0]) * NewellZ(loops[1]) < 0);
+        }
+
+        [Fact]
+        public void HoleAlreadyWoundOppositeIsWrittenUnchanged()
+        {
+            var wall = new (double, double, double)[] { (0, 0, 0), (200, 0, 0), (200, 100, 0), (0, 100, 0) };
+            var opposite = new (double, double, double)[] { (80, 70, 0), (120, 70, 0), (120, 30, 0), (80, 30, 0) };
+            Assert.Equal(opposite, ReadBackLoops(wall, opposite)[1]);
+        }
+
         [Fact]
         public void HoleOffPlaneThrows()
         {
@@ -267,6 +321,41 @@ namespace OpenSkp.Tests
             finally
             {
                 File.Delete(pngPath);
+            }
+        }
+
+        [Fact]
+        public void FolderOfATextureOrImageIsNotStored()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "private-folder-" + Guid.NewGuid());
+            Directory.CreateDirectory(folder);
+            string pngPath = Path.Combine(folder, "tex.png");
+            File.WriteAllBytes(pngPath, TinyPng());
+            try
+            {
+                var classic = SkpCreate.NewFile();
+                int brick = classic.AddTextureMaterial("Brick", pngPath);
+                classic.AddTextureMaterial("Chosen", pngPath, filename: "C:/Textures/tex.png");
+                classic.AddImage(pngPath, 48, 36);
+                classic.AddFace(Square(), material: brick);
+                byte[] bytes = classic.ToBytes();
+                Assert.DoesNotContain("private-folder", System.Text.Encoding.Unicode.GetString(bytes));
+                Assert.DoesNotContain("private-folder", System.Text.Encoding.Unicode.GetString(bytes, 1, bytes.Length - 1));
+                var materials = SkpFile.Parse(bytes).Materials;
+                Assert.Equal("tex.png", materials.Single(m => m.Name == "Brick").Texture!.Filename);
+                Assert.Equal("C:/Textures/tex.png", materials.Single(m => m.Name == "Chosen").Texture!.Filename);
+
+                var vff = SkpCreate.NewVffFile();
+                int tex = vff.AddTextureMaterial("Brick", pngPath);
+                vff.AddTextureMaterial("Chosen", pngPath, filename: "C:/Textures/tex.png");
+                vff.AddFace(Square(), material: tex);
+                var stored = SkpFile.Parse(vff.ToBytes()).Materials;
+                Assert.Equal("tex.png", stored.Single(m => m.Name == "Brick").Texture!.Filename);
+                Assert.Equal("C:/Textures/tex.png", stored.Single(m => m.Name == "Chosen").Texture!.Filename);
+            }
+            finally
+            {
+                Directory.Delete(folder, true);
             }
         }
 
@@ -962,6 +1051,31 @@ namespace OpenSkp.Tests
         }
 
         [Fact]
+        public void RgbaAlphaBelow255BecomesOpacityAndExplicitOpacityWins()
+        {
+            var builder = SkpCreate.NewFile();
+            int glass = builder.AddMaterial("Glass", (170, 205, 225, 90));
+            int explicitMat = builder.AddMaterial("Explicit", (170, 205, 225, 90), opacity: 0.5);
+            int solid = builder.AddMaterial("Solid", (10, 20, 30));
+            builder.AddFace(Square(), material: glass);
+            builder.AddFace(
+                new (double, double, double)[] { (0, 0, 10), (100, 0, 10), (100, 100, 10), (0, 100, 10) },
+                material: explicitMat);
+            builder.AddFace(
+                new (double, double, double)[] { (0, 0, 20), (100, 0, 20), (100, 100, 20), (0, 100, 20) },
+                material: solid);
+
+            var model = SkpFile.Parse(builder.ToBytes());
+            var byName = model.Materials.ToDictionary(m => m.Name);
+            Assert.Equal((170, 205, 225, 255), byName["Glass"].Color);
+            Assert.InRange(byName["Glass"].Transparency, 90.0 / 255.0 - 1e-9, 90.0 / 255.0 + 1e-9);
+            Assert.Equal((170, 205, 225, 255), byName["Explicit"].Color);
+            Assert.InRange(byName["Explicit"].Transparency, 0.5 - 1e-9, 0.5 + 1e-9);
+            Assert.Equal((10, 20, 30, 255), byName["Solid"].Color);
+            Assert.Equal(1.0, byName["Solid"].Transparency);
+        }
+
+        [Fact]
         public void CircleIsRealArcCurveFace()
         {
             var builder = SkpCreate.NewFile();
@@ -1068,15 +1182,17 @@ namespace OpenSkp.Tests
         public void ScaffoldResourceMatchesExpectedHash()
         {
             // Guards against BlankDocumentBuilder.BuildBlankV17() drifting from
-            // the expected classic v17 empty document. NewFile() validates the
-            // SHA-256 digest on construction; this test also checks byte-for-byte
-            // agreement with the reader fixture.
+            // the pinned OpenSKP classic v17 empty document SHA-256.
             var doc = BlankDocumentBuilder.BuildBlankV17();
-            var fixture = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "fixtures", "blank_v17.skp"));
-            Assert.Equal(fixture, doc.Data);
+            Assert.Equal(6068, doc.Data.Length);
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                string digest = BitConverter.ToString(sha.ComputeHash(doc.Data)).Replace("-", "").ToLowerInvariant();
+                Assert.Equal("2952885516eba6a4266678ba84e5b62d0538ca2630a6d1a98c7e218f5eab90a5", digest);
+            }
             var builder = SkpCreate.NewFile();
             builder.AddFace(Square());
-            Assert.True(builder.ToBytes().Length > 0);
+            Assert.Equal(6421, builder.ToBytes().Length);
         }
 
         private static uint PidCounter(byte[] data) => BitConverter.ToUInt32(data, CreateConstants.PidCounterPos);
@@ -1104,25 +1220,25 @@ namespace OpenSkp.Tests
             builder.AddInstance(b, translation: (0, 0, 100));
             var data = builder.ToBytes();
 
-            Assert.Equal(18L, builder._pidStart);
+            Assert.Equal(6L, builder._pidStart);
             Assert.True(builder._pidStart < builder.NextPid());
             Assert.Equal(builder.NextPid(), (long)PidCounter(data));
-            Assert.Equal(52u, PidCounter(data));
+            Assert.Equal(40u, PidCounter(data));
         }
 
         [Fact]
         public void GroupsWithoutMaterialsOrLayersStillRaiseTheHeaderCounter()
         {
-            // The scaffold's counter is 18; a file of two groups allocates ids
-            // 18..39 (nextPid == 40).
+            // The blank document's counter is 6; a file of two groups allocates ids
+            // 6..27 (nextPid == 28).
             var builder = SkpCreate.NewFile();
             using (var one = builder.AddGroup("one")) one.AddFace(Square());
             using (var two = builder.AddGroup("two")) two.AddFace(Square(x0: 60));
             var data = builder.ToBytes();
 
-            Assert.True(PidCounter(data) > 18u);
+            Assert.True(PidCounter(data) > 6u);
             Assert.Equal(builder.NextPid(), (long)PidCounter(data));
-            Assert.Equal(40u, PidCounter(data));
+            Assert.Equal(28u, PidCounter(data));
         }
 
         [Fact]
@@ -1208,12 +1324,12 @@ namespace OpenSkp.Tests
             try
             {
                 var builder = SkpCreate.NewFile();
-                Assert.Equal(18L, builder._pidStart);
+                Assert.Equal(6L, builder._pidStart);
                 int brick = builder.AddTextureMaterial("Brick", pngPath);
                 builder.AddFace(Square(), material: brick);
                 var model = SkpFile.Parse(builder.ToBytes());
                 var mat = Assert.Single(model.Materials);
-                Assert.Equal((255, 255, 255, 255), mat.Color);
+                Assert.Equal((0, 0, 0, 255), mat.Color);
                 Assert.False(mat.Colorized);
             }
             finally
@@ -1489,6 +1605,88 @@ namespace OpenSkp.Tests
             }
         }
 
+        [Fact]
+        public void TexturedMaterialAverageColorPngAndWhiteFallbackForJpegAndTiff()
+        {
+            static byte[] FromHex(string hex)
+            {
+                var bytes = new byte[hex.Length / 2];
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+                }
+                return bytes;
+            }
+
+            byte[] pngFrac = FromHex(
+                "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73" +
+                "0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2" +
+                "0000000049454e44ae426082");
+            byte[] pngRgba = FromHex(
+                "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24" +
+                "0000001849444154789c633c91a2f19f8181818191e1d70910cd00002f850418ec31f950" +
+                "0000000049454e44ae426082");
+            byte[] jpgTile = FromHex(
+                "ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202" +
+                "0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00" +
+                "4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a" +
+                "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f00000105" +
+                "01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d" +
+                "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526" +
+                "2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485" +
+                "868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6" +
+                "d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000" +
+                "0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107" +
+                "61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344" +
+                "45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798" +
+                "999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9" +
+                "eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9");
+            byte[] tifSolid = FromHex(
+                "49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000" +
+                "03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300" +
+                "000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800" +
+                "08003c8cd23c8cd23c8cd23c8cd2");
+
+            string dir = Path.Combine(Path.GetTempPath(), "openskp-texcol-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string pFrac = Path.Combine(dir, "frac.png");
+                string pRgba = Path.Combine(dir, "rgba.png");
+                string pJpg = Path.Combine(dir, "tile.jpg");
+                string pTif = Path.Combine(dir, "solid.tif");
+                File.WriteAllBytes(pFrac, pngFrac);
+                File.WriteAllBytes(pRgba, pngRgba);
+                File.WriteAllBytes(pJpg, jpgTile);
+                File.WriteAllBytes(pTif, tifSolid);
+
+                var b = SkpCreate.NewFile();
+                int mFrac = b.AddTextureMaterial("PngFrac", pFrac, filename: "frac.png");
+                int mRgba = b.AddTextureMaterial("PngRgba", pRgba, filename: "rgba.png");
+                int mJpg = b.AddTextureMaterial("JpgTile", pJpg, filename: "tile.jpg");
+                int mTif = b.AddTextureMaterial("TifSolid", pTif, filename: "solid.tif");
+                int[] mats = { mFrac, mRgba, mJpg, mTif };
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    double x0 = i * 20.0;
+                    b.AddFace(new (double, double, double)[] { (x0, 0, 0), (x0 + 10, 0, 0), (x0 + 10, 10, 0) }, material: mats[i]);
+                }
+
+                byte[] raw = b.ToBytes();
+                var parsed = SkpFile.Parse(raw);
+                var byName = parsed.Materials.ToDictionary(m => m.Name, m => m.Color);
+                Assert.Equal((140, 140, 95, 255), byName["PngFrac"]);
+                Assert.Equal((100, 175, 120, 255), byName["PngRgba"]);
+                Assert.Equal((255, 255, 255, 255), byName["JpgTile"]);
+                Assert.Equal((255, 255, 255, 255), byName["TifSolid"]);
+                Assert.NotEqual(-1, IndexOfBytes(raw, new byte[] { 100, 175, 120, 127, 0, 100, 175, 120, 255 }));
+            }
+            finally
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
+        }
+
         private static int IndexOfBytes(byte[] haystack, byte[] needle)
         {
             for (int i = 0; i <= haystack.Length - needle.Length; i++)
@@ -1503,8 +1701,172 @@ namespace OpenSkp.Tests
             return -1;
         }
 
-        // 1x1 transparent PNG.
+        // 1x1 opaque black PNG (greyscale + alpha, LA = (0, 255)).
         private static byte[] TinyPng() => Convert.FromBase64String(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+
+        [Fact]
+        public void TexturedMaterialFromBytesRoundTrips()
+        {
+            var b = SkpCreate.NewFile();
+            byte[] png = TinyPng();
+            int brick = b.AddTextureMaterialBytes("Brick", png, new TextureMaterialOptions
+            {
+                AppliedWidth = 24.0,
+                AppliedHeight = 12.0,
+            });
+            Assert.Equal(brick, b.AddTextureMaterialBytes("Brick", png));
+            byte[] jpgBytes = { 0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, (byte)'J', (byte)'F', (byte)'I', (byte)'F', 0xFF, 0xD9 };
+            int tile = b.AddTextureMaterialBytes("Tile", jpgBytes);
+            byte[] tifBytes = { (byte)'I', (byte)'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00 };
+            int scan = b.AddTextureMaterialBytes("Scan", tifBytes);
+            int custom = b.AddTextureMaterialBytes("Custom", png, filename: "assets/brick_albedo.png");
+
+            b.AddFace(Square(), material: brick, backMaterial: tile);
+            b.AddFace(Square(x0: 200), material: scan, backMaterial: custom);
+
+            var model = SkpFile.Parse(b.ToBytes());
+            Assert.Equal(4, model.Materials.Count);
+            var mat = model.Materials[0];
+            Assert.Equal("Brick", mat.Name);
+            Assert.NotNull(mat.Texture);
+            Assert.Equal(png, mat.Texture!.Data);
+            Assert.Equal("Brick.png", mat.Texture.Filename);
+            Assert.Equal(24.0, mat.Texture.Width);
+            Assert.Equal(12.0, mat.Texture.Height);
+            Assert.Equal("Tile.jpg", model.Materials[1].Texture!.Filename);
+            Assert.Equal("Scan.tif", model.Materials[2].Texture!.Filename);
+            Assert.Equal("assets/brick_albedo.png", model.Materials[3].Texture!.Filename);
+        }
+
+        [Fact]
+        public void TexturedMaterialFromBytesRejectsEmptyUnknownAndOutOfOrder()
+        {
+            var b = SkpCreate.NewFile();
+            Assert.Throws<SkpWriteException>(() => b.AddTextureMaterialBytes("Empty", Array.Empty<byte>()));
+            Assert.Throws<SkpWriteException>(() => b.AddTextureMaterialBytes("Gif", System.Text.Encoding.ASCII.GetBytes("GIF89a")));
+            b.AddFace(Square());
+            Assert.Throws<SkpWriteException>(() => b.AddTextureMaterialBytes("TooLate", TinyPng()));
+        }
+
+        [Fact]
+        public void PolylineLayerRoundTripsOnEveryEdgeAndRejectsForeignHandle()
+        {
+            var b = SkpCreate.NewFile();
+            int walls = b.AddLayer("Walls");
+            ComponentDefinitionBuilder room;
+            using (room = b.AddComponentDefinition("Room"))
+            {
+                room.AddPolyline(new (double, double, double)[] { (0, 0, 0), (5, 0, 0), (5, 5, 0) }, new PolylineOptions { Layer = walls });
+            }
+            b.AddInstance(room);
+            b.AddPolyline(new (double, double, double)[] { (0, 0, 0), (10, 0, 0), (10, 10, 0) }, new PolylineOptions { Layer = walls });
+            b.AddPolyline(new (double, double, double)[] { (0, 20, 0), (10, 20, 0) });
+
+            var model = SkpFile.Parse(b.ToBytes());
+            Assert.Equal(3, model.Root.Edges.Count);
+            Assert.Equal(2, model.Root.Edges.Values.Count(e => e.Layer == "Walls"));
+            Assert.Equal(1, model.Root.Edges.Values.Count(e => string.IsNullOrEmpty(e.Layer) || e.Layer == "Layer0"));
+            var roomDef = model.Definitions.Values.First(d => d.Name == "Room");
+            Assert.Equal(2, roomDef.Edges.Count);
+            Assert.All(roomDef.Edges.Values, e => Assert.Equal("Walls", e.Layer));
+
+            var bad = SkpCreate.NewFile();
+            Assert.Throws<SkpWriteException>(() => bad.AddPolyline(new (double, double, double)[] { (0, 0, 0), (10, 0, 0) }, new PolylineOptions { Layer = 42 }));
+        }
+
+        [Fact]
+        public void DimensionTextOverrideRoundTrips()
+        {
+            var b = SkpCreate.NewFile();
+            ComponentDefinitionBuilder room;
+            using (room = b.AddComponentDefinition("Room"))
+            {
+                room.AddFace(Square());
+                room.AddDimension((0, 0, 0), (10, 0, 0), (0, -5, 0), new DimensionOptions { Text = "Stud A" });
+            }
+            b.AddInstance(room);
+            b.AddFace(Square());
+            b.AddDimension((0, 0, 0), (10, 0, 0), (0, -5, 0), new DimensionOptions { Text = "Wall A" });
+            b.AddDimension((0, 0, 0), (0, 10, 0), (-5, 0, 0), new DimensionOptions());
+
+            var model = SkpFile.Parse(b.ToBytes());
+            Assert.Equal(2, model.Root.Dimensions.Count);
+            Assert.Equal("Wall A", model.Root.Dimensions[0].Text);
+            Assert.Equal("", model.Root.Dimensions[1].Text);
+            var roomDef = model.Definitions.Values.First(d => d.Name == "Room");
+            Assert.Single(roomDef.Dimensions);
+            Assert.Equal("Stud A", roomDef.Dimensions[0].Text);
+        }
+
+        [Fact]
+        public void SectionPlaneOptionsRoundTripAndInsideComponentDefinition()
+        {
+            var b = SkpCreate.NewFile();
+            int cuts = b.AddLayer("Cuts");
+            ComponentDefinitionBuilder room;
+            using (room = b.AddComponentDefinition("Room"))
+            {
+                room.AddFace(Square());
+                room.AddSectionPlane((0, 0, 3), (0, 0, -1), new SectionPlaneOptions { Layer = cuts, Hidden = true });
+            }
+            b.AddInstance(room);
+            b.AddFace(Square());
+            b.AddSectionPlane((0, 0, 5), (0, 0, 1), new SectionPlaneOptions { Layer = cuts, Hidden = true, Locked = true });
+            b.AddSectionPlane((0, 5, 0), (0, 1, 0));
+
+            var model = SkpFile.Parse(b.ToBytes());
+            Assert.Equal(2, model.Root.SectionPlanes.Count);
+            Assert.Equal("Cuts", model.Root.SectionPlanes[0].Layer);
+            Assert.True(model.Root.SectionPlanes[0].Hidden);
+            Assert.False(model.Root.SectionPlanes[1].Hidden);
+            Assert.NotEqual("Cuts", model.Root.SectionPlanes[1].Layer);
+
+            var roomDef = model.Definitions.Values.First(d => d.Name == "Room");
+            Assert.Single(roomDef.SectionPlanes);
+            Assert.Equal("Cuts", roomDef.SectionPlanes[0].Layer);
+            Assert.True(roomDef.SectionPlanes[0].Hidden);
+
+            var bad = SkpCreate.NewFile();
+            bad.AddFace(Square());
+            Assert.Throws<SkpWriteException>(() => bad.AddSectionPlane((0, 0, 0), (0, 0, 1), new SectionPlaneOptions { Layer = 42 }));
+        }
+
+        [Fact]
+        public void ComponentAndRootAnnotationsShareSingleSkFont()
+        {
+            var b = SkpCreate.NewFile();
+            ComponentDefinitionBuilder room;
+            using (room = b.AddComponentDefinition("Room"))
+            {
+                room.AddFace(Square());
+                room.AddDimension((0, 0, 0), (100, 0, 0), (0.0, -8.0, 0.0), text: "Stud A");
+                room.AddText("In definition", (0, 0, 0));
+            }
+            b.AddInstance(room);
+            b.AddFace(Square());
+            b.AddDimension((0, 0, 0), (100, 0, 0), (0.0, -12.0, 0.0), text: "Wall A");
+            b.AddText("At root", (50, 50, 0));
+
+            byte[] raw = b.ToBytes();
+            byte[] verdanaUtf16 = System.Text.Encoding.Unicode.GetBytes("Verdana");
+            int verdanaCount = 0;
+            for (int i = 0; i <= raw.Length - verdanaUtf16.Length; i++)
+            {
+                if (raw.AsSpan(i, verdanaUtf16.Length).SequenceEqual(verdanaUtf16))
+                {
+                    verdanaCount++;
+                    i += verdanaUtf16.Length - 1;
+                }
+            }
+            Assert.Equal(3, verdanaCount);
+
+            var model = SkpFile.Parse(raw);
+            var roomDef = model.Definitions.Values.First(d => d.Name == "Room");
+            Assert.Equal(new[] { "Stud A" }, roomDef.Dimensions.Select(d => d.Text).ToArray());
+            Assert.Equal(new[] { "In definition" }, roomDef.Texts.Select(t => t.Text).ToArray());
+            Assert.Equal(new[] { "Wall A" }, model.Root.Dimensions.Select(d => d.Text).ToArray());
+            Assert.Equal(new[] { "At root" }, model.Root.Texts.Select(t => t.Text).ToArray());
+        }
     }
 }

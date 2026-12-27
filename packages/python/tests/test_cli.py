@@ -110,7 +110,9 @@ def test_convert_all_supported_formats(
     ext: str,
 ) -> None:
     out_file = tmp_path / f"chair_and_table{ext}"
-    rc = openskp.main(["convert", str(CHAIR_AND_TABLE), str(out_file)])
+    # The sample is not geo-located, so a .kmz needs to be told where it goes.
+    placement = ["--latitude", "40.0", "--longitude", "-105.2"] if ext == ".kmz" else []
+    rc = openskp.main(["convert", str(CHAIR_AND_TABLE), str(out_file), *placement])
     assert rc == 0
     out, err = capsys.readouterr()
     assert err == ""
@@ -127,6 +129,12 @@ def test_convert_all_supported_formats(
         assert out_file.read_bytes()[:4] == b"glTF"
     elif ext == ".obj":
         assert (tmp_path / "chair_and_table.mtl").is_file()
+    elif ext == ".dae":
+        assert b"<COLLADA" in out_file.read_bytes()[:200]
+    elif ext == ".kmz":
+        assert out_file.read_bytes()[:2] == b"PK"
+    elif ext == ".usda":
+        assert out_file.read_text(encoding="utf-8").startswith("#usda 1.0")
 
 
 def test_convert_uppercase_extension(tmp_path: pathlib.Path) -> None:
@@ -262,3 +270,35 @@ def test_subprocess_info_non_ascii_tag_under_cp1252(tmp_path: pathlib.Path) -> N
     assert proc.stderr == ""
     assert "Version:        17.0.1" in proc.stdout
     assert "ünicode ??" in proc.stdout
+
+
+def test_info_escapes_control_characters_in_tag_and_material_names(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A name read from the file reaches the terminal escaped, never raw.
+
+    Tag and material names are attacker-controlled in a downloaded ``.skp``.
+    Printed as-is, a tag name holding a newline forges an extra row in the
+    info table and a material name holding an ANSI escape drives the
+    terminal, so both are escaped the way ``openskp diff`` already escapes
+    the names it prints.
+    """
+    builder = openskp.create()
+    material = builder.add_material("Red\x1b[31m", (255, 0, 0))
+    tag = builder.add_layer("evil\nTag list: forged")
+    builder.add_face(
+        [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)],
+        layer=tag,
+        material=material,
+    )
+    skp_path = tmp_path / "control_names.skp"
+    builder.save(skp_path)
+
+    rc = openskp.main(["info", str(skp_path)])
+    assert rc == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert "\x1b" not in out
+    assert "evil\\nTag list: forged" in out
+    assert "Red\\x1b[31m" in out
+    assert not any(line.startswith("Tag list: forged") for line in out.splitlines())

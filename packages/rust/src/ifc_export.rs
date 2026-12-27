@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::scene::{GlbPrimitive, Scene};
+use crate::scene::{GlbPrimitive, InstanceNode, Scene};
 
 /// Metres to millimetres - the default `scale` for [`to_ifc`], since the file
 /// always declares its length unit as millimetres (see the `IFCSIUNIT` it
@@ -38,6 +38,15 @@ pub const METRES_TO_MM: f64 = 1000.0;
 /// display name and layer name, returns `(STEP_ENTITY_TYPE, IFC_CLASS_NAME)`,
 /// e.g. `("IFCCOLUMN", "IfcColumn")`.
 pub type IfcClassifier<'a> = dyn Fn(&str, &str) -> (String, String) + 'a;
+
+/// A custom classifier that also receives the element's full hierarchy path,
+/// for [`to_ifc_with_path_classifier`]: called with the raw display name, the
+/// layer name and the path (e.g. `"ROOT / W-2 / Stud 1"`). The path is the one
+/// in [`MeshMetadata::path`](crate::MeshMetadata::path) and
+/// [`InstanceNode::path`], so it finds the instance's node - and with it the
+/// definition name and the attribute dictionaries - in
+/// [`Scene::scene_hierarchy`].
+pub type IfcPathClassifier<'a> = dyn Fn(&str, &str, &str) -> (String, String) + 'a;
 
 /// Why a scene cannot be written as IFC (the C++ throws
 /// `std::invalid_argument` with the same messages).
@@ -513,8 +522,8 @@ fn write_pset(
 
 /// Python's `round(v, 6)` as a hashable key: the double nearest the
 /// correctly rounded 6-dp decimal, with -0.0 folded into 0.0.
-fn weld_key(v: f32) -> u64 {
-    let rounded = crate::curves::round6(f64::from(v));
+fn weld_key(v: f64) -> u64 {
+    let rounded = crate::curves::round6(v);
     (rounded + 0.0).to_bits()
 }
 
@@ -524,10 +533,9 @@ fn weld_key(v: f32) -> u64 {
 /// edge has to be used by exactly two triangles. A boundary edge, or an edge
 /// shared by three or more triangles, makes it open. An index out of range
 /// makes it open too.
-fn mesh_is_closed(prim: &GlbPrimitive) -> bool {
+fn mesh_is_closed(prim: &GlbPrimitive, positions: &[f64]) -> bool {
     let mut weld: HashMap<[u64; 3], u32> = HashMap::new();
-    let remap: Vec<u32> = prim
-        .positions
+    let remap: Vec<u32> = positions
         .as_chunks::<3>()
         .0
         .iter()
@@ -593,7 +601,9 @@ impl LayerItems {
 ///
 /// Each loose-edge run in [`Scene::curve_sets`] becomes an `IfcAnnotation`;
 /// each triangulated primitive becomes a typed product with an
-/// `IfcTriangulatedFaceSet` body, surface style and property sets.
+/// `IfcTriangulatedFaceSet` body, surface style and property sets. A named
+/// instance with children becomes an `IfcElementAssembly` that aggregates
+/// them, so a viewer's model tree groups the parts as SketchUp's outliner does.
 ///
 /// # Errors
 ///
@@ -605,17 +615,121 @@ pub fn to_ifc(
     classifier: Option<&IfcClassifier<'_>>,
     classify_using_full_path: bool,
 ) -> Result<String, IfcError> {
+    write_ifc(
+        scene,
+        scale,
+        schema,
+        &|name, layer, path| match classifier {
+            Some(c) => c(name, layer),
+            None => classify_element(name, layer, path, classify_using_full_path),
+        },
+    )
+}
+
+/// [`to_ifc`] with a classifier that also receives each element's hierarchy
+/// path (Python's 3-argument classifier; see [`IfcPathClassifier`]).
+///
+/// # Errors
+///
+/// [`IfcError`] when `scale` or any coordinate is infinite or NaN.
+pub fn to_ifc_with_path_classifier(
+    scene: &Scene,
+    scale: f64,
+    schema: &str,
+    classifier: &IfcPathClassifier<'_>,
+) -> Result<String, IfcError> {
+    write_ifc(scene, scale, schema, classifier)
+}
+
+/// The `IfcElementAssembly` grouping: a named organizational wrapper (a wall
+/// group "W-2" whose children are its studs and plates) becomes an assembly,
+/// and the elements under it are related to it with `IfcRelAggregates`.
+#[derive(Default)]
+struct Assemblies<'a> {
+    /// Every node's path to the nearest assembly at or above it.
+    nearest: HashMap<&'a str, Option<usize>>,
+    /// Each assembly with everything it directly decomposes into, members and
+    /// nested assemblies together: some consumers read only the first
+    /// `IfcRelAggregates` of an object, so there is one per assembly.
+    related: Vec<(usize, Vec<usize>)>,
+    /// Assembly id to its place in `related`.
+    related_index: HashMap<usize, usize>,
+    /// The assemblies inside no other one, contained in the storey.
+    top_level: Vec<usize>,
+}
+
+impl<'a> Assemblies<'a> {
+    fn relate(&mut self, assembly: usize, object: usize) {
+        let at = *self.related_index.entry(assembly).or_insert_with(|| {
+            self.related.push((assembly, Vec::new()));
+            self.related.len() - 1
+        });
+        self.related[at].1.push(object);
+    }
+
+    fn walk(
+        &mut self,
+        w: &mut StepWriter,
+        ids: (usize, usize, usize),
+        node: &'a InstanceNode,
+        parent: Option<usize>,
+        is_root: bool,
+    ) {
+        let (owner_hist_id, storey_placement_id, axis_placement_id) = ids;
+        let mut own = parent;
+        if !is_root && !node.name_is_generated && !node.children.is_empty() {
+            let placement_id = w.id();
+            w.line(format_args!(
+                "#{placement_id}=IFCLOCALPLACEMENT(#{storey_placement_id},#{axis_placement_id});"
+            ));
+            let is_truss = [&node.name, &node.layer]
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("truss"));
+            let predefined = if is_truss { "TRUSS" } else { "NOTDEFINED" };
+            let assembly_id = w.id();
+            w.line(format_args!(
+                "#{assembly_id}=IFCELEMENTASSEMBLY('{}',#{owner_hist_id},'{}',$,$,#{placement_id},$,$,$,.{predefined}.);",
+                generate_ifc_guid(),
+                sanitize_name(&node.name)
+            ));
+            write_pset(
+                w,
+                owner_hist_id,
+                assembly_id,
+                "Pset_CustomProperties",
+                &node.properties,
+            );
+            for (dict_name, entries) in &node.attribute_dictionaries {
+                write_pset(
+                    w,
+                    owner_hist_id,
+                    assembly_id,
+                    &format!("Pset_{dict_name}"),
+                    entries,
+                );
+            }
+            match parent {
+                Some(p) => self.relate(p, assembly_id),
+                None => self.top_level.push(assembly_id),
+            }
+            own = Some(assembly_id);
+        }
+        self.nearest.insert(&node.path, own);
+        for child in &node.children {
+            self.walk(w, ids, child, own, false);
+        }
+    }
+}
+
+fn write_ifc(
+    scene: &Scene,
+    scale: f64,
+    schema: &str,
+    classify: &IfcPathClassifier<'_>,
+) -> Result<String, IfcError> {
     if !scale.is_finite() {
         return Err(IfcError::NonFiniteScale);
     }
-    // A custom classifier keeps its 2-arg (name, layer) signature; only the
-    // built-in classify_element() takes the path/full-path parameters.
-    let classify = |name: &str, layer: &str, path: &str| -> (String, String) {
-        match classifier {
-            Some(c) => c(name, layer),
-            None => classify_element(name, layer, path, classify_using_full_path),
-        }
-    };
     let schema_str = if schema.is_empty() {
         "IFC4".to_string()
     } else {
@@ -760,6 +874,15 @@ pub fn to_ifc(
     let mut product_ids: Vec<usize> = Vec::new();
     let mut layer_items = LayerItems::default();
     let mut mat_style_cache: HashMap<String, usize> = HashMap::new();
+
+    let mut assemblies = Assemblies::default();
+    assemblies.walk(
+        &mut w,
+        (owner_hist_id, storey_placement_id, axis_placement_id),
+        &scene.scene_hierarchy,
+        None,
+        true,
+    );
 
     // Loose-edge curve sets -> IfcAnnotation (Python port extension).
     //
@@ -970,8 +1093,9 @@ pub fn to_ifc(
     }
 
     for prim in scene.surface_primitives() {
+        let positions = crate::scene::world_positions(prim);
         let tri_count = prim.indices.len() / 3;
-        let v_count = prim.positions.len() / 3;
+        let v_count = positions.len() / 3;
         if tri_count == 0 || v_count == 0 {
             continue;
         }
@@ -1008,16 +1132,11 @@ pub fn to_ifc(
 
         let (face_set_id, body_rep_type) = if !is_ifc2x3 {
             let mut pt_list = String::new();
-            for (i, p) in prim.positions.as_chunks::<3>().0.iter().enumerate() {
+            for (i, p) in positions.as_chunks::<3>().0.iter().enumerate() {
                 if i > 0 {
                     pt_list.push(',');
                 }
-                pt_list.push_str(&ifc_coord(
-                    f64::from(p[0]),
-                    f64::from(p[1]),
-                    f64::from(p[2]),
-                    scale,
-                )?);
+                pt_list.push_str(&ifc_coord(p[0], p[1], p[2], scale)?);
             }
             let pt_list_id = w.id();
             w.line(format_args!(
@@ -1040,7 +1159,11 @@ pub fn to_ifc(
 
             // `Closed` is an IfcBoolean (`.T.`/`.F.` in IFC4, not IFC2x's
             // `.TRUE.`), and it is computed rather than claimed.
-            let closed = if mesh_is_closed(prim) { ".T." } else { ".F." };
+            let closed = if mesh_is_closed(prim, &positions) {
+                ".T."
+            } else {
+                ".F."
+            };
             let face_set_id = w.id();
             w.line(format_args!(
                 "#{face_set_id}=IFCTRIANGULATEDFACESET(#{pt_list_id},$,{closed},({faces}),$);"
@@ -1050,8 +1173,8 @@ pub fn to_ifc(
             let mut coord_to_uid: HashMap<String, usize> = HashMap::with_capacity(v_count);
             let mut unique_coords: Vec<String> = Vec::with_capacity(v_count);
             let mut v_to_uid: Vec<usize> = Vec::with_capacity(v_count);
-            for p in prim.positions.as_chunks::<3>().0 {
-                let c_str = ifc_coord(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]), scale)?;
+            for p in positions.as_chunks::<3>().0 {
+                let c_str = ifc_coord(p[0], p[1], p[2], scale)?;
                 let uid = match coord_to_uid.get(&c_str) {
                     Some(&u) => u,
                     None => {
@@ -1226,7 +1349,13 @@ pub fn to_ifc(
             "#{product_id}={step_type}({});",
             attrs.join(",")
         ));
-        product_ids.push(product_id);
+        let assembly = (!path_name.is_empty())
+            .then(|| assemblies.nearest.get(path_name).copied().flatten())
+            .flatten();
+        match assembly {
+            Some(assembly_id) => assemblies.relate(assembly_id, product_id),
+            None => product_ids.push(product_id),
+        }
 
         if let Some(meta) = meta {
             write_pset(
@@ -1267,6 +1396,19 @@ pub fn to_ifc(
         ));
     }
 
+    // An element has exactly one containment context: an assembly's members
+    // (nested assemblies included) are aggregated into it, and only the
+    // outermost assemblies and the ungrouped elements are in the storey.
+    for (assembly_id, related) in &assemblies.related {
+        let rel_id = w.id();
+        w.line(format_args!(
+            "#{rel_id}=IFCRELAGGREGATES('{}',#{owner_hist_id},$,$,#{assembly_id},({}));",
+            generate_ifc_guid(),
+            id_refs(related)
+        ));
+    }
+
+    product_ids.extend(&assemblies.top_level);
     if !product_ids.is_empty() {
         let rel_id = w.id();
         w.line(format_args!(

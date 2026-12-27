@@ -2,13 +2,13 @@
 
 ## Design principles
 
-1. **Reverse-engineered specifications, five independent implementations.**
-   Python, TypeScript, .NET, Dart, and C++ (plus an unpublished Rust port) each
+1. **Reverse-engineered specifications, six independent implementations.**
+   Python, TypeScript, .NET, Dart, C++, and Rust each
    parse the binary formats from scratch in their own idiomatic style — not
    bindings around a shared native core. [BINARY_FORMAT.md](BINARY_FORMAT.md)
    documents the **2021+ VFF/TLV container** (`model.dat`), while the **classic
    pre-2021 MFC `CArchive` container** (parsed by every port's `legacy.*` reader
-   and emitted as a SketchUp 2017 scaffold by every port's `create.*` writer) is
+   and emitted as a SketchUp 2017 file by every port's `create.*` writer) is
    documented in the `legacy.*` and `create.*` module docstrings.
 2. **Zero SketchUp SDK.** Pure implementations, no proprietary dependencies,
    no license required.
@@ -27,7 +27,7 @@
 5. **Cross-validated, not just cross-implemented.** Every non-trivial
    feature (materials, styles, legacy MFC support, scene-baking,
    triangulation, memory behavior) is checked against real `.skp` files
-   and against the other four published languages' output for the same
+   and against the other five languages' output for the same
    file, not just unit-tested against synthetic fixtures.
 
 ## Two container eras, one output shape
@@ -39,12 +39,12 @@ handles both:
 graph TD
     A[".skp file bytes"] --> B{"Header + byte\npattern detection"}
     B -->|"2021+, VFF/ZIP"| C["VFF container walker"]
-    B -->|"4-2020, MFC CArchive"| D["Legacy walker"]
+    B -->|"3-2020, MFC CArchive"| D["Legacy walker"]
     C --> E["Shared raw-parse shape\n(defs, layers, materials, styles)"]
     D --> E
     E --> F["parse() -> SkpModel\n(light, no scene resolution)"]
     E --> G["buildScene() -> Scene\n(opt-in: full instance tree,\ntriangulated, world-space)"]
-    G --> H["Exporters (GLB, OBJ, STL, PLY, DXF, IFC, JSON)\n(all five languages)"]
+    G --> H["Exporters (GLB, OBJ, STL, PLY, DXF, IFC, JSON)\n(all six languages)"]
 ```
 
 **VFF path** (`core.*` / `_core.py`): validate the `FF FE FF 0E` header,
@@ -59,7 +59,7 @@ locate the absolute slot base, since the pre-model region's classes are
 walked opaquely) and adapts its output to the *same* shape the VFF path
 produces, so everything downstream — `parse()`, `buildScene()`, error
 handling, observability — is identical regardless of which walker ran.
-See [DEVELOPER_GUIDE.md's legacy section](DEVELOPER_GUIDE.md#legacy-format-support-sketchup-42020)
+See [DEVELOPER_GUIDE.md's legacy section](DEVELOPER_GUIDE.md#legacy-format-support-sketchup-32020)
 for what's specific to this format, and [LANGUAGE_PARITY.md § 4](LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)
 for per-version reader support.
 
@@ -77,12 +77,11 @@ whole file's total node count.
 `FlatHeaders`) finds each **top-level** record's (offset, size) — O(sibling
 count), not O(total node count) — and `iter_top_level_lazy()` /
 `iterTopLevelLazy()` / `IterTopLevelLazy()` yields one top-level record's
-**fully-built** subtree at a time. In Python, TypeScript, and C++ (plus
-Rust), that pre-scan also unwraps the `F901 > 7017 > 7117` definition-list
-wrapper chain ([#264](https://github.com/iamahsanmehmood/openskp/issues/264)),
-so each `7C15` component definition is built and dropped individually; `.NET`
-and `Dart` currently unwrap `F401` top-level siblings only. Where definitions
-are streamed individually, peak **walk** memory is bounded by the single
+**fully-built** subtree at a time. That pre-scan also unwraps the
+`F901 > 7017 > 7117` definition-list wrapper chain
+([#264](https://github.com/iamahsanmehmood/openskp/issues/264)) in all six
+languages, so each `7C15` component definition is built and dropped
+individually. Peak **walk** memory is bounded by the single
 largest record rather than the file's total size (for TypeScript's final
 materialized `SkpModel` ceiling, see
 [#where-typescripts-fix-falls-short](#where-typescripts-fix-falls-short) below).
@@ -116,7 +115,7 @@ shared streaming-iteration change; see `packages/dotnet/OpenSkp/ChunkedBuffer.cs
 ### Where TypeScript's fix falls short
 
 The lazy top-level iteration bounds the **walk's** peak memory in
-TypeScript like the other four published languages. What it doesn't change
+TypeScript like the other five languages. What it doesn't change
 is the size of the **final** `SkpModel` result: for a file with millions
 of vertices/edges/faces, that result is millions of small JS object
 literals, and V8's per-object overhead makes that final result
@@ -128,48 +127,51 @@ internal representation is tracked as follow-up work.
 
 ## Writer architecture
 
-All five languages can also write: create a new `.skp` file from nothing,
-or load and extend one that already exists. The TypeScript, .NET, Dart and
-C++ writers only ever emit a **SketchUp 2017 (`{17.0.1}`) classic MFC
-`CArchive`** container — the same format the legacy reader above decodes,
-just inverted. Python additionally has an experimental VFF (2021+) writer,
-described below.
+All six languages can also write: create a new `.skp` file from nothing,
+or load and extend one that already exists. In every language `create()` emits
+a **SketchUp 2017 (`{17.0.1}`) classic MFC `CArchive`** container — the same
+format the legacy reader above decodes, just inverted. Every language except
+C++ also has a VFF (2021+) writer, described below.
 
 Real SketchUp never patches a file in place; it fully re-serializes the
 whole document on every save. `create()` follows the same discipline in
-spirit, but rather than synthesizing a complete, valid MFC object graph
-from nothing (every scaffold-level record SketchUp itself emits on a
-brand-new document — cameras, styles, the default layer, and dozens of
-other structural records with no public documentation of their own), each
-language's writer bundles a small, disclosed **blank-document scaffold**
-(SDK-authored boilerplate, not this project's own creative work — see
-[`create.py`](../packages/python/src/openskp/create.py)'s own module
-docstring for the full disclosure) and **splices new entities into it**:
+spirit. Each language's writer first **builds the empty document in code**
+(every record SketchUp itself emits on a brand-new document — cameras,
+styles, the default layer, and dozens of other structural records — is
+written field by field through named builder methods, with OpenSKP's own
+defaults; see
+[`_blank_document.py`](../packages/python/src/openskp/_blank_document.py)
+and [BINARY_FORMAT.md § 8](BINARY_FORMAT.md#8-classic-mfc-container--blank-v17-document)).
+No file made by SketchUp or its SDK, and no byte blob, is bundled in any
+package. The writer then **splices new entities into that document**:
 new materials/layers/definitions/geometry are appended as fresh
 class-ref/back-ref objects using the exact same slot-numbering protocol
 [BINARY_FORMAT.md](BINARY_FORMAT.md) documents for reading, and a handful
-of fixed pointers in the scaffold's own tail region are renumbered
+of fixed pointers in the blank document's own tail region are renumbered
 (`_shift_ref`/`shiftRef`/`ShiftRef`) to account for the newly-inserted
 slots — including widening to the format's 6-byte "big-tag" escape form
 if a shift crosses the 0x7FFE short-reference ceiling, and cascading that
 growth through any later fixed position in the same buffer.
 
-Python's `create_vff` module writes the modern VFF container. It does not
-synthesize SketchUp's scaffold: it parses a SketchUp-written template's
-`model.dat` record tree, appends new records to the model's own pools,
-allocates ids above the template's next-id counter, and repacks the archive
+Python's `create_vff` module, TypeScript's `createVff()`, .NET's
+`SkpCreate.NewVffFile()`, Dart's `createVff()` and Rust's `create_vff()` write
+the modern VFF container. They build an empty SketchUp 2025 document in code
+(`build_blank_vff()` / `buildBlankVff()`; a template file can be passed
+instead), parse its `model.dat` record tree, append new records to the
+model's own pools, allocate ids above the next-id counter, and repack the archive
 (recomputing every ZIP CRC and the header integrity word). New records use
 the same TLV tags the reader documents in
 [BINARY_FORMAT.md § 7](BINARY_FORMAT.md#7-vff-writer-python-2021). The shared
 methods mirror `create()`'s names, argument order, defaults and errors, so
-one model-building function can target either writer. This first version
-covers faces, materials, tags, definitions, instances and groups; textures,
-curves, attributes, annotations and scenes are deferred to follow-up PRs.
+one model-building function can target either writer. It covers faces,
+materials and textures, tags, definitions, instances and groups, curves,
+attributes, texts, dimensions, guides, section planes and scenes; Dart's has
+faces, solid materials, tags, definitions, instances and groups so far.
 
 `open_existing()` takes the complementary approach for a file that
 already has real content: rather than trying to patch or append to an
 arbitrary existing file's own byte layout (which has no stable region to
-splice into, unlike the blank scaffold), it fully parses the source with
+splice into, unlike the blank document), it fully parses the source with
 this project's own reader, then **replays** everything it understood —
 materials, layers, every component definition, all root-level geometry
 and instances — back through the same writer API that `create()` uses,
@@ -177,7 +179,7 @@ producing a brand-new file with equivalent content that more geometry can
 still be added to before saving. This is the "full-parse-and-replay, not
 byte-patching" design each language's `edit.*` module follows.
 
-Ported across all five published languages (plus Rust): Python and C++ are
+Ported across all six languages: Python and C++ are
 checked against SketchUp's C library, while TypeScript, .NET, and Dart are
 verified byte-for-byte against Python in CI (and Rust against C++) — see
 [LANGUAGE_PARITY.md § Writer validation](LANGUAGE_PARITY.md#writer-validation)
@@ -198,29 +200,29 @@ than an immediately-rebuilt file. See
 Each language groups the same responsibilities, named idiomatically per
 platform:
 
-| Responsibility | Python | TypeScript | .NET | Dart | C++ |
-|---|---|---|---|---|---|
-| Raw parse orchestration | `_core.py` | `index.ts` | `Core.cs` | `core.dart` | `core.cpp` |
-| Low-level TLV parsing / lazy iteration | `_core.py` | `parser.ts` | `Tlv.cs` | `tlv.dart` | `tlv.cpp` |
-| VFF container | `vff.py` | `vff.ts` | `Vff.cs` | `vff.dart` | `vff.cpp` |
-| Legacy MFC container | `legacy.py` | `legacy.ts` | `Legacy.cs` | `legacy.dart` | `legacy.cpp` |
-| Geometry extraction | `_core.py` | `geometry.ts` | `Geometry.cs` | `geometry.dart` | `geometry.cpp` |
-| Public model | `model.py` | `model.ts` | `Model.cs` | `model.dart` | `model.cpp` |
-| Scene baking | `scene.py` | `model.ts` | `Scene.cs` | `scene.dart` | `scene.cpp` |
-| Exporters (GLB, OBJ, STL, PLY, DXF, IFC, JSON) | `export/` | `index.ts`, `instanced-glb.ts`, `obj.ts`, `stl.ts`, `ply.ts`, `dxf.ts`, `ifc.ts` | `Glb.cs`, `InstancedGlb.cs`, `ObjExport.cs`, `StlExport.cs`, `PlyExport.cs`, `DxfExport.cs`, `IfcExport.cs`, `JsonExport.cs` | `glb.dart`, `instanced_glb.dart`, `obj_export.dart`, `stl_export.dart`, `ply_export.dart`, `dxf_export.dart`, `ifc_export.dart`, `json_export.dart` | `glb.cpp`, `instanced_glb.cpp`, `obj_export.cpp`, `stl_export.cpp`, `ply_export.cpp`, `dxf_export.cpp`, `ifc_export.cpp`, `json_export.cpp` |
-| Triangulation | `triangulator.py` | `triangulator.ts` | `Triangulator.cs` + `Earcut.cs` | `triangulator.dart` + `earcut.dart` | `triangulator.cpp` + `earcut.cpp` |
-| Transform math | `transforms.py` | `transforms.ts` | `Transforms.cs` | `transforms.dart` | `transforms.cpp` |
-| Errors / observability | `errors.py` / logging | `errors.ts` / `observability.ts` | `Errors.cs` / `Observability.cs` | `errors.dart` / `observability.dart` | `errors.cpp` / `observability.cpp` |
-| Public entry point | `model.py` | `index.ts` | `Parser.cs` | `parser.dart` | `parser.cpp` |
-| Writer (create new files) | `create.py` | `create.ts` | `Create.cs` | `create.dart` | `create.hpp` / `create.cpp` |
-| Writer (create VFF 2021+ files) | `create_vff.py` + `_vff_writer/` | — | — | — | — |
-| Writer (edit existing files) | `edit.py` | `edit.ts` | `Edit.cs` | `edit.dart` | `edit.hpp` / `edit.cpp` |
-| Writer (generate rebuild code) | `codegen.py` | `codegen.ts` | `Codegen.cs` | `codegen.dart` | `codegen.hpp` / `codegen.cpp` |
+| Responsibility | Python | TypeScript | .NET | Dart | C++ | Rust |
+|---|---|---|---|---|---|---|
+| Raw parse orchestration | `_core.py` | `index.ts` | `Core.cs` | `core.dart` | `core.cpp` | `internal/core.rs` |
+| Low-level TLV parsing / lazy iteration | `_core.py` | `parser.ts` | `Tlv.cs` | `tlv.dart` | `tlv.cpp` | `internal/bytes.rs` |
+| VFF container | `vff.py` | `vff.ts` | `Vff.cs` | `vff.dart` | `vff.cpp` | `internal/vff.rs` |
+| Legacy MFC container | `legacy.py` | `legacy.ts` | `Legacy.cs` | `legacy.dart` | `legacy.cpp` | `legacy/` |
+| Geometry extraction | `_core.py` | `geometry.ts` | `Geometry.cs` | `geometry.dart` | `geometry.cpp` | `internal/geometry.rs` |
+| Public model | `model.py` | `model.ts` | `Model.cs` | `model.dart` | `model.cpp` | `model.rs` |
+| Scene baking | `scene.py` | `model.ts` | `Scene.cs` | `scene.dart` | `scene.cpp` | `scene_build.rs`, `instanced_scene_build.rs` |
+| Exporters (GLB, OBJ, STL, PLY, DXF, IFC, JSON; COLLADA and KMZ in `dae` / `kmz` files in every language) | `export/` | `index.ts`, `instanced-glb.ts`, `obj.ts`, `stl.ts`, `ply.ts`, `dxf.ts`, `ifc.ts` | `Glb.cs`, `InstancedGlb.cs`, `ObjExport.cs`, `StlExport.cs`, `PlyExport.cs`, `DxfExport.cs`, `IfcExport.cs`, `JsonExport.cs` | `glb.dart`, `instanced_glb.dart`, `obj_export.dart`, `stl_export.dart`, `ply_export.dart`, `dxf_export.dart`, `ifc_export.dart`, `json_export.dart` | `glb.cpp`, `instanced_glb.cpp`, `obj_export.cpp`, `stl_export.cpp`, `ply_export.cpp`, `dxf_export.cpp`, `ifc_export.cpp`, `json_export.cpp` | `glb.rs`, `instanced_glb.rs`, `obj_export.rs`, `stl_export.rs`, `ply_export.rs`, `dxf_export.rs`, `ifc_export.rs`, `json_export.rs` |
+| Triangulation | `triangulator.py` | `triangulator.ts` | `Triangulator.cs` + `Earcut.cs` | `triangulator.dart` + `earcut.dart` | `triangulator.cpp` + `earcut.cpp` | `triangulator.rs` + `earcut.rs` |
+| Transform math | `transforms.py` | `transforms.ts` | `Transforms.cs` | `transforms.dart` | `transforms.cpp` | `transforms.rs` |
+| Errors / observability | `errors.py` / logging | `errors.ts` / `observability.ts` | `Errors.cs` / `Observability.cs` | `errors.dart` / `observability.dart` | `errors.cpp` / `observability.cpp` | `errors.rs` / `observability.rs` |
+| Public entry point | `model.py` | `index.ts` | `Parser.cs` | `parser.dart` | `parser.cpp` | `parser.rs` |
+| Writer (create new files) | `create.py` | `create.ts` | `Create.cs` | `create.dart` | `create.hpp` / `create.cpp` | `create/` |
+| Writer (create VFF 2021+ files) | `create_vff.py` + `_vff_writer/` | `create-vff.ts` | `CreateVff.cs` + `VffWriter/` | `create_vff.dart` + `vff_writer/` | — | `create_vff/` |
+| Writer (edit existing files) | `edit.py` | `edit.ts` | `Edit.cs` | `edit.dart` | `edit.hpp` / `edit.cpp` | `edit.rs` |
+| Writer (generate rebuild code) | `codegen.py` | `codegen.ts` | `Codegen.cs` | `codegen.dart` | `codegen.hpp` / `codegen.cpp` | `codegen.rs` |
 
 Note Python has no dedicated `observability.py` — it's instrumented
 directly at each call site using the standard-library `logging` module,
-which needs no shared helper module the way the other four published
-languages' (and Rust's) callback-based approach does. See
+which needs no shared helper module the way the other five
+languages' callback-based approach does. See
 [OBSERVABILITY.md](OBSERVABILITY.md#per-language-mechanism) for why.
 
 ### Triangulation: earcut across all ports (with Shapely retained in Python for overlapping holes)
@@ -240,14 +242,14 @@ polygon — the *rendered result* is equivalent, not the internal triangle split
 
 ## Cross-platform dependency map
 
-| Component | Python | TypeScript | .NET | Dart | C++ | Rust *(git)* |
+| Component | Python | TypeScript | .NET | Dart | C++ | Rust |
 |---|---|---|---|---|---|---|
 | ZIP / DEFLATE | `zipfile` / `zlib` | `fflate` (`^0.8.0`) | `System.IO.Compression` | `archive` (`^4.0.9`) | private `miniz` 3.1.2 | in-tree `inflate.rs` / `deflate.rs` / `zip.rs` (`std` only) |
 | XML parsing | `defusedxml` (`>=0.7.1`) | manual / DOM | `System.Xml` | `xml` (`^7.0.1`) | focused scanner | focused scanner |
 | Triangulation | `mapbox_earcut` (`>=1.0`; `shapely >=1.8` for overlapping holes & `triangulator.py`) | `earcut` (`^3.1.0`) | ported earcut | ported earcut | ported earcut | ported earcut |
 | Matrix math, hashing & annotations | `numpy` (`>=2.2.6`) + `hashlib` | native | native + `System.Security.Cryptography` | native + `crypto` (`^3.0.3`), `meta` (`^1.9.0`) | native | native (`std` only) |
 | GLB/OBJ/STL/PLY/DXF/IFC/JSON export | native + `trimesh` (`>=3.0`) | all native | all native | all native | native + private `TinyGLTF` 2.9.7 | all native |
-| GLB colorized texture baking | optional `pillow` (`>=12.3.0`, `openskp[textures]`) | built-in PNG (`fflate`); optional `imageCodec` for JPEG | built-in PNG (BCL); optional `ISkpImageCodec` for JPEG | built-in PNG (`archive`); optional `SkpImageCodec` for JPEG | private `stb_image` / `stb_image_write` (from `TinyGLTF` 2.9.7) | built-in PNG (`inflate`/`deflate`); optional `ImageCodec` for JPEG |
+| Scene & GLB colorized texture baking | optional `pillow` (`>=12.3.0`, `openskp[textures]`) | built-in PNG (`fflate`); optional `imageCodec` for JPEG | built-in PNG (BCL); optional `ISkpImageCodec` for JPEG | built-in PNG (`archive`); optional `SkpImageCodec` for JPEG | private `stb_image` / `miniz` / `encode_jpeg_444` | built-in PNG (`inflate`/`deflate`); optional `ImageCodec` for JPEG |
 | Fragments (`.frag`) serialization | optional `flatbuffers` (`>=24.0`, `openskp[fragments]`) | `flatbuffers` (`^25.9.23`) | `Google.FlatBuffers` (`25.2.10`, in `OpenSkp.Fragments`) | `flat_buffers` (`^25.9.23`, in `openskp_fragments`) | private `FlatBuffers` 25.12.19 headers | in-tree `flatbuffers.rs` (`std` only) |
 
 ## Testing philosophy

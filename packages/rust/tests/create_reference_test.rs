@@ -6,8 +6,8 @@
 //! `SkpBuilder::use_deterministic_ids` uses). Several of those files are also byte-identical to
 //! the Python writer's own references - see the driver's header.
 //!
-//! Texture paths are relative to the crate root (cargo's test working directory) because the
-//! path string is embedded verbatim in the file.
+//! Texture paths are relative to the crate root (cargo's test working directory). Only the file
+//! name is stored in the file.
 
 use std::f64::consts::PI;
 
@@ -951,18 +951,6 @@ fn many_slots_materials() {
         },
         false,
     );
-}
-
-#[test]
-fn bundled_scaffold_matches_the_reader_fixture() {
-    // The code-built classic v17 blank document matches the reader-side fixture byte for byte.
-    let fixture = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/blank_v17.skp"
-    ))
-    .unwrap();
-    let built = openskp::create::build_blank_v17().data;
-    assert_eq!(fixture, built);
 }
 
 // ---- openskp 1.5.0 writer features ----

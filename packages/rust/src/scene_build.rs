@@ -9,7 +9,7 @@ use crate::curves::{
 use crate::errors::SkpParseError;
 use crate::face_groups::{
     build_local_face_groups, default_color, find_material, material_color, unpainted_style_colors,
-    FaceColorKey, FaceGroupContext, GroupKey, TextureRegistry,
+    FaceColorKey, FaceGroupContext, Group, GroupKey, TextureRegistry,
 };
 use crate::internal::strconv::c_stoll;
 use crate::internal::{
@@ -81,6 +81,31 @@ pub(crate) fn scene_dictionaries(i: &RawInstance) -> StringDictionaries {
         .filter(|(name, _)| !omitted_from_scene(name))
         .map(|(name, entries)| (name.clone(), stringify_attr_dict(entries)))
         .collect()
+}
+
+/// Each definition's own dictionaries, stringified once and shared by every
+/// node that places it (`definition_attribute_dictionaries` of both scenes'
+/// nodes).
+#[derive(Default)]
+pub(crate) struct DefinitionDictionaries(HashMap<EntityId, StringDictionaries>);
+
+impl DefinitionDictionaries {
+    /// The stringified dictionaries of definition `r`, empty when the
+    /// reference names no definition.
+    pub(crate) fn of(&mut self, p: &RawParsed, r: Option<EntityId>) -> StringDictionaries {
+        let Some(r) = r else {
+            return StringDictionaries::new();
+        };
+        self.0
+            .entry(r)
+            .or_insert_with(|| {
+                p.definitions
+                    .get(&r)
+                    .map(|d| stringify_attr_dictionaries(&d.parsed_dictionaries))
+                    .unwrap_or_default()
+            })
+            .clone()
+    }
 }
 
 /// An instance's layer: its own id resolved to a name, the parent's layer
@@ -174,15 +199,19 @@ pub(crate) const MAX_EXPANDED_INSTANCES: u64 = 50_000_000;
 /// Validates component hierarchy depth, cycles, and expanded instance bounds
 /// before initiating expensive scene allocation. Uses memoization so DAGs with
 /// exponential expansions are detected in linear time O(V + E) without allocating.
-pub(crate) fn validate_hierarchy(p: &RawParsed) -> Result<(), SkpParseError> {
+pub(crate) fn validate_hierarchy(p: &RawParsed, include_hidden: bool) -> Result<(), SkpParseError> {
     fn check_def(
         builder: &crate::internal::GeometryBuilder,
         p: &RawParsed,
+        include_hidden: bool,
         active: &mut Vec<EntityId>,
         memo: &mut HashMap<EntityId, u64>,
     ) -> Result<u64, SkpParseError> {
         let mut total = 0u64;
         for i in &builder.instances {
+            if !include_hidden && i.hidden {
+                continue;
+            }
             let Some(child_r) = i.ref_idx else { continue };
             if child_r != 0 {
                 if active.contains(&child_r) {
@@ -195,7 +224,7 @@ pub(crate) fn validate_hierarchy(p: &RawParsed) -> Result<(), SkpParseError> {
                     cached
                 } else if let Some(d) = p.definitions.get(&child_r) {
                     active.push(child_r);
-                    let res = check_def(&d.builder, p, active, memo);
+                    let res = check_def(&d.builder, p, include_hidden, active, memo);
                     active.pop();
                     let count = res?;
                     memo.insert(child_r, count);
@@ -224,7 +253,7 @@ pub(crate) fn validate_hierarchy(p: &RawParsed) -> Result<(), SkpParseError> {
 
     let mut active = Vec::new();
     let mut memo = HashMap::new();
-    check_def(&p.root.builder, p, &mut active, &mut memo)?;
+    check_def(&p.root.builder, p, include_hidden, &mut active, &mut memo)?;
     Ok(())
 }
 
@@ -306,33 +335,12 @@ struct Baker<'a> {
     path_updates: HashMap<String, PathUpdate>,
     /// Per-layer sequence numbers for generated root curve-set names.
     curve_seq: HashMap<String, usize>,
-    /// Each definition's own dictionaries, stringified once and shared by
-    /// every node that places it
-    /// (`InstanceNode::definition_attribute_dictionaries`).
-    definition_dicts: HashMap<EntityId, StringDictionaries>,
+    definition_dicts: DefinitionDictionaries,
     face_layers: HashMap<Option<EntityId>, FaceLayerSummary>,
     prepared_curves: HashMap<Option<EntityId>, PreparedDefCurves>,
 }
 
 impl<'a> Baker<'a> {
-    /// The stringified dictionaries of definition `r`, empty when the
-    /// reference names no definition.
-    fn definition_dictionaries(&mut self, r: Option<EntityId>) -> StringDictionaries {
-        let Some(r) = r else {
-            return StringDictionaries::new();
-        };
-        let p = self.p;
-        self.definition_dicts
-            .entry(r)
-            .or_insert_with(|| {
-                p.definitions
-                    .get(&r)
-                    .map(|d| stringify_attr_dictionaries(&d.parsed_dictionaries))
-                    .unwrap_or_default()
-            })
-            .clone()
-    }
-
     fn face_layer_summary(
         &mut self,
         defid: Option<EntityId>,
@@ -383,26 +391,52 @@ impl<'a> Baker<'a> {
                 fallback_back_color: Some(fallback_back),
                 fallback_material: inherited_material,
                 use_face_tag_colors,
+                include_hidden: self.o.include_hidden,
+                single_surface: self.o.single_surface,
             };
             build_local_face_groups(p, b, &mut ctx).map_err(build_error)?
         };
         let group_count = groups.len();
-        for (key, g) in &groups {
-            if g.tris.is_empty() {
+        self.scene.glb_primitives.reserve(group_count);
+        for (key, g) in groups {
+            let Group {
+                verts,
+                uvs,
+                tris,
+                back_triangles,
+                normals,
+            } = g;
+            if tris.is_empty() {
                 continue;
             }
             let mut geom = format!("mesh_{}_{}_{}", self.mesh_counter, safe(path), mesh_layer);
             self.mesh_counter += 1;
             if group_count > 1 {
                 geom += &format!(
-                    "_{}_{}_{}_{}{}",
+                    "_{}_{}_{}{}",
                     key.color[0],
                     key.color[1],
                     key.color[2],
-                    key.color[3],
                     if key.double_sided { "_ds" } else { "_ss" }
                 );
             }
+            let count = verts.len();
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            for v in &verts {
+                let pt = transform_point(matrix, *v);
+                let w = [pt[0] * 0.0254, pt[2] * 0.0254, -pt[1] * 0.0254];
+                for k in 0..3 {
+                    if w[k] < min[k] {
+                        min[k] = w[k];
+                    }
+                    if w[k] > max[k] {
+                        max[k] = w[k];
+                    }
+                }
+            }
+            let origin = crate::scene::compute_mesh_origin_from_bounds(min, max);
+
             let meta = MeshMetadata {
                 name: if path == "ROOT" {
                     "ROOT".to_owned()
@@ -413,35 +447,37 @@ impl<'a> Baker<'a> {
                 layer: mesh_layer.to_owned(),
                 path: path.to_owned(),
                 position_mm: position_mm(matrix),
+                origin,
                 ..Default::default()
             };
             self.scene.mesh_index.insert(geom.clone(), meta);
 
             let mut prim = GlbPrimitive {
                 geom_name: geom,
-                back_triangles: g.back_triangles.clone(),
+                back_triangles,
                 unpainted_back: key.unpainted_back,
+                origin,
                 ..Default::default()
             };
             let mirrored = transform_determinant(matrix) < 0.0;
-            prim.indices.reserve(g.tris.len() * 3);
-            for t in &g.tris {
+            prim.indices.reserve(tris.len() * 3);
+            for t in &tris {
                 prim.indices.push(t[0] as u32);
                 prim.indices.push(t[if mirrored { 2 } else { 1 }] as u32);
                 prim.indices.push(t[if mirrored { 1 } else { 2 }] as u32);
             }
-            let count = g.verts.len();
             prim.positions = vec![0.0; count * 3];
             prim.normals = vec![0.0; count * 3];
             prim.uvs = vec![0.0; count * 2];
-            for i in 0..count {
-                let pt = transform_point(matrix, g.verts[i]);
-                prim.positions[i * 3] = (pt[0] * 0.0254) as f32;
-                prim.positions[i * 3 + 1] = (pt[2] * 0.0254) as f32;
-                prim.positions[i * 3 + 2] = (-pt[1] * 0.0254) as f32;
-                prim.uvs[i * 2] = g.uvs[i][0];
-                prim.uvs[i * 2 + 1] = g.uvs[i][1];
-                let mut n = g.normals[i];
+            for (i, v) in verts.iter().enumerate() {
+                let pt = transform_point(matrix, *v);
+                let w = [pt[0] * 0.0254, pt[2] * 0.0254, -pt[1] * 0.0254];
+                prim.positions[i * 3] = (w[0] - origin[0]) as f32;
+                prim.positions[i * 3 + 1] = (w[1] - origin[1]) as f32;
+                prim.positions[i * 3 + 2] = (w[2] - origin[2]) as f32;
+                prim.uvs[i * 2] = uvs[i][0];
+                prim.uvs[i * 2 + 1] = uvs[i][1];
+                let mut n = normals[i];
                 let mut l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
                 if !l.is_finite() || l < 1e-6 {
                     n = [0.0, 0.0, 1.0];
@@ -460,7 +496,11 @@ impl<'a> Baker<'a> {
                 prim.normals[i * 3 + 1] = (w[2] / l) as f32;
                 prim.normals[i * 3 + 2] = (-w[1] / l) as f32;
             }
-            let mut mat_key = key.clone();
+            drop(verts);
+            drop(uvs);
+            drop(normals);
+            drop(tris);
+            let mut mat_key = key;
             mat_key.unpainted_back = false;
             prim.material_index = match self.materials.get(&mat_key) {
                 Some(&idx) => idx,
@@ -474,7 +514,7 @@ impl<'a> Baker<'a> {
                         f64::from(mat_key.color[0]) / 255.0,
                         f64::from(mat_key.color[1]) / 255.0,
                         f64::from(mat_key.color[2]) / 255.0,
-                        f64::from(mat_key.color[3]) / 255.0,
+                        mat_key.transparency(),
                     ];
                     gm.pbr_metallic_roughness.base_color_texture = mat_key.texture_index;
                     gm.double_sided = mat_key.double_sided;
@@ -484,6 +524,7 @@ impl<'a> Baker<'a> {
                     } else {
                         0
                     };
+                    gm.texture_avg_color = if gm.colorized { mat_key.avg_rgb } else { None };
                     self.scene.gltf_materials.push(gm);
                     self.materials.insert(mat_key, idx);
                     idx
@@ -496,8 +537,11 @@ impl<'a> Baker<'a> {
             self.bake_curves(b, defname, defid, matrix, mesh_layer, path);
         }
 
-        let mut children = Vec::new();
+        let mut children = Vec::with_capacity(b.instances.len());
         for i in &b.instances {
+            if !self.o.include_hidden && i.hidden {
+                continue;
+            }
             let child_layer = instance_layer(p, self.o, i, layer);
             let child_material = find_material(p, i.material_id).or(inherited_material);
 
@@ -557,7 +601,7 @@ impl<'a> Baker<'a> {
                 }
             }
             let dicts = scene_dictionaries(i);
-            let definition_attribute_dictionaries = self.definition_dictionaries(i.ref_idx);
+            let definition_attribute_dictionaries = self.definition_dicts.of(p, i.ref_idx);
             let node = InstanceNode {
                 name: display_name.clone(),
                 name_is_generated,
@@ -597,13 +641,15 @@ impl<'a> Baker<'a> {
         path: &str,
     ) {
         let p = self.p;
+        let include_hidden = self.o.include_hidden;
         let prepared = self
             .prepared_curves
             .entry(defid)
-            .or_insert_with(|| prepare_def_curves(p, b));
+            .or_insert_with(|| prepare_def_curves(p, b, include_hidden));
         if prepared.runs.is_empty() {
             return;
         }
+        self.scene.curve_sets.reserve(prepared.runs.len());
         let comp_name = if path == "ROOT" {
             ""
         } else {
@@ -668,7 +714,7 @@ pub fn build_scene_raw(mut p: RawParsed, o: &ParseOptions) -> Result<Scene, SkpP
             p.definitions.len()
         ),
     );
-    validate_hierarchy(&p)?;
+    validate_hierarchy(&p, o.include_hidden)?;
     let mut baker = Baker {
         p: &p,
         o,
@@ -693,7 +739,7 @@ pub fn build_scene_raw(mut p: RawParsed, o: &ParseOptions) -> Result<Scene, SkpP
         active: BTreeSet::new(),
         path_updates: HashMap::new(),
         curve_seq: HashMap::new(),
-        definition_dicts: HashMap::new(),
+        definition_dicts: DefinitionDictionaries::default(),
         face_layers: HashMap::new(),
         prepared_curves: HashMap::new(),
     };
@@ -713,8 +759,18 @@ pub fn build_scene_raw(mut p: RawParsed, o: &ParseOptions) -> Result<Scene, SkpP
         instance_counter,
         ..
     } = baker;
+    // The baked scene no longer borrows the raw parse: release the source
+    // geometry before texture baking and backfill allocate more.
+    drop(p);
     scene.scene_hierarchy.children = children;
     scene.textures = textures.textures;
+    crate::glb_textures::bake_scene_textures(
+        &mut scene.textures,
+        &mut scene.gltf_materials,
+        o.log.as_ref(),
+        o.image_codec.as_ref(),
+        None,
+    );
 
     // Apply the deferred backfill now that every instance has been walked.
     for meta in scene.mesh_index.values_mut() {

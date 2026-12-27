@@ -1,4 +1,5 @@
 import { foldScale, transformPoint, multiplyMatrices } from './transforms';
+import { TypedAttributeValue } from './blank-document';
 import { extractAttributeDictionaries, isGenericDefinitionName, findNameOverride, stringifyVffAttrValue, summarizeFaceLayers, FaceLayerSummary, ParsedDefinition, VffAttrValue } from './geometry';
 import {
   buildLocalFaceGroups,
@@ -7,6 +8,7 @@ import {
   type UnpaintedFacesMode,
 } from './face-groups';
 import { SkpParseError } from './errors';
+import { bakeSceneTextures, type ImageCodec } from './glb-textures';
 import { ParseOptions, PROGRESS_INTERVAL, emitLog, emitProgress } from './observability';
 import { RawPage, RawDimension } from './pages-dimensions';
 import {
@@ -33,6 +35,11 @@ export interface SkpModel {
   layers: Layer[];
   /** The file's saved scenes, from VFF files and from classic pre-2021 files. */
   pages: Page[];
+  /** The view the model was saved with (VFF `FA01` > `34BC`; in a classic
+   * pre-2021 file, the document prefix's `CCamera`). SketchUp reopens the file
+   * at this view whichever scene is selected, even when the scene was not
+   * updated. `null` when absent. */
+  camera: ViewCamera | null;
   /** Model-level linear dimensions with world-space endpoints (VFF
    * files). Legacy files surface text-only dimensions per definition
    * instead (`Definition.dimensions`). */
@@ -64,6 +71,7 @@ export interface SkpModel {
    * declared name, preserving native value types. Populated for both VFF
    * (2021+) and classic (pre-2021 MFC) files, and shared on `root.attributeDictionaries`. */
   attributeDictionaries: Record<string, Record<string, VffAttrValue>>;
+  typedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
   /** How many top-level entities of a classic (pre-2021) file the reader
    * couldn't read. It keeps what it read before the first root record it
    * can't parse and drops that record and everything after it, so a nonzero
@@ -78,6 +86,8 @@ export interface SectionPlane {
   name: string;
   label: string;
   hidden: boolean;
+  /** Explicit tag name, or empty string for the default tag (Layer0). */
+  layer?: string;
 }
 
 export interface TextEntity {
@@ -85,14 +95,30 @@ export interface TextEntity {
   hidden: boolean;
   /** Explicit tag name, or empty string for the default tag (Layer0). */
   layer?: string;
-  /** Anchor and label positions in owner-local inches; null when unresolved. */
+  /** Anchor position in owner-local inches; null when unresolved. */
   point?: [number, number, number] | null;
+  /**
+   * Same stored 3-vector as `leader` in inches, or null when unresolved; kept
+   * for compatibility (earlier OpenSKP writers stored `point + leader` here).
+   */
   labelPoint?: [number, number, number] | null;
+  /**
+   * The leader as SketchUp stores it (the same stored value as `labelPoint`),
+   * in inches, or null when unresolved. With a pushpin leader (`leaderType` 2)
+   * it is the vector from `point` to the label, in owner-local space. With a
+   * view-based leader (`leaderType` 1) it is in the saved camera's frame, `x`
+   * to the right and `y` up on screen (`z` zero): the label is at
+   * `point + x * right + y * up` independent of zoom or projection.
+   */
+  leader?: [number, number, number] | null;
   /** Normalized screen fractions (used when leaderType is 0). */
   screenPosition?: [number, number] | null;
   leaderType?: number;
   arrowType?: number;
   displayLeader?: boolean;
+  /** ID of the material painted on the label (`Material.id`), which colors its
+   * text and leader; null when it has SketchUp's default color. */
+  materialId?: number | null;
 }
 
 /**
@@ -122,6 +148,9 @@ export interface Dimension {
   offsetVector?: [number, number, number] | null;
   /** Explicit tag name, or empty string for the default tag (Layer0). */
   layer?: string;
+  /** ID of the material painted on the dimension (`Material.id`), which colors
+   * its text and lines; null when it has SketchUp's default color. */
+  materialId?: number | null;
 }
 
 /**
@@ -246,6 +275,25 @@ export interface Page extends Partial<PageCaptureFlags> {
   /** Persistent ids of the entities this scene hides (groups, component
    * instances, and edges or faces hidden as geometry), in file order. */
   hiddenEntityIds?: number[];
+  /** True for the scene selected when the model was saved (at most one). */
+  selected: boolean;
+}
+
+/** A view camera (VFF `34BC` record or classic prefix `CCamera`), as scenes and
+ * the model's current view store it. */
+export interface ViewCamera {
+  /** Camera position [x, y, z] in inches. */
+  eye: [number, number, number];
+  /** Point the camera looks at, in inches. */
+  target: [number, number, number];
+  /** Camera up vector. */
+  up: [number, number, number];
+  /** Field of view in degrees (SketchUp default 35). */
+  fov: number;
+  /** True for parallel (orthographic) projection. */
+  parallel: boolean;
+  /** Visible height in inches when `parallel`. */
+  orthoHeight: number;
 }
 
 export interface Definition {
@@ -277,6 +325,7 @@ export interface Definition {
   shadowsFaceSun: boolean;
   /** Native definition attribute dictionaries from VFF and classic pre-2021 files, preserving booleans, null and arrays. */
   attributeDictionaries: Record<string, Record<string, VffAttrValue>>;
+  typedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
 }
 
 /**
@@ -336,6 +385,10 @@ export interface Edge {
   soft: boolean;
   smooth: boolean;
   hidden: boolean;
+  /** Whether the edge casts shadows (`D307` bit `0x02` in 2021+ files,
+   * `CDrawBase` byte 3 in SketchUp 4–2020 classic files; `true` when absent
+   * or in files older than SketchUp 4). */
+  castsShadows: boolean;
   /** SketchUp's own `Edge#curve` grouping: the id of the Curve this edge
    * belongs to, or null when it belongs to none. Edges sharing a `curveId`
    * were drawn as one continuous multi-segment line or arc; if the curve is
@@ -420,6 +473,8 @@ export interface Face {
   /** Name of the layer (tag) this face is assigned to, or `""` when the face
    * carries no explicit layer reference (default layer). */
   layer?: string;
+  attributeDictionaries?: Record<string, Record<string, VffAttrValue>>;
+  typedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
 }
 
 /**
@@ -476,22 +531,21 @@ export interface Instance {
    * toggle). */
   hidden: boolean;
   /** This instance's own explicit layer override, or `''` when it has
-   * none. An instance without an explicit override inherits its
-   * *placement's* layer, which can only be resolved once the scene graph
-   * is flattened - see `buildScene`'s `InstanceNode.layer` for that
-   * resolved value. Populated for legacy (pre-2021 MFC) files, where the
-   * layer id is read directly off the instance's drawbase record and
-   * resolved to a name here; always `''` for modern (VFF) files, which
-   * this reader doesn't currently resolve a per-instance layer id for. */
+   * none (sits on default `Layer0`). An instance without an explicit
+   * override inherits its *placement's* layer, which can only be resolved
+   * once the scene graph is flattened - see `buildScene`'s
+   * `InstanceNode.layer` for that resolved value. Resolved for both legacy
+   * (pre-2021 MFC) and modern 2021+ (VFF `D007 > D207`) files. */
   layer: string;
-  /** Arbitrary key/value dynamic attributes attached directly to this
-   * instance (SketchUp's Dynamic Components), or `{}`. Populated for
-   * legacy (pre-2021 MFC) files (see legacy.ts's
-   * extractLegacyDynamicProperties); always `{}` for modern (VFF) files,
-   * whose per-instance properties are only resolved lazily during scene
-   * baking (see buildScene's InstanceNode.properties) rather than at
-   * parse time. */
+  /** Arbitrary key/value dynamic attributes (`dynamic_attributes`) attached
+   * directly to this instance (SketchUp's Dynamic Components), or `{}`.
+   * Populated for both legacy (pre-2021 MFC) and modern 2021+ (VFF `6419`)
+   * files; full resolved scene-graph properties are also exposed on
+   * `buildScene`'s `InstanceNode.properties`. */
   properties: Record<string, string>;
+  isGroup?: boolean;
+  attributeDictionaries?: Record<string, Record<string, VffAttrValue>>;
+  typedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
 }
 
 export interface Layer {
@@ -501,6 +555,8 @@ export interface Layer {
   hidden: boolean;
   /** Name of the tag's line style (e.g. `"Dash"`, `"Dot"`), or `""` when the tag has no line style. */
   lineStyle: string;
+  attributeDictionaries?: Record<string, Record<string, VffAttrValue>>;
+  typedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
 }
 
 /** A material's texture image, extracted from the SKP container. */
@@ -509,13 +565,27 @@ export interface Texture {
   width: number;
   height: number;
   data: Uint8Array | null;
+  /** Stored `<mat:texture avgColor="...">` RGBA `(0..255)` in 2021+ files when present. */
+  avgColor?: [number, number, number, number] | null;
+}
+
+/** One `<sty:item>` of a style (`style.xml` or classic `CSkpStyle`). */
+export interface StyleItem {
+  type: number;
+  value: string;
 }
 
 /** A rendering style bundled in the file (SketchUp's Styles browser). */
 export interface Style {
   name: string;
+  description: string;
   frontColor: [number, number, number] | null;
   backColor: [number, number, number] | null;
+  items: Record<number, StyleItem>;
+  folder: string;
+  active: boolean;
+  workingCopy: boolean;
+  modified: boolean;
 }
 
 export interface Material {
@@ -526,6 +596,8 @@ export interface Material {
   texture: Texture | null;
   colorized: boolean;
   colorizeType: number;
+  attributeDictionaries?: Record<string, Record<string, VffAttrValue>>;
+  typedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
 }
 
 export interface InstanceNode {
@@ -563,6 +635,9 @@ export interface MeshMetadata {
   definitionName: string;
   layer: string;
   positionMm: [number, number, number];
+  /** Metres, Y-up, float64: the offset this mesh's stored positions are
+   * relative to. Add it back to get world space. See {@link GlbPrimitive.origin}. */
+  origin?: [number, number, number];
   properties: Record<string, string>;
   /** See InstanceNode.attributeDictionaries. */
   attributeDictionaries: Record<string, Record<string, string>>;
@@ -574,7 +649,8 @@ export interface MeshMetadata {
  * sharing a single resolved color from one flattened scene-graph position.
  * Ready to hand straight to a GLB/glTF exporter or any other renderer. */
 export interface GlbPrimitive {
-  /** Flat [x, y, z, x, y, z, ...] vertex positions, in metres, Y-up. */
+  /** Flat [x, y, z, x, y, z, ...] vertex positions, in metres, Y-up, relative to {@link origin}.
+   * Add `origin` (or call {@link worldPositions}) for world coordinates. */
   positions: Float32Array;
   /** Flat [x, y, z, ...] vertex normals, matching `positions` 1:1. */
   normals: Float32Array;
@@ -603,6 +679,67 @@ export interface GlbPrimitive {
    * front copies sit in another primitive). They exist only to show the
    * model's back face colour from behind; see {@link SkpScene.surfacePrimitives}. */
   unpaintedBack?: boolean;
+  /** Metres, Y-up, float64: the offset {@link positions} is stored relative to.
+   * Non-zero only for meshes whose bounds centre sits further than
+   * {@link MESH_ORIGIN_THRESHOLD_M} from the world origin (openskp#834). */
+  origin?: [number, number, number];
+}
+
+/** Threshold (metres) beyond which meshes are stored relative to a per-mesh
+ * float64 origin so float32 vertex buffers keep millimetre precision (openskp#834). */
+export const MESH_ORIGIN_THRESHOLD_M = 100.0;
+
+/** Round to nearest integer with ties-to-even (matching Python's `round()`), normalizing -0 to 0. */
+export function roundHalfEven(v: number): number {
+  const f = Math.floor(v);
+  const diff = v - f;
+  let r: number;
+  if (diff < 0.5) r = f;
+  else if (diff > 0.5) r = f + 1;
+  else r = f % 2 === 0 ? f : f + 1;
+  return r === 0 ? 0 : r;
+}
+
+/** Compute the float64 per-mesh origin (Y-up metres) from float64 Y-up metre vertices. */
+export function computeMeshOrigin(
+  worldVerts: readonly [number, number, number][]
+): [number, number, number] {
+  if (worldVerts.length === 0) return [0, 0, 0];
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < worldVerts.length; i++) {
+    const v = worldVerts[i];
+    if (v[0] < minX) minX = v[0];
+    if (v[0] > maxX) maxX = v[0];
+    if (v[1] < minY) minY = v[1];
+    if (v[1] > maxY) maxY = v[1];
+    if (v[2] < minZ) minZ = v[2];
+    if (v[2] > maxZ) maxZ = v[2];
+  }
+  const cx = (minX + maxX) / 2.0;
+  const cy = (minY + maxY) / 2.0;
+  const cz = (minZ + maxZ) / 2.0;
+  if (Math.max(Math.abs(cx), Math.abs(cy), Math.abs(cz)) <= MESH_ORIGIN_THRESHOLD_M) {
+    return [0, 0, 0];
+  }
+  return [roundHalfEven(cx), roundHalfEven(cy), roundHalfEven(cz)];
+}
+
+/** Return *prim*'s vertex positions with its per-mesh origin added back (float64
+ * when non-zero; returns `prim.positions` unchanged when the origin is zero). */
+export function worldPositions(prim: GlbPrimitive): Float32Array | Float64Array {
+  const origin = prim.origin;
+  if (!origin || (origin[0] === 0 && origin[1] === 0 && origin[2] === 0)) {
+    return prim.positions;
+  }
+  const [ox, oy, oz] = origin;
+  const world = new Float64Array(prim.positions.length);
+  for (let i = 0; i < prim.positions.length; i += 3) {
+    world[i] = prim.positions[i] + ox;
+    world[i + 1] = prim.positions[i + 1] + oy;
+    world[i + 2] = prim.positions[i + 2] + oz;
+  }
+  return world;
 }
 
 /**
@@ -665,7 +802,14 @@ export interface SkpScene {
   surfacePrimitives?: GlbPrimitive[];
   /** glTF PBR material definitions referenced by `GlbPrimitive.materialIndex`.
    * A material whose source had a texture image carries a `baseColorTexture`
-   * whose `index` points into {@link SkpScene.textures}. */
+   * whose `index` points into {@link SkpScene.textures}.
+   *
+   * `pbrMetallicRoughness.baseColorFactor` is the SketchUp colour divided by
+   * 255: sRGB, 0 to 1, not glTF's linear values, although the key has glTF's
+   * name. Convert red, green and blue to linear before handing them to a
+   * renderer that expects linear colours; alpha stays as it is. The GLB
+   * exporters do that conversion themselves, so the files they write hold
+   * linear colours. */
   gltfMaterials: unknown[];
   /** Axis-aligned bounds over every baked primitive, metres and Y-up, or
    * `null` when the scene has no geometry. Computed during the bake, so
@@ -707,16 +851,25 @@ export interface SceneOptions {
    */
   includeCurveSets?: boolean;
   /**
-   * Skip geometry SketchUp itself would not draw: faces carrying SketchUp's
-   * "Hide" flag and non-drawable loose edges (`hidden`, `soft`, or `smooth`,
-   * matching {@link isDrawableEdge}) in {@link SkpScene.curveSets} and
+   * Skip non-drawable loose edges (`hidden`, `soft`, or `smooth`, matching
+   * {@link isDrawableEdge}) in {@link SkpScene.curveSets} and
    * {@link InstancedScene.curveResources}. Face-bounding edges are already
    * represented by face triangles and are not emitted as curves regardless.
    *
-   * Off by default: what SketchUp draws is a display policy, not a parsing
-   * fact, and some consumers legitimately want every face and loose edge.
+   * Off by default. Hidden faces, hidden loose edges, and hidden placements
+   * are omitted by default regardless of this flag; see {@link includeHidden}.
    */
   respectEdgeVisibility?: boolean;
+  /**
+   * Also emit faces, loose edges, and (in {@link buildScene}) group/component
+   * placements carrying SketchUp's own "Hide" flag. Off by default: SketchUp
+   * does not draw them. In {@link buildInstancedScene}, hidden placements
+   * always stay in {@link InstancedScene.sceneHierarchy} with `hidden: true`,
+   * while hidden faces inside mesh resources and hidden loose edges inside
+   * curve resources are omitted unless `includeHidden` is `true`. Tag (layer)
+   * visibility is separate and unchanged ({@link SkpScene.layerHidden}).
+   */
+  includeHidden?: boolean;
   /**
    * Emit every face once, double-sided with its FRONT material, instead of
    * adding a reversed back-side copy when the face's two sides resolve to
@@ -751,6 +904,12 @@ export interface SceneOptions {
    * PNG and JPEG.
    */
   originalTextures?: boolean;
+  /**
+   * Optional synchronous codec for decoding and re-encoding colorized JPEG
+   * textures during scene building (colorized PNG textures are baked out of
+   * the box via `fflate`).
+   */
+  imageCodec?: ImageCodec;
 }
 
 export type { UnpaintedFacesMode };
@@ -809,8 +968,11 @@ export interface ParsedRawData {
   layerColors: Map<string, [number, number, number]>;
   layerHidden: Map<string, boolean>;
   layerLineStyles?: Map<string, string>;
+  layerAttributeDictionaries?: Map<string, Record<string, Record<string, VffAttrValue>>>;
+  layerTypedAttributeDictionaries?: Map<string, ReadonlyArray<[string, Record<string, TypedAttributeValue>]>>;
   layerIdToName: Map<number, string>;
   pages: RawPage[];
+  camera?: ViewCamera | null;
   dimensions: RawDimension[];
   materialIdToName: Map<number, string>;
   materialsMap: Map<string, Material>;
@@ -819,6 +981,7 @@ export interface ParsedRawData {
   faceColors?: [[number, number, number], [number, number, number]] | null;
   colorByTag?: boolean;
   modelAttributeDictionaries?: Record<string, Record<string, VffAttrValue>>;
+  modelTypedAttributeDictionaries?: ReadonlyArray<[string, Record<string, TypedAttributeValue>]>;
   defsDict: Map<number | string, ParsedDefinition>;
   unreadRootEntities?: number;
 }
@@ -857,6 +1020,8 @@ export function buildModelFromParsed(parsed: ParsedRawData): SkpModel {
     color: { r: c[0], g: c[1], b: c[2] },
     hidden: layerHidden.get(name) ?? false,
     lineStyle: parsed.layerLineStyles?.get(name) ?? '',
+    attributeDictionaries: parsed.layerAttributeDictionaries?.get(name) ?? {},
+    typedAttributeDictionaries: parsed.layerTypedAttributeDictionaries?.get(name) ?? [],
   }));
 
   const finalMaterialsList: Material[] = Array.from(materialsMap.values());
@@ -876,6 +1041,7 @@ export function buildModelFromParsed(parsed: ParsedRawData): SkpModel {
     text: dm.text,
     hidden: dm.hidden ?? false,
     layer: resolveAnnotationLayer(dm.layer, undefined, layerIdToName),
+    materialId: dm.materialId ?? null,
   }));
 
   const finalDefinitions = new Map<number, Definition>();
@@ -890,6 +1056,7 @@ export function buildModelFromParsed(parsed: ParsedRawData): SkpModel {
   }
 
   const modelAttributeDictionaries = parsed.modelAttributeDictionaries ?? {};
+  const modelTypedAttributeDictionaries = parsed.modelTypedAttributeDictionaries ?? [];
 
   return {
     version,
@@ -899,9 +1066,10 @@ export function buildModelFromParsed(parsed: ParsedRawData): SkpModel {
     // group). Kept out of `definitions` (which is numeric-ID-only, one
     // entry per real component/group definition) and exposed here instead,
     // matching the .NET and Dart ports' `Root`/`root` field.
-    root: rootDefinition ?? { id: 0, guid: 'ROOT', name: 'ROOT_MODEL', vertices: [], edges: [], faces: [], instances: [], sectionPlanes: [], texts: [], dimensions: [], constructionLines: [], constructionPoints: [], arcs: new Map(), isImage: false, isGroup: false, alwaysFacesCamera: false, shadowsFaceSun: false, attributeDictionaries: modelAttributeDictionaries },
+    root: rootDefinition ?? { id: 0, guid: 'ROOT', name: 'ROOT_MODEL', vertices: [], edges: [], faces: [], instances: [], sectionPlanes: [], texts: [], dimensions: [], constructionLines: [], constructionPoints: [], arcs: new Map(), isImage: false, isGroup: false, alwaysFacesCamera: false, shadowsFaceSun: false, attributeDictionaries: modelAttributeDictionaries, typedAttributeDictionaries: modelTypedAttributeDictionaries },
     layers: finalLayersList,
     pages: finalPagesList,
+    camera: parsed.camera ?? null,
     dimensions: finalDimensionsList,
     materials: finalMaterialsList,
     materialsById,
@@ -910,6 +1078,7 @@ export function buildModelFromParsed(parsed: ParsedRawData): SkpModel {
     faceBackColor: parsed.faceColors?.[1] ?? null,
     colorByTag: Boolean(parsed.colorByTag),
     attributeDictionaries: modelAttributeDictionaries,
+    typedAttributeDictionaries: modelTypedAttributeDictionaries,
     units,
     unreadRootEntities: parsed.unreadRootEntities ?? 0,
   };
@@ -941,7 +1110,8 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     z,
   }));
   const edges: Edge[] = Array.from(d.builder.edges.entries()).map(([eId, [v1, v2]]) => {
-    const flags = d.builder.edgeFlags.get(eId) ?? 0;
+    const rawFlags = d.builder.edgeFlags.get(eId);
+    const flags = rawFlags ?? 0;
     const edgeLayerId = d.builder.edgeLayers?.get(eId);
     return {
       id: eId,
@@ -950,6 +1120,7 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
       soft: (flags & 0x08) !== 0,
       smooth: (flags & 0x10) !== 0,
       hidden: (flags & 0x01) !== 0,
+      castsShadows: rawFlags !== undefined ? (flags & 0x02) !== 0 : true,
       curveId: d.builder.edgeCurves?.get(eId) ?? null,
       persistentId: isLegacy ? (d.builder.edgePids?.get(eId) ?? 0) : eId,
       layer: edgeLayerId != null ? (layerIdToName?.get(edgeLayerId) ?? String(edgeLayerId)) : '',
@@ -983,6 +1154,8 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     hidden: fData.hidden ?? false,
     persistentId: isLegacy ? (fData.persistentId ?? 0) : fId,
     layer: fData.layerId != null ? (layerIdToName?.get(fData.layerId) ?? String(fData.layerId)) : '',
+    attributeDictionaries: fData.attributeDicts ?? {},
+    typedAttributeDictionaries: fData.typedAttributeDicts ?? [],
   }));
   const instances: Instance[] = d.builder.instances.map((inst) => ({
     id: inst.id ?? null,
@@ -992,8 +1165,11 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     matrix: inst.matrix,
     materialId: inst.materialId,
     hidden: inst.hidden ?? false,
+    isGroup: inst.isGroup ?? false,
     layer: (inst.layerId != null ? layerIdToName?.get(inst.layerId) : undefined) ?? '',
     properties: inst.properties ?? {},
+    attributeDictionaries: inst.attributeDicts ?? {},
+    typedAttributeDictionaries: inst.typedAttributeDicts ?? [],
   }));
 
   const sectionPlanes: SectionPlane[] = (d.builder.sectionPlanes || []).map((sp) => ({
@@ -1001,6 +1177,7 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     name: sp.name || '',
     label: sp.label || '',
     hidden: sp.hidden || false,
+    layer: resolveAnnotationLayer(sp.layer, sp.layerId, layerIdToName),
   }));
   const texts: TextEntity[] = (d.builder.texts || []).map((txt) => ({
     text: txt.text || '',
@@ -1008,10 +1185,12 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     layer: resolveAnnotationLayer(txt.layer, txt.layerId, layerIdToName),
     point: txt.point ?? null,
     labelPoint: txt.labelPoint ?? null,
+    leader: txt.leader ?? txt.labelPoint ?? null,
     screenPosition: txt.screenPosition ?? null,
     leaderType: txt.leaderType ?? 2,
     arrowType: txt.arrowType ?? 3,
     displayLeader: txt.displayLeader ?? true,
+    materialId: txt.materialId ?? null,
   }));
   const dimensions: Dimension[] = (d.builder.dimensions || []).map((dim) => ({
     text: dim.text || '',
@@ -1023,6 +1202,7 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     normal: dim.normal ?? null,
     offsetVector: dim.offsetVector ?? null,
     layer: resolveAnnotationLayer(dim.layer, dim.layerId, layerIdToName),
+    materialId: dim.materialId ?? null,
   }));
   const constructionLines: ConstructionLine[] = (d.builder.constructionLines || []).map((cl) => ({
     point: cl.point,
@@ -1057,6 +1237,7 @@ function buildDefinition(id: number, d: ParsedDefinition, layerIdToName?: Map<nu
     alwaysFacesCamera: d.alwaysFacesCamera,
     shadowsFaceSun: d.shadowsFaceSun || false,
     attributeDictionaries: d.attributeDictionaries ?? {},
+    typedAttributeDictionaries: d.typedAttributeDictionaries ?? [],
   };
 }
 
@@ -1161,6 +1342,7 @@ export function buildSceneFromParsed(
   const curveSeq = new Map<string, number>();
   const includeCurveSets = options?.includeCurveSets !== false;
   const respectEdgeVis = options?.respectEdgeVisibility === true;
+  const includeHidden = options?.includeHidden === true;
   const preparedCurvesCache = new Map<number | string, PreparedDefCurves>();
 
   // Instance path -> (properties, name) updates, recorded in O(1) per
@@ -1211,7 +1393,8 @@ export function buildSceneFromParsed(
     transparency: number = 1.0,
     colorized: boolean = false,
     colorizeType: number = 0,
-    materialName?: string
+    materialName?: string,
+    avgRgb?: [number, number, number] | null
   ) {
     // The texture is part of the identity, not just the colour: two different
     // images can average to the same RGB (real files do this - two fabrics
@@ -1219,7 +1402,9 @@ export function buildSceneFromParsed(
     // them into one material and lose one of the images.
     const effectiveColorized = colorized && textureIndex !== null;
     const effectiveColorizeType = effectiveColorized ? colorizeType : 0;
-    const key = `${color.r},${color.g},${color.b},${doubleSided},${textureIndex ?? -1},${transparency},${effectiveColorized ? 1 : 0},${effectiveColorizeType}\0${materialName ?? ''}`;
+    const effectiveAvg = effectiveColorized && avgRgb ? avgRgb : null;
+    const avgKey = effectiveAvg ? `${effectiveAvg[0]},${effectiveAvg[1]},${effectiveAvg[2]}` : '';
+    const key = `${color.r},${color.g},${color.b},${doubleSided},${textureIndex ?? -1},${transparency},${effectiveColorized ? 1 : 0},${effectiveColorizeType},${avgKey}\0${materialName ?? ''}`;
     if (colorToMaterialIndex.has(key)) {
       return colorToMaterialIndex.get(key)!;
     }
@@ -1239,9 +1424,14 @@ export function buildSceneFromParsed(
     const material: any = { pbrMetallicRoughness: pbr };
     if (materialName) material.name = materialName;
     if (effectiveColorized) {
-      material.extras = {
-        sketchup: { colorized: true, colorize_type: effectiveColorizeType },
+      const skpExtras: Record<string, unknown> = {
+        colorized: true,
+        colorize_type: effectiveColorizeType,
       };
+      if (effectiveAvg) {
+        skpExtras.avg_color = [effectiveAvg[0], effectiveAvg[1], effectiveAvg[2]];
+      }
+      material.extras = { sketchup: skpExtras };
     }
     if (doubleSided) material.doubleSided = true;
     // glTF's default alphaMode is OPAQUE, which tells a conformant renderer
@@ -1351,7 +1541,7 @@ export function buildSceneFromParsed(
         fallbackBackColor,
         faceTagColor: !inheritedMaterial && !styleColors ? resolveFaceTagColor : undefined,
         definitionId: defId,
-        respectVisibility: options?.respectEdgeVisibility,
+        includeHidden,
         frontSideOnly: options?.frontSideOnly,
       });
 
@@ -1384,25 +1574,39 @@ export function buildSceneFromParsed(
         };
 
         const scale = 0.0254;
+        const worldVerts: [number, number, number][] = new Array(group.localVerts.length);
+        for (let i = 0; i < group.localVerts.length; i++) {
+          const pt = transformPoint(currentMatrix, group.localVerts[i]);
+          worldVerts[i] = [pt[0] * scale, pt[2] * scale, -pt[1] * scale];
+        }
+        const origin = computeMeshOrigin(worldVerts);
+        meshIndex[geomName].origin = origin;
+        const [ox, oy, oz] = origin;
+
         const positions = new Float32Array(group.localVerts.length * 3);
         const normals = new Float32Array(group.localVerts.length * 3);
         const uvs = new Float32Array(group.localVerts.length * 2);
         const vertexNormalsAccum = group.normalsAccum;
 
-        for (let i = 0; i < group.localVerts.length; i++) {
-          const v = group.localVerts[i];
-          const pt = transformPoint(currentMatrix, v);
-          positions[i * 3] = pt[0] * scale;
-          positions[i * 3 + 1] = pt[2] * scale;
-          positions[i * 3 + 2] = -pt[1] * scale;
+        const m0 = currentMatrix[0], m1 = currentMatrix[1], m2 = currentMatrix[2];
+        const m3 = currentMatrix[3], m4 = currentMatrix[4], m5 = currentMatrix[5];
+        const m6 = currentMatrix[6], m7 = currentMatrix[7], m8 = currentMatrix[8];
+        const matDet = m0 * (m4 * m8 - m5 * m7) - m1 * (m3 * m8 - m5 * m6) + m2 * (m3 * m7 - m4 * m6);
+        const mirrored = matDet < 0;
+        const normSign = mirrored ? -1 : 1;
 
-          // Read back out of the Float32Array rather than using the float64
-          // values above: bounds must describe the vertex data as STORED, so
-          // that a consumer sweeping `positions` itself gets the identical
-          // answer rather than one off by a float32 ulp.
-          const wx = positions[i * 3];
-          const wy = positions[i * 3 + 1];
-          const wz = positions[i * 3 + 2];
+        for (let i = 0; i < group.localVerts.length; i++) {
+          const w = worldVerts[i];
+          positions[i * 3] = w[0] - ox;
+          positions[i * 3 + 1] = w[1] - oy;
+          positions[i * 3 + 2] = w[2] - oz;
+
+          // Read back out of the Float32Array and add the float64 origin back:
+          // when origin is zero this is the exact Float32Array value; when
+          // non-zero it yields accurate world-space bounds.
+          const wx = positions[i * 3] + ox;
+          const wy = positions[i * 3 + 1] + oy;
+          const wz = positions[i * 3 + 2] + oz;
 
           if (wx < boundsMin[0]) boundsMin[0] = wx;
           if (wy < boundsMin[1]) boundsMin[1] = wy;
@@ -1418,9 +1622,19 @@ export function buildSceneFromParsed(
           const normLen = Math.sqrt(rawNorm[0] ** 2 + rawNorm[1] ** 2 + rawNorm[2] ** 2);
           const n = normLen > 1e-6 ? [rawNorm[0] / normLen, rawNorm[1] / normLen, rawNorm[2] / normLen] : [0, 0, 1];
 
-          const nx = currentMatrix[0] * n[0] + currentMatrix[1] * n[1] + currentMatrix[2] * n[2];
-          const ny = currentMatrix[3] * n[0] + currentMatrix[4] * n[1] + currentMatrix[5] * n[2];
-          const nz = currentMatrix[6] * n[0] + currentMatrix[7] * n[1] + currentMatrix[8] * n[2];
+          // Use the cofactor matrix signed by det(M) (inverse-transpose, matching
+          // C++ scene.cpp / Rust scene_build.rs) so non-uniformly scaled and
+          // mirrored components keep outward surface normals.
+          let nx: number, ny: number, nz: number;
+          if (matDet !== 0) {
+            nx = normSign * ((m4 * m8 - m5 * m7) * n[0] + (m5 * m6 - m3 * m8) * n[1] + (m3 * m7 - m4 * m6) * n[2]);
+            ny = normSign * ((m2 * m7 - m1 * m8) * n[0] + (m0 * m8 - m2 * m6) * n[1] + (m1 * m6 - m0 * m7) * n[2]);
+            nz = normSign * ((m1 * m5 - m2 * m4) * n[0] + (m2 * m3 - m0 * m5) * n[1] + (m0 * m4 - m1 * m3) * n[2]);
+          } else {
+            nx = m0 * n[0] + m1 * n[1] + m2 * n[2];
+            ny = m3 * n[0] + m4 * n[1] + m5 * n[2];
+            nz = m6 * n[0] + m7 * n[1] + m8 * n[2];
+          }
 
           const l = Math.sqrt(nx * nx + ny * ny + nz * nz);
           if (l > 1e-6) {
@@ -1434,11 +1648,13 @@ export function buildSceneFromParsed(
           }
         }
 
+        // Flip triangle winding for mirrored instances (det < 0) so single-sided
+        // front faces stay CCW-outward after the transform is baked away.
         const indices = new Uint32Array(group.localFaces.length * 3);
         for (let i = 0; i < group.localFaces.length; i++) {
           indices[i * 3] = group.localFaces[i][0];
-          indices[i * 3 + 1] = group.localFaces[i][1];
-          indices[i * 3 + 2] = group.localFaces[i][2];
+          indices[i * 3 + 1] = group.localFaces[i][mirrored ? 2 : 1];
+          indices[i * 3 + 2] = group.localFaces[i][mirrored ? 1 : 2];
         }
 
         const materialIndex = getMaterialIndex(
@@ -1448,7 +1664,8 @@ export function buildSceneFromParsed(
           group.transparency,
           group.colorized,
           group.colorizeType,
-          group.materialName
+          group.materialName,
+          group.avgRgb
         );
 
         glbPrimitives.push({
@@ -1460,6 +1677,7 @@ export function buildSceneFromParsed(
           materialIndex,
           geomName,
           unpaintedBack: group.unpaintedBack,
+          origin,
         });
       }
     }
@@ -1467,7 +1685,7 @@ export function buildSceneFromParsed(
     if (includeCurveSets) {
       let prepared = preparedCurvesCache.get(defId);
       if (prepared === undefined) {
-        prepared = prepareDefinitionCurves(builder, layerIdToName, respectEdgeVis);
+        prepared = prepareDefinitionCurves(builder, layerIdToName, respectEdgeVis, includeHidden);
         preparedCurvesCache.set(defId, prepared);
       }
       if (prepared.runs.length > 0) {
@@ -1542,6 +1760,7 @@ export function buildSceneFromParsed(
     const childInstancesInfo: InstanceNode[] = [];
 
     for (const inst of builder.instances) {
+      if (!includeHidden && inst.hidden) continue;
       const refIdx = inst.refIdx;
       const instMatrix = inst.matrix;
       const newMatrix = multiplyMatrices(currentMatrix, instMatrix);
@@ -1730,6 +1949,13 @@ export function buildSceneFromParsed(
     children: rootChildren,
   };
 
+  const bakedSceneTextures = bakeSceneTextures(
+    textures,
+    gltfMaterials,
+    options?.onLog,
+    options?.imageCodec
+  );
+
   emitLog(
     options,
     'info',
@@ -1760,8 +1986,8 @@ export function buildSceneFromParsed(
     glbPrimitives,
     curveSets,
     surfacePrimitives: glbPrimitives.filter((p) => !p.unpaintedBack),
-    gltfMaterials,
-    textures,
+    gltfMaterials: bakedSceneTextures.materials,
+    textures: bakedSceneTextures.textures,
     bounds,
     unreadRootEntities: parsed.unreadRootEntities ?? 0,
     pages: buildPagesFromRaw(parsed),
@@ -1782,6 +2008,7 @@ export function buildPagesFromRaw(parsed: ParsedRawData): Page[] {
       .map((id) => parsed.layerIdToName?.get(id))
       .filter((name): name is string => name !== undefined),
     hiddenEntityIds: [...(pg.hiddenEntityIds ?? [])],
+    selected: Boolean(pg.selected),
     ...pageCaptureFlags(pg.captureFlags ?? null),
   }));
 }

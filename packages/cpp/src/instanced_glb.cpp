@@ -7,9 +7,11 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <openskp/instanced_glb.hpp>
@@ -17,17 +19,22 @@
 #include "face_groups.hpp"
 #include "glb_textures.hpp"
 
-#define TINYGLTF_IMPLEMENTATION
+#undef TINYGLTF_IMPLEMENTATION
+#ifndef TINYGLTF_NO_STB_IMAGE
 #define TINYGLTF_NO_STB_IMAGE
+#endif
+#ifndef TINYGLTF_NO_STB_IMAGE_WRITE
 #define TINYGLTF_NO_STB_IMAGE_WRITE
-#define tinygltf openskp_tinygltf_instanced
+#endif
+#define tinygltf openskp_tinygltf
 #include <tiny_gltf.h>
 #undef tinygltf
 
 namespace openskp {
 namespace {
+namespace instanced_glb_detail {
 
-namespace gltf = openskp_tinygltf_instanced;
+namespace gltf = openskp_tinygltf;
 
 constexpr std::size_t kGlbLimit = std::numeric_limits<std::uint32_t>::max();
 
@@ -168,8 +175,23 @@ bool is_identity(const std::array<double, 16>& m) {
   return true;
 }
 
+bool has_hidden_node(const InstancedNode& node) {
+  if (node.hidden.value_or(false)) return true;
+  for (const auto& child : node.children) {
+    if (has_hidden_node(child)) return true;
+  }
+  return false;
+}
+
+void collect_visible_resource_ids(const InstancedNode& node, std::unordered_set<std::string>& out) {
+  if (node.hidden.value_or(false)) return;
+  if (node.mesh_resource_id) out.insert(*node.mesh_resource_id);
+  for (const auto& child : node.children) collect_visible_resource_ids(child, out);
+}
+
 int emit_node(gltf::Model& model, const InstancedNode& node,
-              const std::map<std::string, int>& mesh_index_by_id) {
+              const std::map<std::string, int>& mesh_index_by_id, bool filter_hidden,
+              bool is_root) {
   gltf::Node gltf_node;
   if (!node.name.empty()) {
     gltf_node.name = node.name;
@@ -183,6 +205,12 @@ int emit_node(gltf::Model& model, const InstancedNode& node,
     gltf_node.matrix.assign(node.matrix.begin(), node.matrix.end());
   }
 
+  if (filter_hidden && is_root && node.hidden.value_or(false)) {
+    const auto idx = static_cast<int>(model.nodes.size());
+    model.nodes.push_back(gltf_node);
+    return idx;
+  }
+
   if (node.mesh_resource_id) {
     auto found = mesh_index_by_id.find(*node.mesh_resource_id);
     if (found != mesh_index_by_id.end()) gltf_node.mesh = found->second;
@@ -192,7 +220,8 @@ int emit_node(gltf::Model& model, const InstancedNode& node,
   model.nodes.push_back(gltf_node);
 
   for (const auto& child : node.children) {
-    const auto child_idx = emit_node(model, child, mesh_index_by_id);
+    if (filter_hidden && child.hidden.value_or(false)) continue;
+    const auto child_idx = emit_node(model, child, mesh_index_by_id, filter_hidden, false);
     model.nodes[static_cast<std::size_t>(idx)].children.push_back(child_idx);
   }
   return idx;
@@ -201,8 +230,73 @@ int emit_node(gltf::Model& model, const InstancedNode& node,
 gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& options) {
   validate_scene(scene);
 
+  const bool filter_hidden = !options.include_hidden && has_hidden_node(scene.scene_hierarchy);
+
+  std::vector<const InstancedMeshResource*> kept_resources;
+  std::vector<GltfMaterial> filtered_materials;
+  std::vector<SceneTexture> filtered_textures;
+  std::vector<std::size_t> mat_remap;
+
+  const std::vector<GltfMaterial>* active_materials = &scene.gltf_materials;
+  const std::vector<SceneTexture>* active_textures = &scene.textures;
+
+  if (filter_hidden) {
+    std::unordered_set<std::string> visible_ids;
+    collect_visible_resource_ids(scene.scene_hierarchy, visible_ids);
+    kept_resources.reserve(scene.mesh_resources.size());
+    for (const auto& resource : scene.mesh_resources) {
+      if (visible_ids.count(resource.id) > 0) kept_resources.push_back(&resource);
+    }
+
+    std::set<std::size_t> used_mat_indices;
+    for (const auto* resource : kept_resources) {
+      for (const auto& source : resource->primitives) {
+        if (source.material_index < scene.gltf_materials.size()) {
+          used_mat_indices.insert(source.material_index);
+        }
+      }
+    }
+    mat_remap.assign(scene.gltf_materials.size(), 0);
+    filtered_materials.reserve(used_mat_indices.size());
+    for (std::size_t i = 0; i < scene.gltf_materials.size(); ++i) {
+      if (used_mat_indices.count(i) > 0) {
+        mat_remap[i] = filtered_materials.size();
+        filtered_materials.push_back(scene.gltf_materials[i]);
+      }
+    }
+
+    std::set<std::size_t> used_tex_indices;
+    for (const auto& mat : filtered_materials) {
+      if (mat.pbr_metallic_roughness.base_color_texture) {
+        const auto idx = *mat.pbr_metallic_roughness.base_color_texture;
+        if (idx < scene.textures.size()) used_tex_indices.insert(idx);
+      }
+    }
+    std::vector<std::size_t> tex_remap(scene.textures.size(), 0);
+    filtered_textures.reserve(used_tex_indices.size());
+    for (std::size_t i = 0; i < scene.textures.size(); ++i) {
+      if (used_tex_indices.count(i) > 0) {
+        tex_remap[i] = filtered_textures.size();
+        filtered_textures.push_back(scene.textures[i]);
+      }
+    }
+    for (auto& mat : filtered_materials) {
+      if (mat.pbr_metallic_roughness.base_color_texture) {
+        const auto idx = *mat.pbr_metallic_roughness.base_color_texture;
+        if (idx < tex_remap.size()) {
+          mat.pbr_metallic_roughness.base_color_texture = tex_remap[idx];
+        }
+      }
+    }
+    active_materials = &filtered_materials;
+    active_textures = &filtered_textures;
+  } else {
+    kept_resources.reserve(scene.mesh_resources.size());
+    for (const auto& resource : scene.mesh_resources) kept_resources.push_back(&resource);
+  }
+
   auto resolved =
-      resolve_gltf_textures(scene.textures, scene.gltf_materials, options.textures, options.log);
+      resolve_gltf_textures(*active_textures, *active_materials, options.textures, options.log);
 
   gltf::Model model;
   model.asset.version = "2.0";
@@ -211,8 +305,8 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
   model.scenes.emplace_back();
   model.scenes[0].name = "OpenSKP Instanced Scene";
 
-  for (std::size_t mat_i = 0; mat_i < scene.gltf_materials.size(); ++mat_i) {
-    const auto& source = scene.gltf_materials[mat_i];
+  for (std::size_t mat_i = 0; mat_i < active_materials->size(); ++mat_i) {
+    const auto& source = (*active_materials)[mat_i];
     const auto& source_pbr = source.pbr_metallic_roughness;
     const auto& resolved_mat = resolved.by_material[mat_i];
     gltf::Material material;
@@ -220,8 +314,14 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
     const std::optional<int> mapped_tex = resolved_mat.gltf_texture_index;
     if (mapped_tex) {
       if (source.colorized && !resolved_mat.colorize_baked) {
-        material.pbrMetallicRoughness.baseColorFactor.assign(source_pbr.base_color_factor.begin(),
-                                                             source_pbr.base_color_factor.end());
+        // The unbaked image is multiplied by the material colour, and glTF's
+        // baseColorFactor is linear.
+        material.pbrMetallicRoughness.baseColorFactor = {
+            srgb_to_linear(source_pbr.base_color_factor[0]),
+            srgb_to_linear(source_pbr.base_color_factor[1]),
+            srgb_to_linear(source_pbr.base_color_factor[2]),
+            source_pbr.base_color_factor[3],
+        };
       } else {
         material.pbrMetallicRoughness.baseColorFactor = {1.0, 1.0, 1.0,
                                                          source_pbr.base_color_factor[3]};
@@ -274,8 +374,8 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
   // fix - it changes no output, only how many times the buffer moves.
   {
     std::size_t total_bytes = 0;
-    for (const auto& resource : scene.mesh_resources) {
-      for (const auto& source : resource.primitives) {
+    for (const auto* resource : kept_resources) {
+      for (const auto& source : resource->primitives) {
         total_bytes += source.positions.size() * 4 + source.normals.size() * 4 +
                        source.uvs.size() * 4 + source.indices.size() * 4;
       }
@@ -289,7 +389,8 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
 
   std::map<std::string, int> mesh_index_by_id;
 
-  for (const auto& resource : scene.mesh_resources) {
+  for (const auto* resource_ptr : kept_resources) {
+    const auto& resource = *resource_ptr;
     gltf::Mesh mesh;
     mesh.name = resource.definition_name.empty() ? resource.id : resource.definition_name;
 
@@ -321,8 +422,11 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
       const auto normal_accessor = add_accessor(model, normal_view, source.normals.size() / 3,
                                                 TINYGLTF_COMPONENT_TYPE_FLOAT, TINYGLTF_TYPE_VEC3);
 
+      // glTF's V runs down the image, SketchUp's up.
+      std::vector<float> uvs = source.uvs;
+      for (std::size_t i = 1; i < uvs.size(); i += 2) uvs[i] = 1.0f - uvs[i];
       const auto uv_offset = append_values(
-          binary, source.uvs, [](ByteBuffer& bytes, float value) { append_f32(bytes, value); });
+          binary, uvs, [](ByteBuffer& bytes, float value) { append_f32(bytes, value); });
       const auto uv_view =
           add_view(model, uv_offset, source.uvs.size() * 4, TINYGLTF_TARGET_ARRAY_BUFFER);
       const auto uv_accessor = add_accessor(model, uv_view, source.uvs.size() / 2,
@@ -342,7 +446,8 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
       primitive.attributes["NORMAL"] = normal_accessor;
       primitive.attributes["TEXCOORD_0"] = uv_accessor;
       primitive.indices = index_accessor;
-      primitive.material = static_cast<int>(source.material_index);
+      primitive.material = static_cast<int>(filter_hidden ? mat_remap[source.material_index]
+                                                          : source.material_index);
       primitive.mode = TINYGLTF_MODE_TRIANGLES;
       mesh.primitives.push_back(std::move(primitive));
     }
@@ -386,19 +491,21 @@ gltf::Model make_model(const InstancedScene& scene, const InstancedGlbOptions& o
     }
   }
 
-  const auto root_idx = emit_node(model, scene.scene_hierarchy, mesh_index_by_id);
+  const auto root_idx =
+      emit_node(model, scene.scene_hierarchy, mesh_index_by_id, filter_hidden, true);
   model.scenes[0].nodes.push_back(root_idx);
 
   return model;
 }
 
+}  // namespace instanced_glb_detail
 }  // namespace
 
 ByteBuffer to_instanced_glb(const InstancedScene& scene, const InstancedGlbOptions& options) {
-  auto model = make_model(scene, options);
+  auto model = instanced_glb_detail::make_model(scene, options);
   std::ostringstream stream(std::ios::binary | std::ios::out);
   try {
-    gltf::TinyGLTF writer;
+    openskp_tinygltf::TinyGLTF writer;
     if (!writer.WriteGltfSceneToStream(&model, stream, false, true) || !stream) {
       throw std::runtime_error("TinyGLTF failed to serialize the instanced scene");
     }
@@ -407,10 +514,10 @@ ByteBuffer to_instanced_glb(const InstancedScene& scene, const InstancedGlbOptio
   } catch (const std::exception& error) {
     throw std::runtime_error(std::string("failed to serialize instanced GLB: ") + error.what());
   }
-  model = gltf::Model{};
+  model = openskp_tinygltf::Model{};
 
   const auto serialized = stream.str();
-  if (serialized.size() > kGlbLimit) {
+  if (serialized.size() > instanced_glb_detail::kGlbLimit) {
     throw std::length_error("serialized GLB exceeds its 32-bit file-size limit");
   }
   return ByteBuffer(serialized.begin(), serialized.end());

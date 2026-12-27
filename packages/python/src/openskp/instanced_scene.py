@@ -39,7 +39,13 @@ from ._face_groups import (
 )
 from .errors import SkpParseError
 from .model import Page, _convert_pages
-from .scene import SceneTexture, _original_image_mime, _sniff_image_mime, _warn_skipped_texture
+from .scene import (
+    MESH_ORIGIN_THRESHOLD_M,
+    SceneTexture,
+    _original_image_mime,
+    _sniff_image_mime,
+    _warn_skipped_texture,
+)
 
 logger = logging.getLogger("openskp.instanced_scene")
 
@@ -108,6 +114,12 @@ class InstancedMeshResource:
     definition_name: str
     variant_key: str
     primitives: List[LocalPrimitive] = field(default_factory=list)
+    # Metres, Y-up, float64: the offset this resource's stored positions are
+    # relative to. Nodes placing it carry the same value in
+    # InstancedNode.mesh_origin, and their matrix already includes it, so
+    # placement is unchanged while the float32 buffers keep their precision
+    # (openskp#834).
+    origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -154,6 +166,10 @@ class InstancedCurveResource:
     definition_id: Any
     definition_name: str
     curves: List[LocalCurve] = field(default_factory=list)
+    # Metres, Y-up, float64: the offset the points (and arc points) are
+    # relative to. Always the origin of the same definition's mesh resource,
+    # because both are placed by one node matrix, which includes it.
+    origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -191,6 +207,10 @@ class InstancedNode:
     properties: Dict[str, str] = field(default_factory=dict)
     # See openskp.scene.InstanceNode.attribute_dictionaries.
     attribute_dictionaries: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    # See openskp.scene.InstanceNode.definition_attribute_dictionaries: the
+    # dictionaries of the definition this node places, stringified like
+    # `properties` and shared by every placement of that definition.
+    definition_attribute_dictionaries: Dict[str, Dict[str, str]] = field(default_factory=dict)
     # Whether this placement itself is hidden (SketchUp's "Hide" on this
     # placement, not a tag/layer visibility toggle), matching
     # Instance.hidden. False for the root; None when unset or on a scene
@@ -199,6 +219,10 @@ class InstancedNode:
     hidden: Optional[bool] = None
     mesh_resource_id: Optional[str] = None
     curve_resource_id: Optional[str] = None
+    # Metres, Y-up: the per-mesh origin the referenced resource's positions
+    # are relative to, for a caller that reads the raw buffers. Zero for a
+    # resource near its definition origin. See InstancedMeshResource.origin.
+    mesh_origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     children: List["InstancedNode"] = field(default_factory=list)
 
 
@@ -223,6 +247,10 @@ class InstancedScene:
     # unique (definition, effective layer). Empty for a model whose
     # geometry is all faces - the common case. See InstancedCurveResource.
     curve_resources: List[InstancedCurveResource] = field(default_factory=list)
+    # Same as Scene.gltf_materials: baseColorFactor is the SketchUp colour
+    # divided by 255 (sRGB, 0 to 1), not glTF's linear values. Convert to
+    # linear for a renderer; GLB files written by the exporters already
+    # are.
     gltf_materials: List[Dict[str, Any]] = field(default_factory=list)
     # Distinct texture images the placed materials use, deduplicated by
     # source bytes - same as Scene.textures.
@@ -286,12 +314,64 @@ def _mul4(a: Tuple[float, ...], b: Tuple[float, ...]) -> Tuple[float, ...]:
     return tuple(out)
 
 
+def _translation4(t: Tuple[float, float, float]) -> Tuple[float, ...]:
+    """Return a 16-element column-major translation matrix."""
+    return (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, t[0], t[1], t[2], 1.0)
+
+
+def _relative_to(
+    points: List[Tuple[float, float, float]], origin: Tuple[float, float, float]
+) -> List[Tuple[float, float, float]]:
+    """``points`` relative to ``origin``, rounded like all loose-edge points."""
+    return [
+        (round(x - origin[0], 6), round(y - origin[1], 6), round(z - origin[2], 6))
+        for x, y, z in points
+    ]
+
+
+def _local_mesh_origin(verts) -> Tuple[float, float, float]:
+    """Return the float64 origin a definition's local positions are stored relative to.
+
+    The centre of the definition's local bounds, rounded to whole metres, and
+    only once it is far enough out for float32 to lose precision. Otherwise
+    the origin is zero and the buffers are exactly what they were before.
+    """
+    lo_x = lo_y = lo_z = float("inf")
+    hi_x = hi_y = hi_z = float("-inf")
+    seen = False
+    for v in verts:
+        seen = True
+        x, y, z = v[0] * INCHES_TO_M, v[2] * INCHES_TO_M, -v[1] * INCHES_TO_M
+        if x < lo_x:
+            lo_x = x
+        if x > hi_x:
+            hi_x = x
+        if y < lo_y:
+            lo_y = y
+        if y > hi_y:
+            hi_y = y
+        if z < lo_z:
+            lo_z = z
+        if z > hi_z:
+            hi_z = z
+    if not seen:
+        return (0.0, 0.0, 0.0)
+    center = ((lo_x + hi_x) / 2.0, (lo_y + hi_y) / 2.0, (lo_z + hi_z) / 2.0)
+    if max(abs(c) for c in center) <= MESH_ORIGIN_THRESHOLD_M:
+        return (0.0, 0.0, 0.0)
+    return (float(round(center[0])), float(round(center[1])), float(round(center[2])))
+
+
 def build_instanced_scene(
     parsed: Dict[str, Any],
     name_override_keys: Sequence[str] = ("name", "label", "code"),
     original_textures: bool = False,
     unpainted_faces: str = "style",
     include_curve_sets: bool = True,
+    include_hidden: bool = False,
+    *,
+    _bake_colorized_textures: bool = True,
+    _single_surface: bool = False,
 ) -> InstancedScene:
     """Build an instanced scene from already-parsed raw data.
 
@@ -319,6 +399,21 @@ def build_instanced_scene(
     materials_by_folder = parsed.get("materials_by_folder", {})
 
     logger.info("Building instanced scene: %d definitions available", len(defs_dict))
+
+    # Each definition's own dictionaries, stringified once and shared by
+    # every InstancedNode that places it - the same cache as build_scene's.
+    definition_dicts_cache: Dict[Any, Dict[str, Dict[str, str]]] = {}
+
+    def _definition_dicts(ref_idx) -> Dict[str, Dict[str, str]]:
+        cached = definition_dicts_cache.get(ref_idx)
+        if cached is None:
+            raw = (defs_dict.get(ref_idx) or {}).get("attribute_dictionaries") or {}
+            cached = {
+                name: {k: _core._stringify_vff_attr_value(v) for k, v in entries.items()}
+                for name, entries in raw.items()
+            }
+            definition_dicts_cache[ref_idx] = cached
+        return cached
 
     instance_counter = [0]
     active_definitions: set = set()
@@ -373,9 +468,11 @@ def build_instanced_scene(
         material_name: Optional[str] = None,
         colorized: bool = False,
         colorize_type: int = 0,
+        avg_rgb: Optional[Tuple[int, int, int]] = None,
     ) -> int:
         effective_colorized = bool(colorized) and texture_index is not None
         effective_colorize_type = int(colorize_type) if effective_colorized else 0
+        effective_avg_rgb = avg_rgb if effective_colorized else None
         key = (
             color,
             double_sided,
@@ -384,6 +481,7 @@ def build_instanced_scene(
             material_name,
             effective_colorized,
             effective_colorize_type,
+            effective_avg_rgb,
         )
         if key in color_to_material_index:
             return color_to_material_index[key]
@@ -403,9 +501,13 @@ def build_instanced_scene(
             # A colourized copy shares its source material's image untinted;
             # baseColorFactor is the target colour to re-tint it toward
             # (colorize_type 0 = hue shift, 1 = greyscale then tint).
-            mat_dict["extras"] = {
-                "sketchup": {"colorized": True, "colorize_type": effective_colorize_type}
+            skp_extras: Dict[str, Any] = {
+                "colorized": True,
+                "colorize_type": effective_colorize_type,
             }
+            if effective_avg_rgb is not None:
+                skp_extras["avg_color"] = list(effective_avg_rgb)
+            mat_dict["extras"] = {"sketchup": skp_extras}
         if double_sided:
             mat_dict["doubleSided"] = True
         # See scene.py's get_material_index for why: BLEND for genuinely
@@ -473,6 +575,8 @@ def build_instanced_scene(
         face_layer_summary_cache[def_id] = res
         return res
 
+    resource_origin_by_id: Dict[str, Tuple[float, float, float]] = {}
+
     def mesh_resource_for(
         def_id: Any,
         inherited_color: Optional[Tuple[int, int, int]],
@@ -504,7 +608,7 @@ def build_instanced_scene(
         elif style_colors is not None:
             fallback_color, fallback_back_color = style_colors
             color_part = f"{fallback_color[0]},{fallback_color[1]},{fallback_color[2]}"
-            if fallback_back_color != fallback_color:
+            if not _single_surface and fallback_back_color != fallback_color:
                 color_part += f"/{fallback_back_color[0]},{fallback_back_color[1]},{fallback_back_color[2]}"
         else:
             uniform_layer, has_untagged = _face_layer_summary(def_id)
@@ -527,7 +631,13 @@ def build_instanced_scene(
                 th = tex.get("y_scale")
                 tile_w = tw if tw and tw > 1e-9 else 1.0
                 tile_h = th if th and th > 1e-9 else 1.0
-                tex_part = f"{data_key}:{tile_w!r}x{tile_h!r}"
+                raw_avg = tex.get("avg_color")
+                avg_part = (
+                    f"{int(raw_avg[0])},{int(raw_avg[1])},{int(raw_avg[2])}"
+                    if raw_avg is not None and len(raw_avg) >= 3
+                    else "-"
+                )
+                tex_part = f"{data_key}:{tile_w!r}x{tile_h!r}:{avg_part}"
             else:
                 tex_part = "-"
             colorized_flag = 1 if inherited_material.get("colorized") else 0
@@ -554,7 +664,20 @@ def build_instanced_scene(
                 fallback_material=inherited_material,
                 fallback_back_color=fallback_back_color,
                 face_tag_color=face_tag_color_fn,
+                include_hidden=include_hidden,
+                single_surface=_single_surface,
             ),
+        )
+
+        # A definition's own geometry can sit far from its own origin (a
+        # component made from geometry drawn kilometres away), where float32
+        # positions lose millimetres. Store the resource relative to its
+        # bounds centre in that case; the node matrices below carry the
+        # offset, so placement is unchanged (openskp#834).
+        resource_origin = _local_mesh_origin(
+            vertex
+            for group in face_groups.values()
+            for vertex in group["local_verts"]
         )
 
         primitives: List[LocalPrimitive] = []
@@ -576,9 +699,9 @@ def build_instanced_scene(
                 # Local space, so no instance matrix is applied - only the
                 # inches->metres scale and SketchUp Z-up -> glTF Y-up axis
                 # swap, the same fixed conventions the baked path applies.
-                positions[i * 3] = v[0] * INCHES_TO_M
-                positions[i * 3 + 1] = v[2] * INCHES_TO_M
-                positions[i * 3 + 2] = -v[1] * INCHES_TO_M
+                positions[i * 3] = v[0] * INCHES_TO_M - resource_origin[0]
+                positions[i * 3 + 1] = v[2] * INCHES_TO_M - resource_origin[1]
+                positions[i * 3 + 2] = -v[1] * INCHES_TO_M - resource_origin[2]
 
                 uvs[i * 2] = local_uvs[i][0]
                 uvs[i * 2 + 1] = local_uvs[i][1]
@@ -613,6 +736,7 @@ def build_instanced_scene(
                     material_index=get_material_index(
                         color, double_sided, tex_index, transparency,
                         material_name, group["colorized"], group["colorize_type"],
+                        group.get("avg_rgb"),
                     ),
                     unpainted_back=unpainted_back,
                 )
@@ -629,8 +753,10 @@ def build_instanced_scene(
                 definition_name=d.get("name") or "",
                 variant_key=key,
                 primitives=primitives,
+                origin=resource_origin,
             )
         )
+        resource_origin_by_id[resource_id] = resource_origin
         resource_id_by_key[key] = resource_id
         return resource_id
 
@@ -638,10 +764,15 @@ def build_instanced_scene(
     curve_resource_id_by_key: Dict[str, Optional[str]] = {}
     prepared_local_curves_cache: Dict[Any, List[Tuple[List[Tuple[float, float, float]], bool, Optional[str], Optional[Dict[str, Any]]]]] = {}
 
-    def curve_resource_for(def_id: Any, layer: str) -> Optional[str]:
+    def curve_resource_for(
+        def_id: Any, layer: str, mesh_origin: Tuple[float, float, float]
+    ) -> Optional[str]:
         """Build (or reuse) the local-space loose-edge resource for a
         definition in the given inherited-layer context. Returns ``None``
         when the definition has no loose edges of its own.
+
+        ``mesh_origin`` is the origin of the definition's mesh resource. It
+        depends only on the definition, so it isn't part of the cache key.
         """
         if not include_curve_sets:
             return None
@@ -663,7 +794,9 @@ def build_instanced_scene(
         local_runs = prepared_local_curves_cache.get(def_id)
         if local_runs is None:
             builder = d["builder"]
-            prepared_runs, curve_counts = _prepare_definition_curves(builder, layer_id_to_name)
+            prepared_runs, curve_counts = _prepare_definition_curves(
+                builder, layer_id_to_name, include_hidden=include_hidden
+            )
             local_runs = []
             for eids, local_verts, closed, explicit_layer in prepared_runs:
                 pts = [
@@ -673,6 +806,10 @@ def build_instanced_scene(
                     for v in local_verts
                 ]
                 arc = _solve_run_arc(builder, eids, None, pts, closed, curve_counts)
+                if any(mesh_origin):
+                    pts = _relative_to(pts, mesh_origin)
+                    if arc is not None:
+                        arc = {**arc, "points": _relative_to(arc["points"], mesh_origin)}
                 local_runs.append((pts, closed, explicit_layer, arc))
             prepared_local_curves_cache[def_id] = local_runs
 
@@ -697,6 +834,7 @@ def build_instanced_scene(
                 definition_id=def_id,
                 definition_name=d.get("name") or "",
                 curves=curves,
+                origin=mesh_origin,
             )
         )
         curve_resource_id_by_key[key] = resource_id
@@ -827,20 +965,37 @@ def build_instanced_scene(
             ty = new_matrix[10] * INCHES_TO_MM if len(new_matrix) > 10 else 0.0
             tz = new_matrix[11] * INCHES_TO_MM if len(new_matrix) > 11 else 0.0
 
+            mesh_rid = mesh_resource_for(ref_idx, inst_color, l_name, inst_material)
+            mesh_origin = resource_origin_by_id.get(mesh_rid, (0.0, 0.0, 0.0)) if mesh_rid else (0.0, 0.0, 0.0)
+            node_matrix = _to_gltf_matrix(inst["matrix"])
+            if any(mesh_origin):
+                # The resource's positions are relative to mesh_origin, so the
+                # node translates by it before its own placement transform.
+                # Children inherit node_matrix, so undo that shift on each
+                # direct child first so nested components stay in place
+                # (openskp#903).
+                node_matrix = _mul4(node_matrix, _translation4(mesh_origin))
+                if children:
+                    undo = _translation4((-mesh_origin[0], -mesh_origin[1], -mesh_origin[2]))
+                    for child in children:
+                        child.matrix = _mul4(undo, child.matrix)
+
             nodes.append(
                 InstancedNode(
                     name=display_name,
                     name_is_generated=name_is_generated,
                     definition_name=def_name,
                     layer=node_layer,
-                    matrix=_to_gltf_matrix(inst["matrix"]),
+                    matrix=node_matrix,
                     position_mm=(round(tx, 2), round(ty, 2), round(tz, 2)),
                     properties=properties,
                     attribute_dictionaries=attribute_dicts,
+                    definition_attribute_dictionaries=_definition_dicts(ref_idx),
                     guid=inst.get("ref_guid") or "",
                     hidden=bool(inst.get("hidden", False)),
-                    mesh_resource_id=mesh_resource_for(ref_idx, inst_color, l_name, inst_material),
-                    curve_resource_id=curve_resource_for(ref_idx, l_name),
+                    mesh_resource_id=mesh_rid,
+                    curve_resource_id=curve_resource_for(ref_idx, l_name, mesh_origin),
+                    mesh_origin=mesh_origin,
                     children=children,
                 )
             )
@@ -854,18 +1009,29 @@ def build_instanced_scene(
     # component/group) is kept, as the baked path keeps it: it becomes the
     # root node's own mesh/curve resource.
     root_mesh_resource_id = mesh_resource_for("ROOT", None, "Layer0")
-    root_curve_resource_id = curve_resource_for("ROOT", "Layer0")
+    root_mesh_origin = (
+        resource_origin_by_id.get(root_mesh_resource_id, (0.0, 0.0, 0.0))
+        if root_mesh_resource_id
+        else (0.0, 0.0, 0.0)
+    )
+    root_curve_resource_id = curve_resource_for("ROOT", "Layer0", root_mesh_origin)
+
+    if any(root_mesh_origin) and root_children:
+        undo = _translation4((-root_mesh_origin[0], -root_mesh_origin[1], -root_mesh_origin[2]))
+        for child in root_children:
+            child.matrix = _mul4(undo, child.matrix)
 
     scene_hierarchy = InstancedNode(
         name="ROOT",
         definition_name="ROOT_MODEL",
         layer="Layer0",
-        matrix=IDENTITY_GLTF,
+        matrix=_translation4(root_mesh_origin) if any(root_mesh_origin) else IDENTITY_GLTF,
         position_mm=(0.0, 0.0, 0.0),
         properties={},
         hidden=False,
         mesh_resource_id=root_mesh_resource_id,
         curve_resource_id=root_curve_resource_id,
+        mesh_origin=root_mesh_origin,
         children=root_children,
     )
 
@@ -886,6 +1052,8 @@ def build_instanced_scene(
         if res:
             lo = [float("inf")] * 3
             hi = [float("-inf")] * 3
+            # Stored positions are already in the placing node's shifted
+            # local frame (world = parent @ node.matrix includes res.origin).
             for prim in res.primitives:
                 for i in range(0, len(prim.positions), 3):
                     for k in range(3):
@@ -939,6 +1107,13 @@ def build_instanced_scene(
             max=(b_max[0], b_max[1], b_max[2]),
             size=(b_max[0] - b_min[0], b_max[1] - b_min[1], b_max[2] - b_min[2]),
             center=((b_min[0] + b_max[0]) / 2, (b_min[1] + b_max[1]) / 2, (b_min[2] + b_max[2]) / 2),
+        )
+
+    if _bake_colorized_textures and textures:
+        from .export import glb as _glb_mod
+
+        textures, gltf_materials = _glb_mod._bake_scene_textures(
+            textures, gltf_materials, log=logger
         )
 
     logger.info(

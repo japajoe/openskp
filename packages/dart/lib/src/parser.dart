@@ -143,12 +143,17 @@ class SkpFile {
           colorG: g,
           colorB: b,
           hidden: hidden,
-          lineStyle: lineStyle));
+          lineStyle: lineStyle,
+          attributeDictionaries:
+              parsed.layerAttributeDictionaries[entry.key] ?? const {},
+          typedAttributeDictionaries:
+              parsed.layerTypedAttributeDictionaries[entry.key] ?? const []));
     }
 
     // Convert pages (saved scenes) - hidden layer ids resolve to names;
     // unknown ids (stale refs) are dropped.
     model.pages.addAll(buildPagesFromRaw(parsed));
+    model.camera = parsed.camera;
 
     // Convert model-level linear dimensions (VFF; world space).
     for (final dm in parsed.dimensions) {
@@ -162,6 +167,7 @@ class SkpFile {
         text: dm.text,
         hidden: dm.hidden,
         layer: _resolveAnnotationLayer(dm.layer, parsed.layerIdToName),
+        materialId: dm.materialId,
       ));
     }
 
@@ -183,6 +189,8 @@ class SkpFile {
         texture: texture,
         colorized: rawMat.colorized,
         colorizeType: rawMat.colorizeType,
+        attributeDictionaries: rawMat.attributeDictionaries,
+        typedAttributeDictionaries: rawMat.typedAttributeDictionaries,
       );
       model.materials.add(mat);
       matForData[rawMat] = mat;
@@ -201,7 +209,16 @@ class SkpFile {
 
     for (final st in parsed.styles) {
       model.styles.add(Style(
-          name: st.name, frontColor: st.frontColor, backColor: st.backColor));
+        name: st.name,
+        description: st.description,
+        frontColor: st.frontColor,
+        backColor: st.backColor,
+        items: Map<int, StyleItem>.unmodifiable(st.items),
+        folder: st.folder,
+        active: st.active,
+        workingCopy: st.workingCopy,
+        modified: st.modified,
+      ));
     }
 
     final faceColors = parsed.faceColors;
@@ -211,6 +228,7 @@ class SkpFile {
     }
     model.colorByTag = parsed.colorByTag;
     model.attributeDictionaries = parsed.modelAttributeDictionaries;
+    model.typedAttributeDictionaries = parsed.modelTypedAttributeDictionaries;
 
     return model;
   }
@@ -226,6 +244,7 @@ class SkpFile {
       isImage: d.isImage,
       isGroup: d.isGroup,
       attributeDictionaries: d.attributeDictionaries,
+      typedAttributeDictionaries: d.typedAttributeDictionaries,
     );
 
     for (final entry in d.builder.vertices.entries) {
@@ -236,7 +255,8 @@ class SkpFile {
     final edgePids = d.builder.edgePids;
     for (final entry in d.builder.edges.entries) {
       final (v1, v2) = entry.value;
-      final flags = d.builder.edgeFlags[entry.key] ?? 0;
+      final rawFlags = d.builder.edgeFlags[entry.key];
+      final flags = rawFlags ?? 0;
       final edgeLayerId = d.builder.edgeLayers[entry.key];
       defn.edges[entry.key] = Edge(
         id: entry.key,
@@ -245,6 +265,7 @@ class SkpFile {
         soft: (flags & 0x08) != 0,
         smooth: (flags & 0x10) != 0,
         hidden: (flags & 0x01) != 0,
+        castsShadows: rawFlags != null ? (flags & 0x02) != 0 : true,
         curveId: d.builder.edgeCurves[entry.key],
         persistentId: edgePids != null ? (edgePids[entry.key] ?? 0) : entry.key,
         layer: edgeLayerId != null
@@ -283,11 +304,21 @@ class SkpFile {
         layer: faceLayerId != null
             ? (layerIdToName[faceLayerId] ?? faceLayerId.toString())
             : '',
+        attributeDictionaries: f.attributeDicts ?? const {},
+        typedAttributeDictionaries: f.typedAttributeDicts ?? const [],
       );
     }
 
     for (final inst in d.builder.instances) {
       final layerId = inst.layerId;
+      Map<String, Map<String, Object?>> instAttrDicts =
+          inst.attributeDicts ?? const {};
+      if (inst.attributeDicts == null && inst.children.isNotEmpty) {
+        final d007 = inst.children.where((c) => c.tag == 'D007').firstOrNull;
+        if (d007 != null) {
+          instAttrDicts = Geometry.extractAttributeDictionaries(d007);
+        }
+      }
       defn.instances.add(Instance(
         id: inst.id,
         name: inst.name ?? '',
@@ -296,12 +327,23 @@ class SkpFile {
         matrix: inst.matrix,
         materialId: inst.materialId,
         hidden: inst.hidden,
+        isGroup: inst.isGroup,
         layer: layerId != null ? (layerIdToName[layerId] ?? '') : '',
         properties: inst.properties ?? const {},
+        attributeDictionaries: instAttrDicts,
+        typedAttributeDictionaries: inst.typedAttributeDicts ?? const [],
       ));
     }
 
-    defn.sectionPlanes.addAll(d.builder.sectionPlanes);
+    for (final sp in d.builder.sectionPlanes) {
+      defn.sectionPlanes.add(SectionPlane(
+        plane: sp.plane,
+        name: sp.name,
+        label: sp.label,
+        hidden: sp.hidden,
+        layer: _resolveAnnotationLayer(sp.layer, layerIdToName),
+      ));
+    }
     for (final txt in d.builder.texts) {
       defn.texts.add(TextEntity(
         text: txt.text,
@@ -309,10 +351,12 @@ class SkpFile {
         layer: _resolveAnnotationLayer(txt.layer, layerIdToName),
         point: txt.point,
         labelPoint: txt.labelPoint,
+        leader: txt.leader ?? txt.labelPoint,
         screenPosition: txt.screenPosition,
         leaderType: txt.leaderType,
         arrowType: txt.arrowType,
         displayLeader: txt.displayLeader,
+        materialId: txt.materialId,
       ));
     }
     for (final dim in d.builder.dimensions) {
@@ -326,6 +370,7 @@ class SkpFile {
         normal: dim.normal,
         offsetVector: dim.offsetVector,
         layer: _resolveAnnotationLayer(dim.layer, layerIdToName),
+        materialId: dim.materialId,
       ));
     }
     for (final cl in d.builder.constructionLines) {
@@ -381,6 +426,7 @@ List<Page> buildPagesFromRaw(RawParsed parsed) {
             if (parsed.layerIdToName[id] != null) parsed.layerIdToName[id]!
         ],
         hiddenEntityIds: List<int>.from(pg.hiddenEntityIds),
+        selected: pg.selected,
         captureFlags: pg.captureFlags,
       ),
   ];

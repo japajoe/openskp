@@ -29,6 +29,7 @@ import {
   InstanceNode,
   MeshMetadata,
   ParsedRawData,
+  ViewCamera,
   buildModelFromParsed,
   buildSceneFromParsed,
   SceneOptions,
@@ -38,10 +39,11 @@ import {
   scanVertexPositions,
   findPageNode,
   parsePages,
+  parseViewCamera,
   assignVffAnnotations,
   RawDimension,
 } from './pages-dimensions';
-import { encodeIndices } from './gltf-indices';
+import { encodeIndices, glbUvs } from './gltf-indices';
 import { createGlb } from './instanced-glb';
 import { buildInstancedSceneFromParsed, InstancedScene } from './instanced';
 import { extractThumbnail, SkpThumbnail } from './thumbnail';
@@ -73,6 +75,8 @@ export { toOBJ, toMTL, exportOBJ } from './obj';
 export * from './stl';
 export * from './ply';
 export * from './dxf';
+export * from './dae';
+export * from './kmz';
 export { toIFC, exportIFC, generateIFCGUID, classifyElement, METRES_TO_MM, stepText } from './ifc';
 export { toTypeScriptCode } from './codegen';
 export {
@@ -80,19 +84,41 @@ export {
   SkpBuilder,
   ComponentDefinitionBuilder,
   SkpWriteError,
+  attrNull,
+  attrByte,
+  attrShort,
+  attrInt32,
+  attrFloat,
+  attrDouble,
+  attrBool,
+  attrColor,
+  attrTime,
+  attrString,
+  attrArray,
+  attrLength,
+  attrPoint3d,
+  attrVector3d,
+  isTypedAttributeValue,
 } from './create';
 export type {
   Point3,
   Matrix3x3,
   UvPair,
   Rotation,
+  TypedAttributeValue,
   AttributeValue,
   AttributeDict,
   DocumentOptions,
+  CreateOptions,
+  AddMaterialOptions,
+  AddTextureMaterialOptions,
+  TextureMaterialOptions,
+  AddLayerOptions,
   AddFaceOptions,
   AddCircleOptions,
   AddArcOptions,
   AddPolylineOptions,
+  PolylineOptions,
   GuideOptions,
   AddConstructionLineOptions,
   AddInstanceOptions,
@@ -101,9 +127,50 @@ export type {
   AddGroupOptions,
   AddImageOptions,
   DimensionOptions,
+  SectionPlaneOptions,
   TextOptions,
 } from './create';
+export { buildBlankVff, buildPlainPng } from './blank-document-vff';
+export type { BlankDocumentVff } from './blank-document-vff';
+export {
+  createVff,
+  VffBuilder,
+  SkpVffBuilder,
+  VffComponentDefinitionBuilder,
+  VffGroupBuilder,
+  VffCurveHandle,
+  DEFAULT_VFF_TEMPLATE,
+  checkIntegrity,
+  computeIntegrityWord,
+  readStoredIntegrityWord,
+} from './create-vff';
+export type {
+  VffTemplateSource,
+  CreateVffOptions,
+  VffAttributeValue,
+  VffAttributeDict,
+  VffAttributeEntryList,
+  VffAddMaterialOptions,
+  VffAddTextureMaterialOptions,
+  VffAddLayerOptions,
+  VffHoleInput,
+  VffAddFaceOptions,
+  VffAddCircleOptions,
+  VffAddCircleCurveOptions,
+  VffAddComponentDefinitionOptions,
+  VffAddInstanceOptions,
+  VffAddGroupInstanceOptions,
+  VffAddGroupOptions,
+  VffDimensionOptions,
+  VffSectionPlaneOptions,
+  SetCameraOptions,
+  AddSceneOptions,
+} from './create-vff';
 export { openExisting } from './edit';
+export { purge, purgeFile, formatPurgeResult } from './purge';
+export type { PurgeOptions, PurgeResult, PurgeFileResult } from './purge';
+export { repair, repairFile, formatRepairResult } from './repair';
+export type { RepairOptions, RepairResult, RepairFileResult } from './repair';
 
 declare const process: any;
 
@@ -114,7 +181,7 @@ declare const process: any;
  * one pays for work only the other needs.
  *
  * Transparently handles both the modern VFF/ZIP container (SketchUp 2021+)
- * and the classic pre-2021 MFC CArchive container (SketchUp 2013-2020).
+ * and the classic pre-2021 MFC CArchive container (SketchUp 3 to 2020).
  */
 function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData {
   const t0 = Date.now();
@@ -181,13 +248,15 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
               materialFiles,
               name,
               parsedMat.textureFilename,
-              parsedMat.imagePath
+              parsedMat.imagePaths,
+              parsedMat.pbrPaths
             );
             texture = {
               filename: resolved.filename,
               width: parsedMat.xScale,
               height: parsedMat.yScale,
               data: resolved.data,
+              ...(parsedMat.avgColor !== null ? { avgColor: parsedMat.avgColor } : {}),
             };
           }
           const matObj: Material = {
@@ -202,6 +271,7 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
             texture,
             colorized: parsedMat.colorized,
             colorizeType: parsedMat.colorizeType,
+            attributeDictionaries: parsedMat.attributeDictionaries,
           };
           rawMaterialEntries.push([
             folderName,
@@ -219,17 +289,23 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
   // signed-int32 ABGR variants under item id 2002 (front) / 2003 (back).
   const styles: Style[] = [];
   for (const [name, xmlBytes] of Object.entries(materialFiles)) {
-    const lowerName = name.toLowerCase();
-    if (lowerName.startsWith('styles/') && lowerName.endsWith('style.xml')) {
+    if (name.startsWith('styles/') && name.endsWith('style.xml')) {
       try {
         const decoder = new TextDecoder('utf-8');
         const xmlText = decoder.decode(xmlBytes);
         const parsedStyle = parseStyleXml(xmlText);
         if (parsedStyle) {
+          const folder = name.length > 17 ? name.slice(7, -10) : '';
           styles.push({
             name: parsedStyle.name,
+            description: parsedStyle.description,
             frontColor: parsedStyle.frontColor,
             backColor: parsedStyle.backColor,
+            items: parsedStyle.items,
+            folder,
+            active: false,
+            workingCopy: false,
+            modified: false,
           });
         }
       } catch (e) {
@@ -286,7 +362,67 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
   const layerStyles = new Map<string, number>();
   const lineStyles = new Map<number, string>();
   let pageNode: TlvNode | null = null;
+  let camera: ViewCamera | null = null;
+  let currentStyle = { folder: '', workingCopy: '', modified: false };
   let modelAttributeDictionaries: Record<string, Record<string, VffAttrValue>> = {};
+
+  function parseFlatRecords(buf: Uint8Array): Array<[string, Uint8Array]> {
+    const out: Array<[string, Uint8Array]> = [];
+    let p = 0;
+    while (p + 6 <= buf.length) {
+      const b0 = buf[p].toString(16).toUpperCase().padStart(2, '0');
+      const b1 = buf[p + 1].toString(16).toUpperCase().padStart(2, '0');
+      const sz = readU32(buf, p + 2);
+      p += 6;
+      if (sz > buf.length - p) break;
+      out.push([b0 + b1, buf.subarray(p, p + sz)]);
+      p += sz;
+    }
+    return out;
+  }
+
+  function parseCurrentStyleCatalog(catalog: Uint8Array): { folder: string; workingCopy: string; modified: boolean } {
+    const findField = (entry: Uint8Array, wanted: string): Uint8Array | null => {
+      for (const [t, v] of parseFlatRecords(entry)) {
+        if (t === wanted) return v;
+      }
+      return null;
+    };
+    const listed: Array<[Uint8Array, string]> = [];
+    let currentId: Uint8Array | null = null;
+    const out = { folder: '', workingCopy: '', modified: false };
+    const utf8 = new TextDecoder('utf-8');
+    for (const [tag, value] of parseFlatRecords(catalog)) {
+      if (tag === '7969') {
+        for (const [t, entry] of parseFlatRecords(value)) {
+          if (t !== '6C6B') continue;
+          const nm = findField(entry, '6F6B');
+          const ids = findField(entry, 'DC05');
+          const eid = ids ? findField(ids, 'DE05') : null;
+          if (nm && eid) listed.push([eid, utf8.decode(nm)]);
+        }
+      } else if (tag === '7A69') {
+        currentId = value;
+      } else if (tag === '7C69') {
+        out.modified = value.length > 0 && value[0] !== 0;
+      } else if (tag === '7B69') {
+        for (const [t, entry] of parseFlatRecords(value)) {
+          if (t === '6C6B') {
+            const nm = findField(entry, '6F6B');
+            if (nm) out.workingCopy = utf8.decode(nm);
+          }
+        }
+      }
+    }
+    if (currentId) {
+      for (const [eid, fname] of listed) {
+        if (eid.length === currentId.length && eid.every((b, idx) => b === currentId![idx])) {
+          out.folder = fname;
+        }
+      }
+    }
+    return out;
+  }
 
   for (const { index, total, node: el } of iterTopLevelLazy(modelData, 0, modelData.length)) {
     try {
@@ -297,6 +433,15 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
       scanVertexPositions(el, vertexPositions);
       if (pageNode === null) {
         pageNode = findPageNode(el);
+      }
+      if (el.tag === 'FA01') {
+        const cam = parseViewCamera(el.payload);
+        if (cam !== null) camera = cam;
+      }
+      if (el.tag === '0602') {
+        for (const [t, catalog] of parseFlatRecords(el.payload)) {
+          if (t === '7869') currentStyle = parseCurrentStyleCatalog(catalog);
+        }
       }
       if (el.tag === 'F601') {
         extractGeometryFromNodes(el.children, rootBuilder, options);
@@ -324,6 +469,12 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
     'info',
     `Parse complete: ${defsDict.size} defs (${((Date.now() - t0) / 1000).toFixed(2)}s)`
   );
+
+  for (const s of styles) {
+    s.active = currentStyle.folder.length > 0 && s.folder === currentStyle.folder;
+    s.modified = s.active && currentStyle.modified;
+    s.workingCopy = currentStyle.workingCopy.length > 0 && s.folder === currentStyle.workingCopy;
+  }
 
   const layerLineStyles = new Map<string, string>();
   for (const [layerName, sid] of layerStyles.entries()) {
@@ -384,6 +535,7 @@ function parseToRaw(buffer: BinaryInput, options?: ParseOptions): ParsedRawData 
     layerLineStyles,
     layerIdToName,
     pages: parsePages(pageNode),
+    camera,
     dimensions: vffDimensions,
     materialIdToName,
     materialsMap,
@@ -461,7 +613,7 @@ function modelColorByTag(modelData: Uint8Array): boolean {
  * Parse a SketchUp (.skp) file from an ArrayBuffer.
  *
  * Transparently handles both the modern VFF/ZIP container (SketchUp 2021+)
- * and the classic pre-2021 MFC CArchive container (SketchUp 2013-2020).
+ * and the classic pre-2021 MFC CArchive container (SketchUp 3 to 2020).
  *
  * Fast and memory-light regardless of file size: this returns each
  * definition's raw geometry exactly once, with no scene-graph instancing
@@ -622,7 +774,7 @@ export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
     byteOffset += prim.normals.byteLength;
 
     const uvByteOffset = byteOffset;
-    binaryBuffer.set(new Uint8Array(prim.uvs.buffer, prim.uvs.byteOffset, prim.uvs.byteLength), uvByteOffset);
+    binaryBuffer.set(new Uint8Array(glbUvs(prim.uvs).buffer), uvByteOffset);
     byteOffset += prim.uvs.byteLength;
 
     const encoded = encodedIndices[primIndex];
@@ -746,10 +898,36 @@ export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
   }
 
   const gltfMeshes: any[] = [];
+  const gltfNodes: any[] = [];
+  const rootNodeIndices: number[] = [];
   if (gltfPrimitives.length > 0) {
-    gltfMeshes.push({
-      primitives: gltfPrimitives,
-    });
+    // Group primitives by their per-mesh origin (preserving encounter order).
+    // When every primitive sits near the world origin ([0, 0, 0]), this emits
+    // the exact single mesh + single untranslated node as before so near-origin
+    // GLB output stays byte-identical (openskp#834).
+    const groupIdxByKey = new Map<string, number>();
+    const groups: { origin: [number, number, number]; primitives: any[] }[] = [];
+    for (let i = 0; i < gltfPrimitives.length; i++) {
+      const orig = prims[i].origin ?? [0, 0, 0];
+      const key = `${orig[0]},${orig[1]},${orig[2]}`;
+      let gIdx = groupIdxByKey.get(key);
+      if (gIdx === undefined) {
+        gIdx = groups.length;
+        groupIdxByKey.set(key, gIdx);
+        groups.push({ origin: [orig[0], orig[1], orig[2]], primitives: [] });
+      }
+      groups[gIdx].primitives.push(gltfPrimitives[i]);
+    }
+    for (let g = 0; g < groups.length; g++) {
+      const grp = groups[g];
+      gltfMeshes.push({ primitives: grp.primitives });
+      const node: any = { mesh: g };
+      if (grp.origin[0] !== 0 || grp.origin[1] !== 0 || grp.origin[2] !== 0) {
+        node.translation = grp.origin;
+      }
+      gltfNodes.push(node);
+      rootNodeIndices.push(g);
+    }
   }
 
   const gltfJson = {
@@ -760,14 +938,10 @@ export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
     scene: 0,
     scenes: [
       {
-        nodes: gltfMeshes.length > 0 ? [0] : [],
+        nodes: rootNodeIndices,
       },
     ],
-    nodes: gltfMeshes.length > 0 ? [
-      {
-        mesh: 0,
-      },
-    ] : [],
+    nodes: gltfNodes,
     meshes: gltfMeshes,
     materials,
     buffers: [
@@ -802,14 +976,14 @@ export function toGLB(scene: SkpScene, options?: GlbOptions): Uint8Array {
  * used to emit in TS's own camelCase instead).
  *
  * Note `Instance.layer`/`Instance.properties`/`Instance.children` on the
- * *raw* (pre-bake) `instances` list are deliberately not part of this
- * schema at all - TypeScript's `Instance` type doesn't declare any of
- * them (a definition's placed instances are always a flat list at parse
- * time here), and they're always empty defaults in Python's/Dart's/
- * .NET's parsed model too (never assigned during parsing; only C++
- * actually populates layer/properties - see item 17). The *resolved*,
- * genuinely nested per-instance tree (with correct layer/properties/
- * attribute_dictionaries) is available via `scene_hierarchy` (pass the
+ * *raw* (pre-bake) `instances` list are deliberately omitted from this
+ * JSON schema to keep the raw section compact — even though the parsed
+ * `Instance` model populates `layer` and `properties` (from
+ * `dynamic_attributes`, alongside `attribute_dictionaries`) in Python,
+ * TypeScript, and C++ (while nested `children` are resolved only when
+ * walking the hierarchy). The *resolved*, genuinely nested per-instance
+ * tree (with inherited `layer`, `properties`, and
+ * `attribute_dictionaries`) is available via `scene_hierarchy` (pass the
  * result of {@link buildScene} as `scene`).
  *
  * Export a parsed SkpModel to a metadata JSON object. Pass the result of
@@ -925,9 +1099,11 @@ export function toJSON(model: SkpModel, scene?: SkpScene): Record<string, unknow
  */
 export class SkpFile {
   private buffer: BinaryInput;
+  readonly path?: string;
 
-  constructor(buffer: BinaryInput) {
+  constructor(buffer: BinaryInput, path?: string) {
     this.buffer = buffer;
+    this.path = path;
   }
 
   static fromBuffer(buffer: BinaryInput): SkpFile {
@@ -945,7 +1121,7 @@ export class SkpFile {
       if (ext.toLowerCase() !== '.skp') {
         throw new Error(`Expected a .skp file, got: ${ext}`);
       }
-      return new SkpFile(fs.readFileSync(filePath));
+      return new SkpFile(fs.readFileSync(filePath), filePath);
     } else {
       throw new Error('SkpFile.open is only supported in Node.js environment');
     }

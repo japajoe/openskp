@@ -3,6 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::glb_textures::ImageCodec;
+
 /// Severity of a log message emitted through [`ParseOptions::log`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogLevel {
@@ -78,6 +80,25 @@ pub struct ParseOptions {
     /// Bake loose edges (edges no face uses) into `Scene::curve_sets` and
     /// `InstancedScene::curve_resources`. Defaults to `true`.
     pub include_curve_sets: bool,
+    /// Also emit faces, loose edges, and (in `build_scene`) group/component
+    /// placements carrying SketchUp's own "Hide" flag. Off by default:
+    /// SketchUp does not draw them. In `build_instanced_scene`, hidden
+    /// placements always remain in `InstancedScene::scene_hierarchy` with
+    /// `InstancedNode::hidden` set to `Some(true)`, while hidden faces inside
+    /// mesh resources and hidden loose edges inside curve resources are
+    /// omitted unless `include_hidden` is `true`. Tag (layer) visibility is
+    /// separate and unchanged (`Scene::layer_hidden`).
+    pub include_hidden: bool,
+    /// Emit each face once, double-sided, with its front side's paint and
+    /// texture placement, instead of a separate back copy wherever the sides
+    /// differ. The overlapping copies render black in path tracers such as
+    /// Blender Cycles. What is painted only on the back is lost. Off by
+    /// default.
+    pub single_surface: bool,
+    /// Optional synchronous codec used to decode and re-encode colorized JPEG
+    /// textures during scene building (colorized PNG textures are baked
+    /// natively in-tree without external crates).
+    pub image_codec: Option<Arc<dyn ImageCodec>>,
 }
 
 impl Default for ParseOptions {
@@ -88,6 +109,9 @@ impl Default for ParseOptions {
             unpainted_faces: "style".to_owned(),
             original_textures: false,
             include_curve_sets: true,
+            include_hidden: false,
+            single_surface: false,
+            image_codec: None,
         }
     }
 }
@@ -128,6 +152,27 @@ impl ParseOptions {
         self.include_curve_sets = include;
         self
     }
+
+    /// Sets whether hidden faces (and hidden placements in `build_scene`) are
+    /// included.
+    pub fn with_include_hidden(mut self, include: bool) -> Self {
+        self.include_hidden = include;
+        self
+    }
+
+    /// Sets whether each face is emitted once, double-sided, with its front
+    /// side's paint.
+    pub fn with_single_surface(mut self, single: bool) -> Self {
+        self.single_surface = single;
+        self
+    }
+
+    /// Sets the synchronous codec used to decode and re-encode colorized JPEG
+    /// textures during scene building.
+    pub fn with_image_codec<C: ImageCodec + 'static>(mut self, codec: C) -> Self {
+        self.image_codec = Some(Arc::new(codec));
+        self
+    }
 }
 
 impl fmt::Debug for ParseOptions {
@@ -138,6 +183,8 @@ impl fmt::Debug for ParseOptions {
             .field("unpainted_faces", &self.unpainted_faces)
             .field("original_textures", &self.original_textures)
             .field("include_curve_sets", &self.include_curve_sets)
+            .field("include_hidden", &self.include_hidden)
+            .field("image_codec", &self.image_codec.is_some())
             .finish()
     }
 }

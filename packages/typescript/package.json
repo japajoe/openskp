@@ -1,10 +1,13 @@
 {
   "name": "openskp",
-  "version": "1.7.0",
+  "version": "1.11.0",
   "description": "Open-source SketchUp (.skp) binary file parser, writer, and converter — extract geometry, metadata, layers, and materials; create and edit .skp files; convert to GLB, OBJ, STL, PLY, DXF, and IFC4. Works in browser and Node.js.",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
   "types": "dist/index.d.ts",
+  "bin": {
+    "openskp": "dist/cli.js"
+  },
   "files": [
     "dist"
   ],
@@ -16,7 +19,7 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --dts",
+    "build": "tsup src/index.ts --format cjs,esm --dts && tsup src/cli.ts --format cjs --external ./index",
     "postbuild": "node copy-dist.js",
     "copy-dist": "node copy-dist.js",
     "test": "vitest run",
@@ -68,14 +71,14 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@thatopen/fragments": "^3.4.7",
-    "eslint": "10.15.0",
+    "eslint": "10.17.0",
     "three": "^0.187.0",
     "tsup": "^9.0.0",
     "typescript": "^5.3.0",
-    "typescript-eslint": "8.73.0",
+    "typescript-eslint": "8.76.0",
     "vite-node": "^6.0.0",
     "vitest": "^5.0.1",
-    "web-ifc": "^0.0.79"
+    "web-ifc": "^0.0.81"
   },
   "overrides": {
     "postcss": "8.5.23",

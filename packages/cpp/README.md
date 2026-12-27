@@ -9,7 +9,7 @@ Parse, write, and convert `.skp` files without SketchUp. No SDK. No license. Jus
 
 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer](https://iamahsanmehmood.github.io/openskp/) · 📖 [Docs](https://iamahsanmehmood.github.io/openskp/docs/) · [Changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md)
 
-![A house model read from a .skp file, turning around](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
+![One villa: OpenSKP reads the .skp file, converts it to GLB, IFC, DXF and more, and writes it again from code](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
 
 Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions). If OpenSKP is useful to you, a [star on GitHub](https://github.com/iamahsanmehmood/openskp) helps others find it.
 
@@ -21,7 +21,7 @@ Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehm
 OpenSKP is an open-source, cross-platform parser for
 SketchUp binary files — reverse-engineered from both the modern **VFF
 container** (SketchUp 2021+) and the classic **MFC `CArchive`** container
-(SketchUp 4–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives you full programmatic access to geometry,
+(SketchUp 3–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives you full programmatic access to geometry,
 materials, components, layers, and metadata, with no SketchUp installation
 and no proprietary SDK required. The same parser and export API also ship
 as first-class packages for Python, TypeScript, .NET, and Dart — see the
@@ -39,7 +39,7 @@ existing ones, checked against SketchUp's C library via
   coordinates, nested component hierarchies, layers/tags, materials,
   textures, styles, and dynamic-component attributes.
 - **Both SketchUp file generations** — modern VFF (2021+) and classic MFC
-  (SketchUp 4–2020) containers, transparently, behind one `parse()` call.
+  (SketchUp 3–2020) containers, transparently, behind one `parse()` call.
 - **Scene baking** — an opt-in `build_scene()` pass resolves the full
   placed scene graph to world-space, triangulated, export-ready geometry.
 - **Native multi-format conversion** — glTF (GLB), Wavefront OBJ/MTL, STL,
@@ -48,7 +48,8 @@ existing ones, checked against SketchUp's C library via
   privately-bundled dependencies below (miniz for ZIP, TinyGLTF for GLB,
   FlatBuffers for Fragments).
   The DXF writer is verified against real desktop AutoCAD, not just
-  lenient DXF readers.
+  lenient DXF readers. Also COLLADA 1.4.1 (`.dae`) and Google Earth KMZ,
+  placed on the globe from the model's own SketchUp geo-location.
 - **Write support** — build new legacy-format `.skp` files from scratch:
   geometry (including true, editable circular/arc curves, freeform
   polylines, faces with holes cut out, and non-planar auto-triangulation),
@@ -75,12 +76,15 @@ CMake fetches these pinned dependencies:
 | Dependency | Version | Used for | Required when |
 | --- | --- | --- | --- |
 | [miniz](https://github.com/richgel999/miniz) | 3.1.2 (`77d0dce8627735138c51770d1799a1ef48f2117d`) | Reading modern SKP ZIP containers | Always |
-| [TinyGLTF](https://github.com/syoyo/tinygltf) | 2.9.7 (`488a70a3df62a4df1a736e9e56fb8836580c4888`) | Writing binary glTF 2.0 assets | Always |
-| [FlatBuffers](https://github.com/google/flatbuffers) | 25.12.19 (headers only) | Reading and writing Fragments (`.frag`) | Always |
+| [TinyGLTF](https://github.com/syoyo/tinygltf) | 2.9.7 (`488a70a3df62a4df1a736e9e56fb8836580c4888`) | Writing binary glTF 2.0 assets | `OPENSKP_ENABLE_GLTF=ON` (default) |
+| [FlatBuffers](https://github.com/google/flatbuffers) | 25.12.19 (headers only) | Reading and writing Fragments (`.frag`) | `OPENSKP_ENABLE_FRAGMENTS=ON` (default) |
 | [GoogleTest](https://github.com/google/googletest) | 1.17.0 (`52eb8108c5bdec04579160ae17225d66034bd723`) | C++ test suite | `OPENSKP_BUILD_TESTS=ON` |
 
 miniz, TinyGLTF and FlatBuffers are compiled privately into OpenSKP, and GoogleTest is used
 only by the test executable. None is a transitive dependency for installed consumers.
+`stb_image.h` and `stb_image_write.h` are vendored under `third_party/stb/`, so passing
+`-DOPENSKP_ENABLE_GLTF=OFF -DOPENSKP_ENABLE_FRAGMENTS=OFF` builds the reader, writer,
+scene builders, and remaining exporters with only miniz.
 The triangulation implementation is included in this source tree and does not
 require a separate library.
 
@@ -100,6 +104,11 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 cmake --install build --prefix /your/prefix
 ```
+
+The release archive (`openskp-cpp-X.Y.Z`) holds the library without its tests;
+leave out `-DOPENSKP_BUILD_TESTS=ON` and the `ctest` line there. The tests and
+their `.skp` fixtures are in the
+[repository](https://github.com/iamahsanmehmood/openskp/tree/main/packages/cpp/tests).
 
 Consumers use the installed config package:
 
@@ -139,19 +148,30 @@ openskp::export_dxf(scene, "model.dxf");
 // IFC4 / BIM export (ISO 10303-21 STEP format)
 auto ifc_str = openskp::to_ifc(scene);
 openskp::export_ifc(scene, "model.ifc");
+
+// COLLADA 1.4.1, with textures written beside the .dae
+openskp::export_dae(scene, "model.dae");
+
+// Google Earth KMZ: placed from the model's own geo-location, or pass one
+openskp::KmzOptions kmz;
+kmz.location = openskp::GeoLocation(48.8584, 2.2945);
+openskp::export_kmz(file, "model.kmz", kmz);
 ```
 
 STL contains only the front winding of each SketchUp face, including faces
 painted differently on each side; STL does not carry colour. GLB and the
 colour-capable OBJ, PLY, DXF, IFC and Fragments exports retain separately
-painted sides.
+painted sides. When drawing or reading `GlbPrimitive::positions` directly, add
+`prim.origin` (or call `openskp::world_positions(prim)`) because meshes further
+than 100 m from the origin store float32 positions relative to a float64 `origin`.
 
 `to_glb()` returns the complete binary asset as a `ByteBuffer`.
-`export_glb()` writes those bytes to disk. With `textures = true`, `to_glb` /
-`export_glb` and `to_instanced_glb` / `export_instanced_glb` bake colorized PNG
-and JPEG textures out of the box (hue shift and tint within 1/255 of SketchUp's
-own result, with no extra dependency) and strip JPEG EXIF `APP1` orientation
-blocks without re-encoding. Metadata JSON export is provided
+`export_glb()` writes those bytes to disk. `build_scene()` and
+`build_instanced_scene()` — as well as `to_glb` / `export_glb` and
+`to_instanced_glb` / `export_instanced_glb` with `textures = true` — bake
+colorized PNG and JPEG textures out of the box (hue shift and tint within 1/255
+of SketchUp's own result, with no extra dependency), and GLB export strips JPEG
+EXIF `APP1` orientation blocks without re-encoding. Metadata JSON export is provided
 via `to_json(model, &scene)`, which returns a `JsonValue` tree — pass it to
 `to_json_string(value, indent)` for actual JSON text, or use
 `export_json(model, path, &scene)` to write a file directly (note: `path`
@@ -179,10 +199,10 @@ definitions with multiple instances, groups, nested definitions and
 nested group instances, per-instance rotation and visibility, explicit
 per-side texture positioning, and custom key/value attribute
 dictionaries. Checked against SketchUp's C library via
-`tools/check_native_skp.py` and diffed against the Python and Rust writers in
-CI (see [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)
-for the randomized 16-byte file GUID at `0x34..0x43` — the only non-GUID/timestamp
-byte difference relative to Python), plus its own full test suite passing in CI across GCC,
+`tools/check_native_skp.py` and verified byte-identical to the Python, TypeScript,
+.NET, Dart, and Rust classic writers in CI (see
+[Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)),
+plus its own full test suite passing in CI across GCC,
 Clang, and MSVC.
 Each new builder now has a distinct file/model GUID, stable across repeated writes.
 Use `builder->set_guid("00112233-4455-4677-8899-aabbccddeeff")` to preserve a known

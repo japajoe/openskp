@@ -22,6 +22,7 @@ class RawPage {
   double orthoHeight = 0.0;
   final List<int> hiddenLayerIds = [];
   final List<int> hiddenEntityIds = [];
+  bool selected = false;
   int? captureFlags;
 }
 
@@ -33,6 +34,7 @@ class RawDimension {
   (double, double, double)? normal;
   (double, double, double)? offsetVector;
   String layer = '';
+  int? materialId;
   bool hidden = false;
   String text = '';
 
@@ -357,6 +359,13 @@ bool _flatTlvHasFields(Uint8List buf, int begin, int end,
   return hasFirst && hasSecond;
 }
 
+int? _drawingMaterial(List<_FlatTlvItem>? props) {
+  final matB = _tlvFindInt(props, 0x07D1);
+  if (matB == null || matB.isEmpty || matB.length > 8) return null;
+  final id = Tlv.parseVarInt(matB, 0, matB.length);
+  return id != 0 ? id : null;
+}
+
 RawDimension? _parseOne5Bcc(
   Uint8List modelDat,
   int j,
@@ -387,12 +396,20 @@ RawDimension? _parseOne5Bcc(
   if (a == null || b == null) return null;
 
   var layer = '';
+  int? materialId;
   var hidden = false;
+  var textStr = '';
   final baseB = _tlvFindInt(body, 0x59D8);
   if (baseB != null) {
-    final drawB = _tlvFindInt(_tlvItemsInt(baseB), 0x07D0);
+    final baseItems = _tlvItemsInt(baseB);
+    final textB = _tlvFindInt(baseItems, 0x59D9);
+    if (textB != null && textB.isNotEmpty) {
+      textStr = utf8.decode(textB, allowMalformed: true);
+    }
+    final drawB = _tlvFindInt(baseItems, 0x07D0);
     if (drawB != null) {
       final props = _tlvItemsInt(drawB);
+      materialId = _drawingMaterial(props);
       final layerB = _tlvFindInt(props, 0x07D2);
       if (layerB != null && layerB.isNotEmpty) {
         layer = Tlv.parseVarInt(layerB, 0, layerB.length).toString();
@@ -450,7 +467,9 @@ RawDimension? _parseOne5Bcc(
     ..offset = offset
     ..offsetVector = offsetVector
     ..layer = layer
-    ..hidden = hidden;
+    ..materialId = materialId
+    ..hidden = hidden
+    ..text = textStr;
 }
 
 TextEntity? _parseVffText(
@@ -490,10 +509,12 @@ TextEntity? _parseVffText(
   final displayLeader =
       (dlB != null && dlB.length == 1) ? dlB[0] != 0 : true;
   var layer = '';
+  int? materialId;
   var hidden = false;
   final drawB = _tlvFindInt(fields, 0x07D0);
   if (drawB != null) {
     final props = _tlvItemsInt(drawB);
+    materialId = _drawingMaterial(props);
     final layerB = _tlvFindInt(props, 0x07D2);
     if (layerB != null && layerB.isNotEmpty) {
       layer = Tlv.parseVarInt(layerB, 0, layerB.length).toString();
@@ -507,8 +528,10 @@ TextEntity? _parseVffText(
     text: textStr,
     hidden: hidden,
     layer: layer,
+    materialId: materialId,
     point: point,
     labelPoint: labelPoint,
+    leader: labelPoint,
     screenPosition: screenPos,
     leaderType: leaderType,
     arrowType: arrowType,
@@ -967,6 +990,7 @@ int assignVffAnnotations(
         text: dim.text,
         hidden: dim.hidden,
         layer: dim.layer,
+        materialId: dim.materialId,
         a: dim.a,
         b: dim.b,
         offset: dim.offset,
@@ -1015,6 +1039,62 @@ TlvNode? findPageNode(TlvNode top) {
   return Geometry.findChildTag([top], '0702');
 }
 
+/// The model's current view (`FA01` > `34BC`), or null without eye and target.
+ViewCamera? parseViewCamera(Uint8List? fa01Payload) {
+  if (fa01Payload == null || fa01Payload.length < 6) return null;
+  var off = 0;
+  while (off + 6 <= fa01Payload.length) {
+    final tag = fa01Payload[off] | (fa01Payload[off + 1] << 8);
+    final ln = Tlv.readU32(fa01Payload, off + 2);
+    if (ln > fa01Payload.length - off - 6) break;
+    if (tag == 0x34BC) {
+      final cam = _tlvItemsInt(
+          Uint8List.sublistView(fa01Payload, off + 6, off + 6 + ln));
+      if (cam != null) {
+        final eyeB = _tlvFindInt(cam, 0x34BD);
+        final tgtB = _tlvFindInt(cam, 0x34BE);
+        if (eyeB != null &&
+            eyeB.length == 24 &&
+            tgtB != null &&
+            tgtB.length == 24) {
+          final upB = _tlvFindInt(cam, 0x34BF);
+          final fovB = _tlvFindInt(cam, 0x34C4);
+          final flagB = _tlvFindInt(cam, 0x34C2);
+          final heightB = _tlvFindInt(cam, 0x34C3);
+          return ViewCamera(
+            eye: (
+              Tlv.readF64(eyeB, 0),
+              Tlv.readF64(eyeB, 8),
+              Tlv.readF64(eyeB, 16),
+            ),
+            target: (
+              Tlv.readF64(tgtB, 0),
+              Tlv.readF64(tgtB, 8),
+              Tlv.readF64(tgtB, 16),
+            ),
+            up: (upB != null && upB.length == 24)
+                ? (
+                    Tlv.readF64(upB, 0),
+                    Tlv.readF64(upB, 8),
+                    Tlv.readF64(upB, 16),
+                  )
+                : (0.0, 0.0, 1.0),
+            fov: (fovB != null && fovB.length == 8)
+                ? Tlv.readF64(fovB, 0)
+                : 35.0,
+            parallel: flagB != null && flagB.isNotEmpty && flagB[0] == 0,
+            orthoHeight: (heightB != null && heightB.length == 8)
+                ? Tlv.readF64(heightB, 0)
+                : 0.0,
+          );
+        }
+      }
+    }
+    off += 6 + ln;
+  }
+  return null;
+}
+
 void _parseIdRuns(Uint8List? buf, List<int> out) {
   if (buf == null) return;
   var off = 0;
@@ -1053,6 +1133,7 @@ List<RawPage> parsePages(TlvNode? node) {
     if (it60.tag != 0x6D60) continue;
     final t61Items = _tlvItemsInt(it60.payload);
     if (t61Items == null) continue;
+    final selectedId = _tlvFindInt(t61Items, 0x6D62);
     for (final it61 in t61Items) {
       if (it61.tag != 0x6D61) continue;
       final t48Items = _tlvItemsInt(it61.payload);
@@ -1073,6 +1154,20 @@ List<RawPage> parsePages(TlvNode? node) {
         final name = _tlvFindInt(head, 0x6F55);
         if (name != null && name.isNotEmpty) {
           page.name = utf8.decode(name, allowMalformed: true);
+        }
+        if (selectedId != null) {
+          final ids = _tlvFindInt(head, 0x05DC);
+          final idBytes = ids != null ? _tlvFindInt(_tlvItemsInt(ids), 0x05DE) : null;
+          if (idBytes != null && idBytes.length == selectedId.length) {
+            var same = true;
+            for (var i = 0; i < idBytes.length; i++) {
+              if (idBytes[i] != selectedId[i]) {
+                same = false;
+                break;
+              }
+            }
+            page.selected = same;
+          }
         }
 
         final camWrap = _tlvItemsInt(_tlvFindInt(items, 0x714A));

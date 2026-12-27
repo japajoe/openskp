@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <openskp/export.hpp>
@@ -129,6 +130,169 @@ using ParsedAttrDictionaries = std::map<std::string, ParsedAttrDict>;
 std::map<std::string, std::string> stringify_attr_dict(const ParsedAttrDict& src);
 std::map<std::string, std::map<std::string, std::string>> stringify_attr_dictionaries(
     const ParsedAttrDictionaries& src);
+
+/// A SketchUp `Empty`/`Null` classic attribute value (`CAttributeNamed` tag `0x00`).
+struct AttributeNull {};
+
+inline bool operator==(const AttributeNull&, const AttributeNull&) noexcept { return true; }
+
+inline bool operator!=(const AttributeNull&, const AttributeNull&) noexcept { return false; }
+
+/// A SketchUp unsigned 8-bit `Byte` classic attribute value (tag `0x02`).
+struct AttributeByte {
+  std::uint8_t value = 0;
+};
+
+inline bool operator==(const AttributeByte& a, const AttributeByte& b) noexcept {
+  return a.value == b.value;
+}
+
+inline bool operator!=(const AttributeByte& a, const AttributeByte& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp signed 16-bit `Short` classic attribute value (tag `0x03`).
+struct AttributeShort {
+  std::int16_t value = 0;
+};
+
+inline bool operator==(const AttributeShort& a, const AttributeShort& b) noexcept {
+  return a.value == b.value;
+}
+
+inline bool operator!=(const AttributeShort& a, const AttributeShort& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp 32-bit IEEE-754 `Float` classic attribute value (tag `0x05`).
+struct AttributeFloat {
+  float value = 0.0f;
+};
+
+inline bool operator==(const AttributeFloat& a, const AttributeFloat& b) noexcept {
+  return a.value == b.value;
+}
+
+inline bool operator!=(const AttributeFloat& a, const AttributeFloat& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp boolean attribute value (tag `0x07`), Python's `bool`. A distinct type, not `bool`
+/// itself, so a string literal or an integer can never silently convert into it.
+struct AttributeBool {
+  bool value = false;
+};
+
+inline bool operator==(const AttributeBool& a, const AttributeBool& b) noexcept {
+  return a.value == b.value;
+}
+
+inline bool operator!=(const AttributeBool& a, const AttributeBool& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp RGBA `Color` classic attribute value (tag `0x08`).
+struct AttributeColor {
+  Color4 rgba{0, 0, 0, 255};
+};
+
+inline bool operator==(const AttributeColor& a, const AttributeColor& b) noexcept {
+  return a.rgba == b.rgba;
+}
+
+inline bool operator!=(const AttributeColor& a, const AttributeColor& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp unsigned 32-bit Unix `Time` classic attribute value (tag `0x09`).
+struct AttributeTimestamp {
+  std::uint32_t value = 0;
+};
+
+inline bool operator==(const AttributeTimestamp& a, const AttributeTimestamp& b) noexcept {
+  return a.value == b.value;
+}
+
+inline bool operator!=(const AttributeTimestamp& a, const AttributeTimestamp& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp `Length` attribute value in inches (tag `0x0C`), Python's `create.Length`; a plain
+/// `double` is written as `Double` (tag `0x06`).
+struct AttributeLength {
+  double value = 0;
+};
+
+inline bool operator==(const AttributeLength& a, const AttributeLength& b) noexcept {
+  return a.value == b.value;
+}
+
+inline bool operator!=(const AttributeLength& a, const AttributeLength& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp 3D `Point3d` classic attribute value in inches (tag `0x11`).
+struct AttributePoint3d {
+  Vec3 coords{0.0, 0.0, 0.0};
+};
+
+inline bool operator==(const AttributePoint3d& a, const AttributePoint3d& b) noexcept {
+  return a.coords == b.coords;
+}
+
+inline bool operator!=(const AttributePoint3d& a, const AttributePoint3d& b) noexcept {
+  return !(a == b);
+}
+
+/// A SketchUp 3D `Vector3d` classic attribute value (tag `0x12`).
+struct AttributeVector3d {
+  Vec3 coords{0.0, 0.0, 0.0};
+};
+
+inline bool operator==(const AttributeVector3d& a, const AttributeVector3d& b) noexcept {
+  return a.coords == b.coords;
+}
+
+inline bool operator!=(const AttributeVector3d& a, const AttributeVector3d& b) noexcept {
+  return !(a == b);
+}
+
+struct AttributeArray;
+
+/// Lossless classic `CAttributeNamed` attribute value across all 13 SketchUp typed-value tags.
+using AttributeValue =
+    std::variant<std::string, std::int32_t, double, AttributeBool, AttributeLength, AttributeNull,
+                 AttributeByte, AttributeShort, AttributeFloat, AttributeColor, AttributeTimestamp,
+                 AttributePoint3d, AttributeVector3d, AttributeArray>;
+
+/// A SketchUp possibly-nested `Array` classic attribute value (tag `0x0B`).
+struct AttributeArray {
+  std::vector<AttributeValue> items;
+};
+
+inline bool operator==(const AttributeArray& a, const AttributeArray& b) {
+  return a.items == b.items;
+}
+
+inline bool operator!=(const AttributeArray& a, const AttributeArray& b) { return !(a == b); }
+
+using OrderedAttributeEntry = std::pair<std::string, AttributeValue>;
+
+/// One named `CAttributeNamed` dictionary preserving exact entry order and all 13 typed-value tags.
+struct OrderedAttributeDict {
+  std::string name;
+  std::vector<OrderedAttributeEntry> entries;
+};
+
+inline bool operator==(const OrderedAttributeDict& a, const OrderedAttributeDict& b) {
+  return a.name == b.name && a.entries == b.entries;
+}
+
+inline bool operator!=(const OrderedAttributeDict& a, const OrderedAttributeDict& b) {
+  return !(a == b);
+}
+
+using OrderedAttributeDictList = std::vector<OrderedAttributeDict>;
 
 // 1 metre = 39.37007874015748 inches (SketchUp native unit). Shared by
 // every exporter that takes a coordinate scale factor (dxf_export.hpp,
@@ -251,6 +415,7 @@ struct Face {
   bool casts_shadows{true};
   bool receives_shadows{true};
   ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 /// Organization layer (tag) for model elements.
@@ -277,6 +442,7 @@ struct Layer {
   /// Some files contain multiple Layer0 records. Clients needing native identity
   /// can resolve these without relying on whichever record supplied display fields.
   std::vector<std::uint64_t> persistent_id_aliases;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 /// Embedded texture image data and metadata.
@@ -311,6 +477,8 @@ struct Material {
   std::int32_t colorize_type{};
   /// Native persistent ID; zero when absent. Legacy archive slots are not persistent IDs.
   std::uint64_t persistent_id{};
+  ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 /// One `<sty:item>` of a style.xml: the raw `<t:variant>` of a style setting.
@@ -359,6 +527,7 @@ struct Style {
   /// Watermarks parsed from item 5001, with their image bytes.
   std::vector<StyleWatermark> watermarks;
   /// Folder of this style in the SKP ZIP ("styles/<folder>/style.xml").
+  /// Empty for a classic (SketchUp 2020 and older) file, which has no folders.
   std::string folder;
   /// The model's current style in its list of styles (SketchUp's
   /// `Styles#active_style`).
@@ -415,6 +584,10 @@ struct Instance {
   bool locked{};
   bool casts_shadows{true};
   bool receives_shadows{true};
+  /// True when the classic archive serialized this placement as a `CGroup` rather than
+  /// `CComponentInstance`.
+  bool is_group{};
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 /// Section plane entity.
@@ -435,14 +608,32 @@ struct TextEntity {
   bool hidden{false};
   /// Explicit tag name, or empty for the default tag.
   std::string layer;
-  /// Anchor and label positions in owner-local inches; unset when unresolved.
+  /// Anchor position in owner-local inches; unset when unresolved. For a label
+  /// attached to a vertex it is that vertex's position, taken out through the
+  /// instances the label reaches it through.
   std::optional<Vec3> point;
+  /// The stored leader value read as the label's position, which it is only in
+  /// files this library's writer made. Files SketchUp writes hold the leader
+  /// there: use `leader` for those.
   std::optional<Vec3> label_point;
+  /// The leader as SketchUp stores it (the same stored value as `label_point`),
+  /// in inches. With a pushpin leader (leader_type 2) it is the vector from
+  /// `point` to the label, in owner-local space. With a view-based leader
+  /// (leader_type 1) it is in the camera's frame, x to the right and y up on
+  /// screen (z has only been seen zero): the label is at
+  /// `point + x * right + y * up` for the camera looking at the model, whatever
+  /// its zoom or projection, so the leader keeps its direction on screen as the
+  /// view turns. Checked against SketchUp 2027's Text#vector on files it saved
+  /// in the 2018 and the current format.
+  std::optional<Vec3> leader;
   /// Normalized screen fractions (used when leader_type is zero).
   std::optional<std::array<double, 2>> screen_position;
   int leader_type{2};
   int arrow_type{3};
   bool display_leader{true};
+  /// ID of the material painted on the label (`Material::id`), which colors its
+  /// text and leader; unset when it has SketchUp's default color.
+  std::optional<EntityId> material_id;
   /// Native persistent ID; zero when absent. Legacy archive slots are not persistent IDs.
   std::uint64_t persistent_id{};
 };
@@ -474,8 +665,18 @@ struct Dimension {
   std::optional<Vec3> offset_vector;
   /// Explicit tag name, or empty for the default tag.
   std::string layer;
+  /// ID of the material painted on the dimension (`Material::id`), which colors
+  /// its text and lines; unset when it has SketchUp's default color.
+  std::optional<EntityId> material_id;
   /// Native persistent ID; zero when absent. Legacy archive slots are not persistent IDs.
   std::uint64_t persistent_id{};
+  /// Native axis constraint (VFF 5BD1 / legacy axis word): 0 measures `b - a` (aligned), 1 the
+  /// plane X axis and 2 the plane Y axis (normal x X), as SketchUp's X/Y/Z dimensions do.
+  int axis{};
+  /// Unit direction a constrained dimension (`axis` 1 or 2) measures along, resolved from the
+  /// native frame in the space of `offset_vector`: its length is |(b - a) . axis_direction|, and
+  /// it need not be parallel to `b - a`. Unset for aligned dimensions or an incomplete frame.
+  std::optional<Vec3> axis_direction;
 };
 
 /// A construction/guide line (SketchUp's Construction Line tool).
@@ -517,6 +718,13 @@ struct ConstructionLine {
 struct ConstructionPoint {
   /// The point's position, in inches (world space).
   Vec3 position{0.0, 0.0, 0.0};
+  /// The point the guide was measured from, in inches: where the Tape
+  /// Measure started, such as the origin or an edge's endpoint. Zeros for a
+  /// point made without one, as by Ruby's `add_cpoint`. VFF only.
+  Vec3 from_position{0.0, 0.0, 0.0};
+  /// True when SketchUp draws the point with a dashed leader back to
+  /// `from_position`, as for a Tape Measure point. VFF only.
+  bool display_as_line = false;
   /// Name of the layer (tag) the guide is assigned to, or "" for the
   /// default layer (Layer0).
   std::string layer;
@@ -539,6 +747,46 @@ inline constexpr std::uint32_t PAGE_USE_HIDDEN_LAYERS = 0x020u;
 inline constexpr std::uint32_t PAGE_USE_SECTION_PLANES = 0x040u;
 inline constexpr std::uint32_t PAGE_USE_HIDDEN_GEOMETRY = 0x080u;
 inline constexpr std::uint32_t PAGE_USE_HIDDEN_OBJECTS = 0x100u;
+
+/// Shadow and sun settings (SketchUp's `ShadowInfo`), of the model or of a scene.
+struct ShadowInfo {
+  bool display_shadows{};
+  bool display_north{};
+  bool display_on_all_faces{true};
+  bool display_on_ground_plane{true};
+  bool edges_cast_shadows{};
+  /// "Use sun for shading" while shadows are off.
+  bool use_sun_for_all_shading{};
+  bool daylight_savings{};
+  /// Brightness of lit and of shaded surfaces, 0-100.
+  std::uint32_t light{80};
+  std::uint32_t dark{45};
+  /// Location of the model, in degrees; east and north are positive.
+  double latitude{};
+  double longitude{};
+  /// Hours from UTC, without daylight saving.
+  double tz_offset{};
+  /// Degrees from the green axis (+Y) to north, clockwise seen from above, in [0, 360).
+  double north_angle{};
+  /// Local date and time as a Unix time: the clock reading taken as if it were UTC.
+  std::uint32_t shadow_time{};
+  std::string city;
+  std::string country;
+
+  bool operator==(const ShadowInfo& o) const {
+    return display_shadows == o.display_shadows && display_north == o.display_north &&
+           display_on_all_faces == o.display_on_all_faces &&
+           display_on_ground_plane == o.display_on_ground_plane &&
+           edges_cast_shadows == o.edges_cast_shadows &&
+           use_sun_for_all_shading == o.use_sun_for_all_shading &&
+           daylight_savings == o.daylight_savings && light == o.light && dark == o.dark &&
+           latitude == o.latitude && longitude == o.longitude && tz_offset == o.tz_offset &&
+           north_angle == o.north_angle && shadow_time == o.shadow_time && city == o.city &&
+           country == o.country;
+  }
+
+  bool operator!=(const ShadowInfo& o) const { return !(*this == o); }
+};
 
 /// A saved scene (SketchUp's "Scenes" tabs; "pages" in the SDK).
 struct Page {
@@ -571,6 +819,8 @@ struct Page {
   /// Which properties the scene saves ("Properties to save" in SketchUp's Scenes panel), as the
   /// u32 the file stores, or unset when unknown.
   std::optional<std::uint32_t> capture_flags;
+  /// The scene's shadow settings; unset when it doesn't save them (`use_shadow_info()`).
+  std::optional<ShadowInfo> shadow_info;
 
   /// The scene saves its camera ("Camera Location"), `0x001`.
   std::optional<bool> use_camera() const noexcept { return flag_(PAGE_USE_CAMERA); }
@@ -606,7 +856,8 @@ struct Page {
     return name == o.name && eye == o.eye && target == o.target && up == o.up && fov == o.fov &&
            parallel == o.parallel && ortho_height == o.ortho_height &&
            hidden_layers == o.hidden_layers && hidden_entity_ids == o.hidden_entity_ids &&
-           selected == o.selected && capture_flags == o.capture_flags;
+           selected == o.selected && capture_flags == o.capture_flags &&
+           shadow_info == o.shadow_info;
   }
 
   bool operator!=(const Page& o) const { return !(*this == o); }
@@ -725,6 +976,7 @@ struct Definition {
   bool type_known{};
   /// Native scale-grip suppression bits: X, Y, Z, XZ, YZ, XY, XYZ (bits 0-6).
   std::uint32_t no_scale_mask{};
+  OrderedAttributeDictList typed_attribute_dictionaries;
 
   /// Groups this definition's loose edges (edges no face uses) into ordered
   /// polyline runs using SketchUp's own Edge#curve (Edge::curve_id) grouping.
@@ -733,6 +985,21 @@ struct Definition {
 
 /// Free-function form of Definition::loose_edge_runs().
 OPENSKP_EXPORT std::vector<LooseEdgeRun> loose_edge_runs(const Definition& definition);
+
+/// How the model shows lengths: SketchUp's Model Info > Units, stored as the "UnitsOptions"
+/// options provider. The values are SketchUp's own numbers, unchecked.
+struct UnitsOptions {
+  /// 0 inches, 1 feet, 2 millimeters, 3 centimeters, 4 meters, 5 yards.
+  int length_unit{};
+  /// 0 decimal, 1 architectural (feet and fractional inches), 2 engineering (decimal feet),
+  /// 3 fractional (fractional inches). Architectural, engineering and fractional models keep
+  /// length_unit 0.
+  int length_format{};
+  /// The digits after the decimal point for the decimal and engineering formats. For the
+  /// architectural and fractional formats the smallest fraction of an inch shown is
+  /// 1 / 2^length_precision, so 4 is 1/16".
+  int length_precision{};
+};
 
 /// Top-level model container holding all definitions, layers, materials, and styles.
 class OPENSKP_EXPORT SkpModel {
@@ -744,16 +1011,23 @@ class OPENSKP_EXPORT SkpModel {
   /// files, which carry no equivalent container, or when the tag isn't
   /// found.
   std::optional<std::string> units;
+  /// The length unit, format and precision of Model Info > Units, from files of either format.
+  /// Unset when the file doesn't hold all three.
+  std::optional<UnitsOptions> units_options;
   /// Geometry definitions map keyed by numeric entity ID.
   std::map<EntityId, Definition> definitions;
   /// Model layers.
   std::vector<Layer> layers;
   /// The file's saved scenes, from VFF files and from classic pre-2021 files.
   std::vector<Page> pages;
-  /// The view the model was saved with (VFF `FA01` > `34BC`). SketchUp reopens
+  /// The view the model was saved with (VFF `FA01` > `34BC`; in a classic
+  /// pre-2021 file, the document prefix's `CCamera`). SketchUp reopens
   /// the file at this view whichever scene is selected, even when the scene
-  /// was not updated. Unset for classic pre-2021 files.
+  /// was not updated.
   std::optional<ViewCamera> camera;
+  /// The model's current shadow and sun settings, from files of either format. Unset when the
+  /// file's record can't be read. `display_shadows` stays false for files of SketchUp 3.
+  std::optional<ShadowInfo> shadow_info;
   /// How many top-level entities of a classic (pre-2021) file the reader
   /// couldn't read. It keeps what it read before the first root record it
   /// can't parse and drops that record and everything after it, so a nonzero
@@ -790,6 +1064,7 @@ class OPENSKP_EXPORT SkpModel {
   /// `Instance::attribute_dictionaries`. Populated for both modern (VFF) and
   /// classic (pre-2021 MFC) files, and shared on `root().parsed_dictionaries`.
   ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 
   /// Access the implicit root model definition.
   Definition& root() noexcept;

@@ -54,8 +54,10 @@ def test_shared_method_signatures_match_create():
                 assert repr(param.default) == repr(defaults[param.name]), (label, param.name)
 
     for name in (
-        "to_bytes", "save", "add_material", "add_texture_material", "add_layer",
+        "to_bytes", "save", "add_material", "add_texture_material",
+        "add_texture_material_bytes", "add_layer",
         "add_face", "add_component_definition", "add_group", "add_instance",
+        "add_group_instance",
         "add_circle", "add_arc", "add_polyline", "add_text", "add_dimension",
         "add_construction_line", "add_construction_point", "add_section_plane",
         "add_scene", "set_guid", "set_document_options",
@@ -66,7 +68,7 @@ def test_shared_method_signatures_match_create():
     for name in (
         "add_face", "add_instance", "add_group_instance",
         "add_circle", "add_arc", "add_polyline", "add_text", "add_dimension",
-        "add_construction_line", "add_construction_point",
+        "add_construction_line", "add_construction_point", "add_section_plane",
     ):
         compare(
             getattr(classic_definition, name),
@@ -196,7 +198,7 @@ def test_same_annotation_and_scene_code_writes_both_formats(tmp_path):
     def annotations(model):
         root = model.root
         return {
-            "texts": [(t.text, t.layer, t.hidden, t.point, t.label_point) for t in root.texts],
+            "texts": [(t.text, t.layer, t.hidden, t.point, t.label_point, t.leader) for t in root.texts],
             "dimensions": [(d.a, d.b, round(d.offset, 6), d.layer) for d in root.dimensions],
             "lines": [
                 (line.start, line.end, line.direction, line.layer, line.hidden)
@@ -247,3 +249,143 @@ def test_annotation_and_scene_errors_match_create(tmp_path):
         assert classic_error is not None and vff_error is not None, (label, classic_error, vff_error)
         assert type(vff_error) is type(classic_error), (label, vff_error, classic_error)
         assert str(vff_error) == str(classic_error), (label, str(vff_error), str(classic_error))
+
+
+@pytest.mark.parametrize("factory", [create, create_vff], ids=["create", "create_vff"])
+@pytest.mark.parametrize("radius", [-5, -0.001, 0, -0.0])
+def test_circle_and_arc_reject_a_non_positive_radius(factory, radius):
+    builder = factory()
+    definition = builder.add_component_definition("Wheel")
+    for target in (builder, definition):
+        with pytest.raises(SkpWriteError, match="a curve radius must be positive"):
+            target.add_circle((0, 0, 0), (0, 0, 1), radius)
+        with pytest.raises(SkpWriteError, match="a curve radius must be positive"):
+            target.add_arc((0, 0, 0), (0, 0, 1), radius, 0.0, 1.0)
+
+
+def test_circle_curve_rejects_a_non_positive_radius():
+    builder = create_vff()
+    with pytest.raises(SkpWriteError, match="a curve radius must be positive"):
+        builder.add_circle_curve((0, 0, 0), (0, 0, 1), -5)
+
+
+@pytest.mark.parametrize("factory", [create, create_vff], ids=["create", "create_vff"])
+def test_a_rejected_radius_leaves_the_builder_usable(tmp_path, factory):
+    builder = factory()
+    with pytest.raises(SkpWriteError):
+        builder.add_circle((0, 0, 0), (0, 0, 1), -5)
+    with pytest.raises(SkpWriteError):
+        builder.add_arc((0, 0, 0), (0, 0, 1), -5, 0.0, 1.0)
+    builder.add_circle((0, 0, 0), (0, 0, 1), 5)
+    model = parse_bytes(tmp_path, builder.to_bytes())
+    arcs = list(model.root.arcs.values())
+    assert len(arcs) == 1
+    assert arcs[0].x_axis == pytest.approx((5.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize("factory", [create, create_vff], ids=["create", "create_vff"])
+def test_root_add_group_instance_round_trips_and_validates(tmp_path, factory):
+    builder = factory()
+    red = builder.add_material("Red", (200, 40, 40))
+    tag = builder.add_layer("Placed")
+    with builder.add_component_definition("Block", is_group=True) as defn:
+        defn.add_face([(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)])
+
+    builder.add_group_instance(
+        defn,
+        name="RootGroup",
+        translation=(25.0, 5.0, 0.0),
+        material=red,
+        layer=tag,
+        attributes={"slot": "A1"},
+        hidden=True,
+    )
+    model = parse_bytes(tmp_path, builder.to_bytes())
+    assert len(model.root.instances) == 1
+    inst = model.root.instances[0]
+    assert inst.name == "RootGroup"
+    assert inst.layer == "Placed"
+    assert inst.hidden is True
+    assert inst.attribute_dictionaries.get("attributes") == {"slot": "A1"}
+    assert model.definitions[inst.ref_idx].name == "Block"
+    assert model.definitions[inst.ref_idx].is_group is True
+
+    # Open definition and foreign definition are both rejected.
+    b2 = factory()
+    open_def = b2.add_component_definition("Open")
+    with pytest.raises(SkpWriteError):
+        b2.add_group_instance(open_def)
+    with pytest.raises(SkpWriteError):
+        b2.add_group_instance(defn)
+
+
+@pytest.mark.parametrize("factory", [create, create_vff], ids=["create", "create_vff"])
+def test_huge_coordinates_and_overflows_raise_skp_write_error(tmp_path, factory):
+    from openskp.create import AttrFloat
+
+    builder = factory()
+    mat = builder.add_material("Red", (200, 0, 0))
+    with builder.add_component_definition("Unit") as unit:
+        unit.add_face([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+
+    overflow_faces = [
+        [(0.0, 0.0, 0.0), (1e300, 0.0, 0.0), (0.0, 1.0, 0.0)],
+        [(1e300, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)],
+        [(0.0, 0.0, 0.0), (1e300, 0.0, 0.0), (1e300, 1e300, 0.0), (0.0, 1e300, 0.0)],
+        [(-1e308, 0.0, 0.0), (1e308, 0.0, 0.0), (1e308, 1e308, 0.0), (-1e308, 1e308, 0.0)],
+        [(0.0, 0.0, 0.0), (1e155, 0.0, 0.0), (0.0, 1.0, 0.0)],
+        [(0, 0, 0), (10**400, 0, 0), (0, 1, 0)],
+    ]
+    for pts in overflow_faces:
+        with pytest.raises(SkpWriteError):
+            builder.add_face(pts)
+
+    with pytest.raises(SkpWriteError):
+        builder.add_face(
+            [(0.0, 0.0, 0.0), (1e300, 0.0, 0.0), (1e300, 1.0, 0.0), (0.0, 1.0, 1.0)],
+            auto_triangulate=True,
+        )
+
+    with pytest.raises(SkpWriteError):
+        builder.add_circle((1e308, 0.0, 0.0), (0.0, 0.0, 1.0), 1e308, 8)
+
+    with pytest.raises(SkpWriteError):
+        builder.add_scene("Huge", (-1e308, 0.0, 0.0), (1e308, 0.0, 0.0))
+
+    with pytest.raises(SkpWriteError):
+        builder.add_face(
+            [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0)],
+            material=mat,
+            front_uv=[
+                ((0.0, 0.0, 0.0), (0.0, 0.0)),
+                ((10.0, 0.0, 0.0), (1e300, 0.0)),
+                ((0.0, 10.0, 0.0), (0.0, 1e300)),
+            ],
+        )
+
+    if factory is create_vff:
+        with pytest.raises(SkpWriteError):
+            builder.add_face(
+                [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0)],
+                material=mat,
+                front_uv=[
+                    ((0.0, 0.0, 0.0), (0.0, 0.0)),
+                    ((1e300, 0.0, 0.0), (1.0, 0.0)),
+                    ((0.0, 1e300, 0.0), (0.0, 1.0)),
+                ],
+            )
+
+    with pytest.raises(SkpWriteError):
+        builder.add_instance(unit, rotation=((1e300, 0.0, 0.0), 1.0))
+
+    if factory is create:
+        with pytest.raises(SkpWriteError):
+            builder.add_face(
+                [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+                attributes={"big": AttrFloat(1e300)},
+            )
+
+    # All rejected calls leave the builder usable.
+    builder.add_face([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0), (0.0, 10.0, 0.0)])
+    model = parse_bytes(tmp_path, builder.to_bytes())
+    assert len(model.root.faces) == 1

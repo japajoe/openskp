@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use crate::model::{
     CoEdge, Color3, ConstructionLine, ConstructionPoint, Dimension, EntityId,
-    ParsedAttrDictionaries, SectionPlane, StringDictionaries, StyleItem, StyleWatermark,
-    TextEntity, Vec3, ViewCamera,
+    OrderedAttributeDictList, ParsedAttrDict, ParsedAttrDictionaries, ParsedAttribute,
+    SectionPlane, StringDictionaries, StyleItem, StyleWatermark, TextEntity, Vec3, ViewCamera,
 };
 
 pub mod build_model;
@@ -25,33 +25,36 @@ pub mod transforms;
 pub mod vff;
 pub mod xml;
 
-pub use self::build_model::{build_model, build_pages};
-pub use self::bytes::{
-    parse_flat, parse_tlv_recursive, parse_varint, read_f64, read_i32, read_u16, read_u32, tag_at,
-    tlv_headers, tlv_headers_slice, wrapped_model_records, TlvHeader,
-};
-pub use self::core::{decode_xml_entities, full_parse};
-pub use self::geometry::{
-    collect_definitions, collect_geometry, collect_layers, collect_layers_with_styles,
-    collect_line_styles, collect_material_ids, collect_model_attribute_dictionaries,
-    extract_attribute_dictionaries,
-};
-pub use self::pages_dimensions::{
-    assign_vff_annotations, assign_vff_annotations_with_limit, compose_instance_world,
-    compose_instance_world_with_limit, find_page_node, parse_camera, parse_dimensions, parse_pages,
-    scan_instance_transforms, scan_vertex_positions,
-};
-pub use self::transforms::{
+pub(crate) use self::build_model::{build_model, build_pages};
+pub(crate) use self::bytes::{read_f64, read_i32, read_u16, read_u32};
+pub(crate) use self::core::{full_parse, stream_parse};
+pub(crate) use self::transforms::{
     fold_scale, multiply_matrices, transform_determinant, transform_normal, transform_point,
 };
-pub use self::vff::{extract_version, is_legacy, read_meta_units, valid_header};
-pub use crate::legacy::{
-    find_count_after_v20_filler, find_empty_root_after_v20_filler, legacy_connection_paths,
-    legacy_instance_has_guid, parse_legacy, read_legacy_attribute_value, read_legacy_entity_list,
-    scan_pages_for_layers, LegacyEntityListResult, LegacyKind, LegacyObject, LegacyPathResult,
-    LegacySlotEntry, LegacySlotTable, LegacyValue, V20FillerHit,
+pub(crate) use self::vff::{extract_version, is_legacy};
+pub(crate) use crate::observability::{emit_log, emit_progress};
+
+#[cfg(test)]
+pub(crate) use self::bytes::{
+    parse_tlv_recursive, parse_varint, tlv_headers, tlv_headers_slice, wrapped_model_records,
+    TlvHeader,
 };
-pub use crate::observability::{emit_log, emit_progress};
+#[cfg(test)]
+pub(crate) use self::core::decode_xml_entities;
+#[cfg(test)]
+pub(crate) use self::geometry::{collect_definitions, collect_geometry, collect_layers};
+#[cfg(test)]
+pub(crate) use self::pages_dimensions::{
+    assign_vff_annotations_with_limit, compose_instance_world, parse_dimensions, parse_pages,
+};
+#[cfg(test)]
+pub(crate) use self::vff::{read_meta_info, valid_header};
+#[cfg(test)]
+pub(crate) use crate::legacy::{
+    find_count_after_v20_filler, find_empty_root_after_v20_filler, legacy_connection_paths,
+    legacy_instance_has_guid, read_legacy_attribute_value, read_legacy_entity_list,
+    scan_pages_for_layers, LegacyEntityListResult, LegacySlotEntry, LegacySlotTable,
+};
 
 // ── internal error (the C++ std::exception family) ──────────────────────
 
@@ -193,6 +196,7 @@ pub struct TlvNode {
 
 impl TlvNode {
     /// A leaf with a payload (test / builder convenience).
+    #[cfg(test)]
     pub fn leaf(tag: &str, payload: Vec<u8>) -> Self {
         TlvNode {
             tag: Tag::from(tag),
@@ -202,6 +206,7 @@ impl TlvNode {
     }
 
     /// A container with children (test / builder convenience).
+    #[cfg(test)]
     pub fn container(tag: &str, children: Vec<TlvNode>) -> Self {
         TlvNode {
             tag: Tag::from(tag),
@@ -213,41 +218,175 @@ impl TlvNode {
 
 // ── raw parse results ───────────────────────────────────────────────────
 
+/// A face's boundary loops: almost every face has zero or one loop, so the
+/// common case keeps the co-edges inline in one `Vec` and only a face with
+/// holes (or a malformed empty loop) pays for the outer `Vec`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FaceLoops {
+    Single(Vec<CoEdge>),
+    Multi(Vec<Vec<CoEdge>>),
+}
+
+impl Default for FaceLoops {
+    fn default() -> Self {
+        Self::Single(Vec::new())
+    }
+}
+
+/// Iterator over a face's loops as co-edge slices.
+pub enum FaceLoopsIter<'a> {
+    Single(Option<&'a [CoEdge]>),
+    Multi(std::slice::Iter<'a, Vec<CoEdge>>),
+}
+
+impl<'a> Iterator for FaceLoopsIter<'a> {
+    type Item = &'a [CoEdge];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(loop_slice) => loop_slice.take(),
+            Self::Multi(loops) => loops.next().map(Vec::as_slice),
+        }
+    }
+}
+
+impl FaceLoops {
+    /// Appends one loop, keeping the single-loop representation for the
+    /// common case without dropping empty loops (a malformed legacy face can
+    /// still carry one and its loop count is part of the model).
+    pub fn push_loop(&mut self, co: Vec<CoEdge>) {
+        match self {
+            Self::Single(existing) if existing.is_empty() => {
+                if co.is_empty() {
+                    *self = Self::Multi(vec![co]);
+                } else {
+                    *self = Self::Single(co);
+                }
+            }
+            Self::Single(existing) => {
+                let first = std::mem::take(existing);
+                *self = Self::Multi(vec![first, co]);
+            }
+            Self::Multi(loops) => loops.push(co),
+        }
+    }
+
+    /// Number of loops, matching `Vec<Vec<CoEdge>>::len` (the default empty
+    /// `Single` has zero loops).
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(co) => usize::from(!co.is_empty()),
+            Self::Multi(loops) => loops.len(),
+        }
+    }
+
+    /// The first loop, if any.
+    pub fn first(&self) -> Option<&[CoEdge]> {
+        match self {
+            Self::Single(co) => (!co.is_empty()).then_some(co.as_slice()),
+            Self::Multi(loops) => loops.first().map(Vec::as_slice),
+        }
+    }
+
+    /// Iterates the loops as co-edge slices.
+    pub fn iter(&self) -> FaceLoopsIter<'_> {
+        match self {
+            Self::Single(co) => FaceLoopsIter::Single((!co.is_empty()).then_some(co.as_slice())),
+            Self::Multi(loops) => FaceLoopsIter::Multi(loops.iter()),
+        }
+    }
+
+    /// Expands to the public `Vec<Vec<CoEdge>>` form.
+    pub fn into_vec(self) -> Vec<Vec<CoEdge>> {
+        match self {
+            Self::Single(co) => {
+                if co.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![co]
+                }
+            }
+            Self::Multi(loops) => loops,
+        }
+    }
+}
+
+impl From<Vec<Vec<CoEdge>>> for FaceLoops {
+    fn from(loops: Vec<Vec<CoEdge>>) -> Self {
+        let mut out = Self::Single(Vec::new());
+        for co in loops {
+            out.push_loop(co);
+        }
+        out
+    }
+}
+
+/// The rare texture-placement payload of a face: only painted faces carry
+/// one, so boxing the whole group costs `RawFace` a single pointer instead of
+/// 200-plus inline bytes on every face in the model.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RawFaceUv {
+    pub transform: Option<[f64; 9]>,
+    pub transform_back: Option<[f64; 9]>,
+    pub projected: bool,
+    pub projected_back: bool,
+    pub projection: Option<Vec3>,
+    pub projection_back: Option<Vec3>,
+}
+
+impl RawFaceUv {
+    pub fn is_empty(&self) -> bool {
+        self.transform.is_none()
+            && self.transform_back.is_none()
+            && !self.projected
+            && !self.projected_back
+            && self.projection.is_none()
+            && self.projection_back.is_none()
+    }
+}
+
+/// A face's attribute dictionaries, boxed because most faces carry none.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RawFaceAttrs {
+    pub attribute_dicts: ParsedAttrDictionaries,
+    pub typed_attribute_dicts: OrderedAttributeDictList,
+}
+
+impl RawFaceAttrs {
+    pub fn is_empty(&self) -> bool {
+        self.attribute_dicts.is_empty() && self.typed_attribute_dicts.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawFace {
-    pub loops: Vec<Vec<CoEdge>>,
+    pub loops: FaceLoops,
     pub normal: Vec3,
     pub material_id: Option<EntityId>,
     pub back_material_id: Option<EntityId>,
-    pub uv_transform: Option<[f64; 9]>,
-    pub uv_transform_back: Option<[f64; 9]>,
-    pub uv_projected: bool,
-    pub uv_projected_back: bool,
+    pub uv: Option<Box<RawFaceUv>>,
     pub hidden: bool,
-    /// Layer entity id as text until build_model resolves it to a name, same
-    /// as `RawInstance::layer`.
-    pub layer: String,
     /// The raw layer id (Python port's `Face.layer`); `None` when the record
-    /// carries none.
+    /// carries none. VFF faces resolve their public `Face::layer` name from
+    /// this id in build_model; classic faces keep it empty, matching the C++
+    /// contract.
     pub layer_id: Option<EntityId>,
     pub persistent_id: u64,
+    pub attribute: Option<Box<RawFaceAttrs>>,
 }
 
 impl Default for RawFace {
     fn default() -> Self {
         Self {
-            loops: Vec::new(),
+            loops: FaceLoops::default(),
             normal: [0.0, 0.0, 1.0],
             material_id: None,
             back_material_id: None,
-            uv_transform: None,
-            uv_transform_back: None,
-            uv_projected: false,
-            uv_projected_back: false,
+            uv: None,
             hidden: false,
-            layer: String::new(),
             layer_id: None,
             persistent_id: 0,
+            attribute: None,
         }
     }
 }
@@ -267,7 +406,9 @@ pub struct RawInstance {
     pub properties: BTreeMap<String, String>,
     /// Every named dictionary, values typed.
     pub attribute_dicts: ParsedAttrDictionaries,
+    pub typed_attribute_dicts: OrderedAttributeDictList,
     pub hidden: bool,
+    pub is_group: bool,
 }
 
 /// The analytic frame of a Curve that is one arc.
@@ -296,18 +437,51 @@ pub struct GeometryBuilder {
     /// Curve id -> its analytic arc, for the curves that are arcs.
     pub arc_curves: BTreeMap<EntityId, RawArcFrame>,
     pub faces: BTreeMap<EntityId, RawFace>,
+    /// Face entity ids in the order they were first encountered in the source
+    /// file (VFF TLV order or classic entity order). `faces` above is a
+    /// `BTreeMap` (sorted by `EntityId`), so `build_local_face_groups`
+    /// iterates this vector instead to match Python's insertion-ordered dict.
+    pub face_order: Vec<EntityId>,
     pub instances: Vec<RawInstance>,
     pub section_planes: Vec<SectionPlane>,
+    /// Entity id of the section plane that cuts these entities (tag 1394).
+    pub active_section_plane_id: Option<EntityId>,
     pub texts: Vec<TextEntity>,
     pub dimensions: Vec<Dimension>,
+    pub unresolved_dimension_count: usize,
     pub construction_lines: Vec<ConstructionLine>,
     pub construction_points: Vec<ConstructionPoint>,
+}
+
+/// A string entry of an attribute dictionary; `""` when it is absent or not a
+/// string.
+pub fn string_property(dict: &ParsedAttrDict, key: &str) -> String {
+    match dict.get(key) {
+        Some(ParsedAttribute::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// A stored texture projection direction, or `None` when it has no length.
+pub fn projection_direction(v: Vec3) -> Option<Vec3> {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 1e-18).then_some(v)
+}
+
+impl GeometryBuilder {
+    /// Inserts or replaces a face, preserving first-encounter order in
+    /// `face_order` (matching Python's dict insertion semantics).
+    pub fn add_face(&mut self, id: EntityId, face: RawFace) {
+        if self.faces.insert(id, face).is_none() {
+            self.face_order.push(id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RawDefinition {
     pub guid: String,
     pub name: String,
+    pub description: String,
     pub always_faces_camera: bool,
     pub shadows_face_sun: bool,
     pub no_scale_mask: u32,
@@ -315,6 +489,7 @@ pub struct RawDefinition {
     pub is_group: bool,
     pub builder: GeometryBuilder,
     pub parsed_dictionaries: ParsedAttrDictionaries,
+    pub typed_dictionaries: OrderedAttributeDictList,
 }
 
 impl RawDefinition {
@@ -334,6 +509,7 @@ pub struct RawTexture {
     pub x_scale: f64,
     pub y_scale: f64,
     pub data: Option<Vec<u8>>,
+    pub avg_color: Option<[u8; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -347,6 +523,8 @@ pub struct RawMaterial {
     pub colorized: bool,
     pub colorize_type: i32,
     pub texture: Option<RawTexture>,
+    pub attribute_dicts: ParsedAttrDictionaries,
+    pub typed_attribute_dicts: OrderedAttributeDictList,
 }
 
 impl Default for RawMaterial {
@@ -361,6 +539,8 @@ impl Default for RawMaterial {
             colorized: false,
             colorize_type: 0,
             texture: None,
+            attribute_dicts: BTreeMap::new(),
+            typed_attribute_dicts: Vec::new(),
         }
     }
 }
@@ -392,6 +572,7 @@ pub struct RawPage {
     pub hidden_entity_ids: Vec<EntityId>,
     pub selected: bool,
     pub capture_flags: Option<u32>,
+    pub active_section_plane_id: Option<EntityId>,
 }
 
 impl Default for RawPage {
@@ -408,6 +589,7 @@ impl Default for RawPage {
             hidden_entity_ids: Vec::new(),
             selected: false,
             capture_flags: None,
+            active_section_plane_id: None,
         }
     }
 }
@@ -420,7 +602,9 @@ pub struct RawDimension {
     pub plane_x: Option<Vec3>,
     pub normal: Option<Vec3>,
     pub offset_vector: Option<Vec3>,
+    pub axis: u32,
     pub layer: String,
+    pub material_id: Option<EntityId>,
     pub hidden: bool,
     pub text: String,
 }
@@ -454,6 +638,8 @@ impl Default for RawCamera {
 /// build_scene_raw / build_instanced_scene_raw shape it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawParsed {
+    pub model_name: String,
+    pub model_description: String,
     pub version: String,
     /// The model's unit-system string from meta/meta.dat (VFF only).
     pub units: Option<String>,
@@ -467,7 +653,13 @@ pub struct RawParsed {
     pub layer_hidden: BTreeMap<String, bool>,
     pub layer_line_styles: BTreeMap<String, String>,
     pub layer_attribute_dictionaries: BTreeMap<String, StringDictionaries>,
+    pub layer_parsed_dictionaries: BTreeMap<String, ParsedAttrDictionaries>,
+    pub layer_typed_dictionaries: BTreeMap<String, OrderedAttributeDictList>,
     pub layer_id_to_name: BTreeMap<EntityId, String>,
+    /// The id the reader gave the default layer when no record named one
+    /// (VFF: `1 → "Layer0"`, as Python's `layer_id_to_name[1]`); a layer's
+    /// own id comes before it.
+    pub layer_default_id: Option<EntityId>,
     pub pages: Vec<RawPage>,
     pub camera: Option<ViewCamera>,
     pub unread_root_entities: usize,
@@ -476,6 +668,8 @@ pub struct RawParsed {
     /// Materials by name. The same `Arc` may also sit in
     /// `materials_by_folder`; identity (`Arc::ptr_eq`) matters to build_model.
     pub materials: BTreeMap<String, Arc<RawMaterial>>,
+    /// The keys of `materials` in file order.
+    pub material_order: Vec<String>,
     pub materials_by_folder: BTreeMap<String, Arc<RawMaterial>>,
     pub styles: Vec<RawStyle>,
     pub face_colors: Option<(Color3, Color3)>,
@@ -485,11 +679,25 @@ pub struct RawParsed {
     /// Dictionaries attached to the model entity itself (F601 > 8813 > D007 >
     /// DC05).
     pub model_attribute_dicts: ParsedAttrDictionaries,
+    pub model_typed_attribute_dicts: OrderedAttributeDictList,
+}
+
+impl RawParsed {
+    /// Adds a material under its name. A repeated name replaces the earlier
+    /// material and keeps its place in the order.
+    pub fn add_material(&mut self, material: Arc<RawMaterial>) {
+        let name = material.name.clone();
+        if self.materials.insert(name.clone(), material).is_none() {
+            self.material_order.push(name);
+        }
+    }
 }
 
 impl Default for RawParsed {
     fn default() -> Self {
         Self {
+            model_name: String::new(),
+            model_description: String::new(),
             version: "unknown".into(),
             units: None,
             layer_colors: BTreeMap::new(),
@@ -497,13 +705,17 @@ impl Default for RawParsed {
             layer_hidden: BTreeMap::new(),
             layer_line_styles: BTreeMap::new(),
             layer_attribute_dictionaries: BTreeMap::new(),
+            layer_parsed_dictionaries: BTreeMap::new(),
+            layer_typed_dictionaries: BTreeMap::new(),
             layer_id_to_name: BTreeMap::new(),
+            layer_default_id: None,
             pages: Vec::new(),
             camera: None,
             unread_root_entities: 0,
             dimensions: Vec::new(),
             material_id_to_name: BTreeMap::new(),
             materials: BTreeMap::new(),
+            material_order: Vec::new(),
             materials_by_folder: BTreeMap::new(),
             styles: Vec::new(),
             face_colors: None,
@@ -511,6 +723,7 @@ impl Default for RawParsed {
             definitions: BTreeMap::new(),
             root: RawDefinition::root(),
             model_attribute_dicts: BTreeMap::new(),
+            model_typed_attribute_dicts: Vec::new(),
         }
     }
 }

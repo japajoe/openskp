@@ -56,6 +56,7 @@ struct RawFace {
   bool casts_shadows{true};
   bool receives_shadows{true};
   ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 struct RawInstance {
@@ -80,6 +81,8 @@ struct RawInstance {
   bool locked{};
   bool casts_shadows{true};
   bool receives_shadows{true};
+  bool is_group{};
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 // The analytic frame of a Curve that is one arc: the points
@@ -102,7 +105,22 @@ struct GeometryBuilder {
   // Curve id -> its analytic arc, for the curves that are arcs.
   std::map<EntityId, RawArcFrame> arc_curves;
   std::map<EntityId, RawFace> faces;
+  // Face entity ids in the order they were first encountered in the source
+  // file (VFF TLV order or classic entity order). `faces` above is a std::map
+  // (sorted by EntityId), so `build_local_face_groups` iterates this vector
+  // instead to match Python's insertion-ordered dict.
+  std::vector<EntityId> face_order;
   std::vector<RawInstance> instances;
+
+  void add_face(EntityId id, RawFace face) {
+    auto [it, inserted] = faces.try_emplace(id, std::move(face));
+    if (inserted) {
+      face_order.push_back(id);
+    } else {
+      it->second = std::move(face);
+    }
+  }
+
   std::vector<SectionPlane> section_planes;
   std::vector<TextEntity> texts;
   std::vector<Dimension> dimensions;
@@ -124,6 +142,7 @@ struct RawDefinition {
   bool is_group{};
   GeometryBuilder builder;
   ParsedAttrDictionaries parsed_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
   std::uint64_t native_pid{};
   std::string description;
   std::string path;
@@ -139,6 +158,7 @@ struct RawTexture {
   double x_scale{};
   double y_scale{};
   std::optional<ByteBuffer> data;
+  std::optional<Color4> avg_color;
 };
 
 struct RawMaterial {
@@ -152,6 +172,8 @@ struct RawMaterial {
   int colorize_type{};
   std::optional<RawTexture> texture;
   std::uint64_t native_pid{};
+  ParsedAttrDictionaries attribute_dictionaries;
+  OrderedAttributeDictList typed_attribute_dictionaries;
 };
 
 struct RawStyle {
@@ -180,6 +202,7 @@ struct RawPage {
   std::vector<EntityId> hidden_entity_ids;
   bool selected{};
   std::optional<std::uint32_t> capture_flags;
+  std::optional<ShadowInfo> shadow_info;
 };
 
 struct RawDimension {
@@ -190,16 +213,24 @@ struct RawDimension {
   std::optional<Vec3> normal;
   std::optional<Vec3> offset_vector;
   std::string layer;
+  std::optional<EntityId> material_id;
   bool hidden{};
   std::string text;
   std::uint64_t native_pid{};
+  int axis{};
+  std::optional<Vec3> axis_direction;
 };
+
+// Unit direction an axis-constrained linear dimension measures along: the frame X axis (1) or
+// the plane Y axis, normal x X (2). Unset for other modes or a degenerate frame.
+std::optional<Vec3> dimension_axis_direction(std::uint32_t axis, const Vec3& normal, const Vec3& x);
 
 struct RawParsed {
   std::string version{"unknown"};
   // The model's unit-system string (e.g. "Millimeter"), read from
   // meta/meta.dat. Unset for legacy files or when the tag isn't found.
   std::optional<std::string> units;
+  std::optional<UnitsOptions> units_options;
   std::map<std::string, Color3> layer_colors;
   // Layer names in the order they were first encountered in the source
   // file (material.xml archive-entry order for VFF, slot-scan order for
@@ -219,6 +250,7 @@ struct RawParsed {
   std::map<EntityId, std::string> layer_id_to_name;
   std::vector<RawPage> pages;
   std::optional<ViewCamera> camera;
+  std::optional<ShadowInfo> shadow_info;
   // See SkpModel::unread_root_entities.
   std::size_t unread_root_entities{};
   std::vector<RawDimension> dimensions;
@@ -233,10 +265,12 @@ struct RawParsed {
   // Dictionaries attached to the model entity itself (F601 -> 8813 -> D007
   // -> DC05), not to anything placed in it.
   ParsedAttrDictionaries model_attribute_dicts;
+  OrderedAttributeDictList model_typed_attribute_dicts;
   std::map<std::string, std::uint64_t> layer_persistent_ids;
   std::map<std::string, std::set<std::uint64_t>> layer_persistent_id_aliases;
   std::map<std::string, std::string> layer_line_styles;
   std::map<std::string, ParsedAttrDictionaries> layer_parsed_dictionaries;
+  std::map<std::string, OrderedAttributeDictList> layer_typed_dictionaries;
 };
 
 std::uint16_t read_u16(const ByteBuffer&, std::size_t);
@@ -323,21 +357,46 @@ RawParsed parse_legacy(const ByteBuffer&, const ParseOptions&);
 // one - two same-named types in nested scopes are different types in
 // C++, so this can't be split into "forward-declared here, defined
 // there" without every V-typed field silently binding to the wrong one.
-struct LegacyDimension {
-  Dimension geometry;
-  std::optional<std::uint64_t> connect1;
-  std::optional<std::uint64_t> connect2;
-};
-
 struct LegacyFaceAnchor {
   std::uint64_t face{};
   std::vector<std::uint64_t> path;
   Vec3 params{};
 };
 
+// An instance on the path a classic annotation reaches its anchor through:
+// `walker` when `slot` is already the walker's (an instance the annotation
+// wrote in full), else a FILE store-map index, which can point forward and is
+// translated through the burn bands once the whole archive is read.
+struct LegacyPathEntry {
+  std::uint64_t slot{};
+  bool walker{};
+};
+
+// One attached connection of a classic CDimensionLinear: the target entity
+// (vertex, edge, construction point/line, or face), its connection kind/params,
+// and the instance path from the dimension's owner down to the target.
+struct LegacyDimConnection {
+  std::uint32_t kind{};
+  LegacyPathEntry target{};
+  std::vector<LegacyPathEntry> path;
+  Vec3 params{};
+};
+
+struct LegacyDimension {
+  Dimension geometry;
+  std::optional<std::uint64_t> connect1;
+  std::optional<std::uint64_t> connect2;
+  std::optional<LegacyDimConnection> connection1;
+  std::optional<LegacyDimConnection> connection2;
+};
+
+// A classic text label. One attached to a vertex stores no point: `vertex` is
+// the vertex and `vertex_path` the instances it is reached through, outermost
+// first (empty when the vertex is in the label's own entity list).
 struct LegacyText {
   TextEntity geometry;
   std::optional<std::uint64_t> vertex;
+  std::vector<LegacyPathEntry> vertex_path;
   std::optional<LegacyFaceAnchor> face_anchor;
 };
 
@@ -380,8 +439,9 @@ struct V {
   // archive), so 0 can't double as a sentinel for "absent."
   std::optional<std::uint64_t> attrs;
   // Only populated for "dict" (CAttributeNamed) entities: this
-  // dictionary's own key/value pairs, already typed (see Archive::typed()).
+  // dictionary's own key/value pairs, already typed (see Archive::typed_pair()).
   ParsedAttrDict entries;
+  std::vector<OrderedAttributeEntry> typed_entries;
   std::uint64_t tex_dib{};
   // SketchUp 3: the texture image sits inline (bytes in `blob`), no store slot.
   bool inline_tex{};
@@ -491,6 +551,11 @@ void collect_definitions(const std::vector<TlvNode>&, std::map<EntityId, RawDefi
 void collect_model_attribute_dictionaries(const TlvNode&, ParsedAttrDictionaries&);
 SkpModel build_model(RawParsed&&, const ParseOptions& = {});
 std::vector<Page> build_pages(const RawParsed&);
+bool is_generic_definition_name(const std::string& name);
+bool omitted_from_scene(const std::string& dict_name);
+bool is_non_zero_origin(const std::array<double, 3>& origin);
+std::array<double, 3> compute_mesh_origin_from_bounds(double min_x, double max_x, double min_y,
+                                                      double max_y, double min_z, double max_z);
 Scene build_scene_raw(RawParsed&&, const ParseOptions&);
 InstancedScene build_instanced_scene_raw(RawParsed&&, const ParseOptions&);
 std::vector<double> fold_scale(const std::vector<double>&);
@@ -524,6 +589,12 @@ struct RawCamera {
 
 RawCamera parse_camera(const ByteBuffer& record);
 std::vector<RawPage> parse_pages(const TlvNode*);
+// A 6590 record's payload (VFF): the model's (0204 > 6590) or a scene's (7148 > 714E > 6590).
+// nullopt when a field is missing or makes no sense.
+std::optional<ShadowInfo> parse_shadow_info(const ByteBuffer& payload);
+// Files store north as a vector: (sin a, cos a, 0) for the angle a, clockwise from +Y.
+// nullopt unless it is a horizontal unit vector.
+std::optional<double> north_angle_from_vector(double x, double y, double z);
 
 struct EarPoint {
   double x{};

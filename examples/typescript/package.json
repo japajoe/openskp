@@ -1,0 +1,15 @@
+{
+  "name": "openskp-typescript-example",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node index.ts",
+    "write-vff": "node write-vff.ts"
+  },
+  "dependencies": {
+    "openskp": "1.11.0"
+  }
+}

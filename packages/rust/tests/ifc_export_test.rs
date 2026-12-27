@@ -36,6 +36,7 @@ fn prim(
         geom_name: geom_name.to_string(),
         back_triangles: Vec::new(),
         unpainted_back: false,
+        origin: [0.0; 3],
     }
 }
 
@@ -1402,21 +1403,29 @@ mod curve_annotations {
     // test_a_reader_actually_parses_the_whole_file needs ifcopenshell; its
     // writer-side half is assert_step_well_formed above.
 
-    // capilla's 20 loose-edge runs: 5 at the model root, 15 inside the
-    // "puerta" component. None of them is a proven arc, so they stay
-    // polylines.
+    // capilla's 20 loose-edge runs: 5 at the model root (1 hidden, 4 visible),
+    // 15 inside the "puerta" component. Default build_scene omits the hidden
+    // loose edge (19); include_hidden restores all 20.
     #[test]
     fn a_real_files_curve_sets_arrive_intact() {
-        let scene = openskp::SkpFile::open(common::fixture("capilla_quiroz_v17.skp"))
-            .unwrap()
-            .build_scene(&openskp::ParseOptions::default())
-            .unwrap();
+        let skp = openskp::SkpFile::open(common::fixture("capilla_quiroz_v17.skp")).unwrap();
+        let scene = skp.build_scene(&openskp::ParseOptions::default()).unwrap();
         let text = ifc(&scene);
         assert_ids_are_dense(&text);
         assert_step_well_formed(&text);
-        assert_eq!(text.matches("IFCANNOTATION(").count(), 20);
-        assert_eq!(text.matches("IFCPOLYLINE(").count(), 20);
+        assert_eq!(text.matches("IFCANNOTATION(").count(), 19);
+        assert_eq!(text.matches("IFCPOLYLINE(").count(), 19);
         assert!(!text.contains("IFCINDEXEDPOLYCURVE("));
+
+        let scene_all = skp
+            .build_scene(&openskp::ParseOptions::new().with_include_hidden(true))
+            .unwrap();
+        let text_all = ifc(&scene_all);
+        assert_ids_are_dense(&text_all);
+        assert_step_well_formed(&text_all);
+        assert_eq!(text_all.matches("IFCANNOTATION(").count(), 20);
+        assert_eq!(text_all.matches("IFCPOLYLINE(").count(), 20);
+        assert!(!text_all.contains("IFCINDEXEDPOLYCURVE("));
     }
 }
 
@@ -1561,4 +1570,170 @@ mod ifc2x3_conformance {
         assert_ids_are_dense(&door_text);
         assert_step_well_formed(&door_text);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Element assemblies and the path classifier
+// ---------------------------------------------------------------------------
+
+fn node(name: &str, path: &str, children: Vec<InstanceNode>) -> InstanceNode {
+    InstanceNode {
+        name: name.to_string(),
+        path: path.to_string(),
+        children,
+        ..InstanceNode::default()
+    }
+}
+
+/// One triangle per `(name, path)` leaf, under `hierarchy`.
+fn grouped_scene(hierarchy: InstanceNode, leaves: &[(&str, &str)]) -> Scene {
+    let mut scene = Scene {
+        scene_hierarchy: node("ROOT", "ROOT", vec![hierarchy]),
+        gltf_materials: vec![material([0.5, 0.5, 0.5, 1.0])],
+        ..Scene::default()
+    };
+    for (i, (name, path)) in leaves.iter().enumerate() {
+        let key = format!("mesh_{i}");
+        scene
+            .glb_primitives
+            .push(prim(&key, 0, &TRIANGLE, &[0, 1, 2]));
+        let mut m = meta(name);
+        m.path = path.to_string();
+        scene.mesh_index.insert(key, m);
+    }
+    scene
+}
+
+fn line_with<'a>(text: &'a str, parts: &[&str]) -> &'a str {
+    text.lines()
+        .find(|l| parts.iter().all(|p| l.contains(p)))
+        .unwrap_or_else(|| panic!("no line with {parts:?}"))
+}
+
+fn step_id(line: &str) -> &str {
+    line.split('=').next().unwrap()
+}
+
+/// The ids in the last parenthesized list of a relation line.
+fn refs(line: &str) -> Vec<&str> {
+    let open = line.rfind("(#").unwrap();
+    let close = line[open..].find(')').unwrap() + open;
+    line[open + 1..close].split(',').collect()
+}
+
+#[test]
+fn to_ifc_wraps_a_named_wrapper_in_an_element_assembly() {
+    let mut wall = node(
+        "W-2",
+        "ROOT / W-2",
+        vec![
+            node("Stud 1", "ROOT / W-2 / Stud 1", vec![]),
+            node("Plate 1", "ROOT / W-2 / Plate 1", vec![]),
+        ],
+    );
+    wall.properties = props(&[("MarkID", "M7")]);
+    let text = ifc(&grouped_scene(
+        wall,
+        &[
+            ("Stud 1", "ROOT / W-2 / Stud 1"),
+            ("Plate 1", "ROOT / W-2 / Plate 1"),
+        ],
+    ));
+
+    assert_eq!(text.matches("IFCELEMENTASSEMBLY(").count(), 1);
+    let assembly = line_with(&text, &["IFCELEMENTASSEMBLY(", "'W-2'"]);
+    assert!(assembly.ends_with(",$,$,$,.NOTDEFINED.);"), "{assembly}");
+    let assembly = step_id(assembly);
+    let stud = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY", "'Stud 1'"]));
+    let plate = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY", "'Plate 1'"]));
+
+    let members = line_with(&text, &["IFCRELAGGREGATES(", &format!(",{assembly},(")]);
+    assert_eq!(refs(members), [stud, plate]);
+    let contained = line_with(&text, &["IFCRELCONTAINEDINSPATIALSTRUCTURE("]);
+    assert_eq!(refs(contained), [assembly]);
+
+    // The wrapper's properties go on the assembly.
+    line_with(&text, &["'MarkID'", "'M7'"]);
+    line_with(
+        &text,
+        &["IFCRELDEFINESBYPROPERTIES(", &format!("({assembly})")],
+    );
+}
+
+#[test]
+fn to_ifc_keeps_a_wrapper_with_a_generated_name_flat() {
+    let mut wrapper = node(
+        "Component_2",
+        "ROOT / Component_2",
+        vec![node("Stud 1", "ROOT / Component_2 / Stud 1", vec![])],
+    );
+    wrapper.name_is_generated = true;
+    let text = ifc(&grouped_scene(
+        wrapper,
+        &[("Stud 1", "ROOT / Component_2 / Stud 1")],
+    ));
+    assert!(!text.contains("IFCELEMENTASSEMBLY("));
+    assert_eq!(text.matches("IFCRELAGGREGATES(").count(), 3);
+    let stud = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY", "'Stud 1'"]));
+    let contained = line_with(&text, &["IFCRELCONTAINEDINSPATIALSTRUCTURE("]);
+    assert_eq!(refs(contained), [stud]);
+}
+
+#[test]
+fn to_ifc_aggregates_a_nested_assembly_into_its_parent() {
+    let door = node(
+        "door1",
+        "ROOT / W-2 / door1",
+        vec![node("Hinge", "ROOT / W-2 / door1 / Hinge", vec![])],
+    );
+    let text = ifc(&grouped_scene(
+        node("W-2", "ROOT / W-2", vec![door]),
+        &[
+            ("Hinge", "ROOT / W-2 / door1 / Hinge"),
+            ("W-2", "ROOT / W-2"),
+        ],
+    ));
+    let wall = step_id(line_with(&text, &["IFCELEMENTASSEMBLY(", "'W-2'"]));
+    let door = step_id(line_with(&text, &["IFCELEMENTASSEMBLY(", "'door1'"]));
+    // Geometry of the wrapper itself is a member of it, in the same relation.
+    let own = step_id(line_with(&text, &["IFCBUILDINGELEMENTPROXY(", "'W-2'"]));
+    let members = line_with(&text, &["IFCRELAGGREGATES(", &format!(",{wall},(")]);
+    assert_eq!(refs(members), [door, own]);
+    let contained = line_with(&text, &["IFCRELCONTAINEDINSPATIALSTRUCTURE("]);
+    assert_eq!(refs(contained), [wall]);
+}
+
+#[test]
+fn to_ifc_types_a_truss_assembly_by_its_name_or_layer() {
+    for (name, layer) in [("RT-2 Truss", ""), ("RT-2", "Trusses")] {
+        let mut truss = node(name, "p", vec![node("Profile", "p / Profile", vec![])]);
+        truss.layer = layer.to_string();
+        let text = ifc(&grouped_scene(truss, &[("Profile", "p / Profile")]));
+        assert!(line_with(&text, &["IFCELEMENTASSEMBLY("]).ends_with(".TRUSS.);"));
+    }
+}
+
+#[test]
+fn a_path_classifier_receives_the_hierarchy_path() {
+    let scene = grouped_scene(
+        node(
+            "W-2",
+            "ROOT / W-2",
+            vec![node("S", "ROOT / W-2 / S", vec![])],
+        ),
+        &[("S", "ROOT / W-2 / S")],
+    );
+    let seen = std::cell::RefCell::new(Vec::new());
+    let classify = |name: &str, layer: &str, path: &str| {
+        seen.borrow_mut()
+            .push([name, layer, path].map(String::from));
+        ("IFCMEMBER".to_string(), "IfcMember".to_string())
+    };
+    let text =
+        openskp::to_ifc_with_path_classifier(&scene, METRES_TO_MM, "IFC4", &classify).unwrap();
+    assert_eq!(
+        *seen.borrow(),
+        [["S", "Layer0", "ROOT / W-2 / S"].map(String::from)]
+    );
+    assert!(text.contains("IFCMEMBER("));
 }

@@ -269,6 +269,15 @@ std::uint64_t drawing_pid(const std::vector<FlatTlvItem>& fields) {
   return id && !id->empty() && id->size() <= 8 ? parse_varint(*id, 0, id->size()) : 0;
 }
 
+// The material painted on a drawing element (07D1 of its 07D0 properties), or
+// unset when it has none.
+std::optional<EntityId> drawing_material(const std::vector<FlatTlvItem>& properties) {
+  const auto material = tlv_find_int(properties, 0x07d1);
+  if (!material || material->empty() || material->size() > 8) return std::nullopt;
+  const auto id = parse_varint(*material, 0, material->size());
+  return id ? std::optional<EntityId>(static_cast<EntityId>(id)) : std::nullopt;
+}
+
 std::optional<RawDimension> parse_one_5bcc(const ByteBuffer& model_dat, std::size_t j,
                                            const std::map<std::string, Vec3>& id2pos,
                                            const PathResolverFn& resolve_path) {
@@ -298,6 +307,7 @@ std::optional<RawDimension> parse_one_5bcc(const ByteBuffer& model_dat, std::siz
     if (const auto draw = tlv_find_int(tlv_items_int(*base), 0x07d0)) {
       const auto properties = tlv_items_int(*draw);
       d.native_pid = drawing_pid(properties);
+      d.material_id = drawing_material(properties);
       if (const auto layer = tlv_find_int(properties, 0x07d2); layer && !layer->empty())
         d.layer = std::to_string(parse_varint(*layer, 0, layer->size()));
       if (const auto flags = tlv_find_int(properties, 0x07d3); flags && !flags->empty())
@@ -316,6 +326,8 @@ std::optional<RawDimension> parse_one_5bcc(const ByteBuffer& model_dat, std::siz
     const auto axis = read_u32(*axis_bytes, 0);
     const Vec3& normal = *d.plane_x;
     const Vec3& x = *d.normal;
+    d.axis = static_cast<int>(axis);
+    d.axis_direction = dimension_axis_direction(axis, normal, x);
     if (axis == 1) {
       d.offset_vector = Vec3{(normal[1] * x[2] - normal[2] * x[1]) * d.offset,
                              (normal[2] * x[0] - normal[0] * x[2]) * d.offset,
@@ -341,6 +353,7 @@ std::optional<TextEntity> parse_text(const ByteBuffer& model_dat, std::size_t j,
   text.text.assign(value->begin(), value->end());
   text.point = dimension_connection_point(connection, id2pos, resolve_path, resolve_face);
   text.label_point = vec3_of(tlv_find_int(fields, 0x55f5));
+  text.leader = text.label_point;
   const auto x = tlv_find_int(fields, 0x55f2), y = tlv_find_int(fields, 0x55f3);
   if (x && y && x->size() == 8 && y->size() == 8)
     text.screen_position = std::array<double, 2>{read_f64(*x, 0), read_f64(*y, 0)};
@@ -353,6 +366,7 @@ std::optional<TextEntity> parse_text(const ByteBuffer& model_dat, std::size_t j,
   if (const auto draw = tlv_find_int(fields, 0x07d0)) {
     const auto properties = tlv_items_int(*draw);
     text.persistent_id = drawing_pid(properties);
+    text.material_id = drawing_material(properties);
     if (const auto layer = tlv_find_int(properties, 0x07d2); layer && !layer->empty())
       text.layer = std::to_string(parse_varint(*layer, 0, layer->size()));
     if (const auto flags = tlv_find_int(properties, 0x07d3); flags && !flags->empty())
@@ -370,7 +384,10 @@ Dimension public_dimension(const RawDimension& d) {
   dim.plane_x = d.plane_x;
   dim.normal = d.normal;
   dim.offset_vector = d.offset_vector;
+  dim.axis = d.axis;
+  dim.axis_direction = d.axis_direction;
   dim.layer = d.layer;
+  dim.material_id = d.material_id;
   dim.hidden = d.hidden;
   return dim;
 }
@@ -717,6 +734,20 @@ class InstancePathResolver {
 
 }  // namespace
 
+std::optional<Vec3> dimension_axis_direction(std::uint32_t axis, const Vec3& normal,
+                                             const Vec3& x) {
+  Vec3 d = x;
+  if (axis == 2) {
+    d = Vec3{normal[1] * x[2] - normal[2] * x[1], normal[2] * x[0] - normal[0] * x[2],
+             normal[0] * x[1] - normal[1] * x[0]};
+  } else if (axis != 1) {
+    return std::nullopt;
+  }
+  const double length = std::hypot(d[0], d[1], d[2]);
+  if (!std::isfinite(length) || length == 0) return std::nullopt;
+  return Vec3{d[0] / length, d[1] / length, d[2] / length};
+}
+
 // Accumulate every vertex's persistent id (hex) -> (x, y, z) inches. A
 // vertex is a "C409" record: "DC05" holds its persistent id (the "DE05"
 // var-int payload), "C509" its 3xf64 position. Dimension connection points
@@ -1001,6 +1032,70 @@ std::vector<EntityId> parse_id_runs(const std::optional<ByteBuffer>& runs) {
   return ids;
 }
 
+std::optional<double> north_angle_from_vector(double x, double y, double z) {
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+      std::abs(std::hypot(x, y) - 1.0) > 1e-3 || std::abs(z) > 1e-3)
+    return std::nullopt;
+  constexpr double kDegrees = 57.29577951308232;
+  double angle = std::atan2(x, y) * kDegrees;
+  // the sine and cosine of whole degrees don't come back exact
+  if (std::abs(angle - std::round(angle)) < 1e-9) angle = std::round(angle);
+  if (angle < 0.0) angle += 360.0;
+  return angle;
+}
+
+std::optional<ShadowInfo> parse_shadow_info(const ByteBuffer& payload) {
+  const auto items = tlv_items_int(payload);
+  const auto field = [&](std::uint16_t tag, std::size_t size) {
+    auto value = tlv_find_int(items, tag);
+    if (value && value->size() != size) value.reset();
+    return value;
+  };
+  ShadowInfo info;
+  bool complete = true;
+  const auto flag = [&](std::uint16_t tag, bool& out) {
+    const auto v = field(tag, 1);
+    if (v) out = (*v)[0] != 0;
+    complete = complete && v;
+  };
+  const auto number = [&](std::uint16_t tag, std::uint32_t& out) {
+    const auto v = field(tag, 4);
+    if (v) out = read_u32(*v, 0);
+    complete = complete && v;
+  };
+  const auto real = [&](std::uint16_t tag, double& out) {
+    const auto v = field(tag, 8);
+    if (v) out = read_f64(*v, 0);
+    complete = complete && v && std::isfinite(out);
+  };
+  const auto text = [&](std::uint16_t tag, std::string& out) {
+    if (const auto v = tlv_find_int(items, tag))
+      out.assign(reinterpret_cast<const char*>(v->data()), v->size());
+  };
+  number(0x6591, info.shadow_time);
+  flag(0x6592, info.daylight_savings);
+  text(0x6593, info.city);
+  text(0x6594, info.country);
+  real(0x6595, info.longitude);
+  real(0x6596, info.latitude);
+  real(0x6597, info.tz_offset);
+  const auto north = field(0x6598, 24);
+  const auto angle = north ? north_angle_from_vector(read_f64(*north, 0), read_f64(*north, 8),
+                                                     read_f64(*north, 16))
+                           : std::nullopt;
+  flag(0x6599, info.display_shadows);
+  flag(0x659a, info.display_north);
+  flag(0x659b, info.display_on_all_faces);
+  flag(0x659c, info.display_on_ground_plane);
+  flag(0x659d, info.edges_cast_shadows);
+  number(0x659e, info.light);
+  number(0x659f, info.dark);
+  flag(0x65a0, info.use_sun_for_all_shading);
+  if (!complete || !angle) return std::nullopt;
+  info.north_angle = *angle;
+  return info;
+}
+
 std::vector<RawPage> parse_pages(const TlvNode* node) {
   std::vector<RawPage> pages;
   if (!node) return pages;
@@ -1050,6 +1145,10 @@ std::vector<RawPage> parse_pages(const TlvNode* node) {
           page.parallel = cam.parallel;
           page.ortho_height = cam.ortho_height;
         }
+
+        if (auto shadow_wrap = tlv_find_int(items, 0x714e))
+          if (auto shadow = tlv_find_int(tlv_items_int(*shadow_wrap), 0x6590))
+            page.shadow_info = parse_shadow_info(*shadow);
 
         page.hidden_layer_ids = parse_id_runs(tlv_find_int(items, 0x7150));
         page.hidden_entity_ids = parse_id_runs(tlv_find_int(items, 0x714b));

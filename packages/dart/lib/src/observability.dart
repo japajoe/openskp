@@ -8,6 +8,8 @@
 /// no options, nothing is called.
 library;
 
+import 'glb_textures.dart' show SkpImageCodec;
+
 /// Mirrors the Python port's logging.DEBUG/logging.INFO/logging.WARNING
 /// split: "debug" for fine-grained per-record/per-instance detail, "info" for
 /// start/complete summaries, and "warning" for non-fatal partial-read or
@@ -58,12 +60,29 @@ class ParseOptions {
   /// warning. Off by default because glTF carries only PNG and JPEG.
   final bool originalTextures;
 
+  /// Also emit faces, loose edges, and (in `SkpFile.buildScene`)
+  /// group/component placements carrying SketchUp's own "Hide" flag. Off by
+  /// default: SketchUp does not draw them. In `SkpFile.buildInstancedScene`,
+  /// hidden placements always remain in `InstancedScene.sceneHierarchy` with
+  /// `InstancedNode.hidden` set to `true`, while hidden faces inside mesh
+  /// resources and hidden loose edges inside curve resources are omitted
+  /// unless [includeHidden] is `true`. Tag (layer) visibility is separate and
+  /// unchanged (`Scene.layerHidden`).
+  final bool includeHidden;
+
+  /// Optional synchronous codec used to decode and re-encode colorized JPEG
+  /// textures during scene building (colorized PNG textures are baked natively
+  /// via `package:archive`).
+  final SkpImageCodec? imageCodec;
+
   const ParseOptions({
     this.onProgress,
     this.onLog,
     this.unpaintedFaces = 'style',
     this.includeCurveSets = true,
     this.originalTextures = false,
+    this.includeHidden = false,
+    this.imageCodec,
   });
 }
 

@@ -9,7 +9,7 @@ Parse, write, and convert `.skp` files without SketchUp. No SDK. No license. Jus
 
 🏠 [openskp.com](https://openskp.com) · 🌐 [Try the Live Web Viewer](https://iamahsanmehmood.github.io/openskp/) · 📖 [Docs](https://iamahsanmehmood.github.io/openskp/docs/) · [Changelog](https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md)
 
-![A house model read from a .skp file, turning around](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
+![One villa: OpenSKP reads the .skp file, converts it to GLB, IFC, DXF and more, and writes it again from code](https://raw.githubusercontent.com/iamahsanmehmood/openskp/main/assets/demo.gif)
 
 Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehmood/openskp/discussions). If OpenSKP is useful to you, a [star on GitHub](https://github.com/iamahsanmehmood/openskp) helps others find it.
 
@@ -23,7 +23,7 @@ Questions and ideas are welcome in [Discussions](https://github.com/iamahsanmehm
 OpenSKP is an open-source, cross-platform parser for
 SketchUp binary files — reverse-engineered from both the modern **VFF
 container** (SketchUp 2021+) and the classic **MFC `CArchive`** container
-(SketchUp 4–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives .NET developers (desktop, cloud, and
+(SketchUp 3–2020; see [version support](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support)). It gives .NET developers (desktop, cloud, and
 mobile) full programmatic access to geometry, materials, components,
 layers, and metadata, with no SketchUp installation and no proprietary SDK
 required. The same parser and export API also ship as first-class packages
@@ -42,7 +42,7 @@ Python writer (see [Writing](#-writing) below and
   coordinates, nested component hierarchies, layers/tags, materials,
   textures, styles, and dynamic-component attributes.
 - **Both SketchUp file generations** — modern VFF (2021+) and classic MFC
-  (SketchUp 4–2020) containers, transparently, behind one `SkpFile.Open()` call.
+  (SketchUp 3–2020) containers, transparently, behind one `SkpFile.Open()` call.
 - **Scene baking** — an opt-in `SkpFile.BuildScene()` pass resolves the
   full placed scene graph to world-space, triangulated, export-ready
   geometry.
@@ -50,21 +50,25 @@ Python writer (see [Writing](#-writing) below and
   PLY, AutoCAD DXF (3DFACE and Polyface Mesh), IFC4 (BIM/ISO 10303-21
   STEP), and JSON — all written from scratch, no third-party CAD/BIM SDK
   involved. The DXF writer is verified against real desktop AutoCAD, not
-  just lenient DXF readers.
+  just lenient DXF readers. Also COLLADA 1.4.1 (`.dae`) and Google Earth
+  KMZ, placed on the globe from the model's own SketchUp geo-location.
 - **No practical file-size ceiling** — unlike the CLR's ~2.1 GB array/
   `MemoryStream` cap, OpenSKP's `ChunkedBuffer` and 64-bit TLV offsets
   remove that limit entirely: verified against a real 620 MB `.skp` file
   (153,586 definitions) with zero special configuration.
 - **Structured observability** — opt-in progress reporting and
   location-carrying parse errors for debugging malformed or unusual files.
-- **Write support** — build new legacy-format `.skp` files from scratch:
-  geometry (including true, editable circular/arc curves, freeform
+- **Write support** — build new classic (`SkpCreate.NewFile()`, SketchUp 2017)
+  or modern 2021+ VFF (`SkpCreate.NewVffFile()`, SketchUp 2021+) `.skp` files
+  from scratch: geometry (including true, editable circular/arc curves, freeform
   polylines, faces with holes cut out, and non-planar auto-triangulation),
-  materials (solid + PNG/JPEG textures), layers, nested component
-  definitions and groups, instance rotation/visibility, and custom
-  attribute dictionaries — or load and extend an existing file with
-  `SkpEdit.OpenExisting()`. No SDK at runtime; checked byte-for-byte in CI
-  against the SDK-validated Python writer (see
+  materials (solid + PNG/JPEG textures with positioned UVs), layers/tags, nested
+  component definitions and groups, instance rotation/visibility, annotations
+  (texts, dimensions, construction lines/points, section planes), scenes,
+  the start camera (in VFF), and custom attribute dictionaries — or load and extend an existing
+  classic file with `SkpEdit.OpenExisting()` or an existing 2021+ VFF file with
+  `SkpCreate.NewVffFile(templatePath)`. No SDK at runtime; checked byte-for-byte
+  in CI against the SDK-validated Python writer (see
   [Writer validation](https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#writer-validation)
   and [Writing](#-writing) below).
 
@@ -138,6 +142,11 @@ class Program
         ObjExport.ExportObj(scene, "house.obj");
         StlExport.ExportStl(scene, "house.stl");
         PlyExport.ExportPly(scene, "house.ply");
+
+        // COLLADA 1.4.1, with textures written beside the .dae
+        DaeExport.ExportDae(scene, "house.dae");
+        // Google Earth KMZ: placed from the model's own geo-location, or pass one
+        KmzExport.ExportKmz("house.skp", "house.kmz", new GeoLocation(48.8584, 2.2945));
     }
 }
 ```
@@ -145,15 +154,19 @@ class Program
 STL contains only the front winding of each SketchUp face, including faces
 painted differently on each side; STL does not carry colour. GLB and the
 colour-capable OBJ, PLY, DXF, IFC and Fragments exports retain separately
-painted sides.
+painted sides. When drawing or reading `GlbPrimitive.Positions` directly, add
+`prim.Origin` (or call `Scene.WorldPositions(prim)`) because meshes further
+than 100 m from the origin store float32 positions relative to a float64 `Origin`.
 
-### 2. Colorized Textures in GLB
+### 2. Colorized Textures in Scenes and GLB
 
-When `Textures = true` is passed to `GlbExport.ToGlb` / `ExportGlb` or
-`InstancedGlbExport.ToInstancedGlb` / `ExportInstancedGlb`, colorized PNG
-textures are baked natively with zero external dependencies (matching
-SketchUp's own shift and tint modes within 1/255). To also bake colorized JPEG
-textures, pass an optional `ISkpImageCodec` — for example using
+`SkpFile.BuildScene` and `SkpFile.BuildInstancedScene`, as well as
+`GlbExport.ToGlb` / `ExportGlb` and `InstancedGlbExport.ToInstancedGlb` /
+`ExportInstancedGlb` with `Textures = true`, bake colorized PNG textures
+natively with zero external dependencies (matching SketchUp's own shift and tint
+modes within 1/255). To also bake colorized JPEG textures in scenes or GLB
+exports, pass an optional `ISkpImageCodec` on `SkpParseOptions` or `GlbOptions`
+— for example using
 [`StbImageSharp`](https://www.nuget.org/packages/StbImageSharp) and
 [`StbImageWriteSharp`](https://www.nuget.org/packages/StbImageWriteSharp)
 (neither is a dependency of `OpenSkp`):
@@ -191,8 +204,8 @@ byte[] glb = GlbExport.ToGlb(
 
 OpenSKP can also *create* new `.skp` files from scratch — a genuine,
 from-scratch binary writer that emits a **SketchUp 2017 (`{17.0.1}`)** classic
-MFC `CArchive` file (spliced into a bundled blank-document scaffold, readable in
-SketchUp 2017+), with no SketchUp SDK involved at any point. Ports the same
+MFC `CArchive` file (the empty document is built in code, readable in
+SketchUp 2017+), with no SketchUp SDK and no file made by SketchUp involved at any point. Ports the same
 feature set as the Python package's writer, verified byte-identical to
 Python's own output on the same input: geometry, materials (solid +
 PNG/JPEG textures), layers (with color and default visibility),
@@ -231,6 +244,31 @@ builder.AddFace(
     material: red, layer: roof);
 
 builder.Save("output.skp");
+```
+
+### Writing modern 2021+ VFF files (`SkpCreate.NewVffFile`)
+
+`SkpCreate.NewVffFile()` writes native SketchUp 2021+ VFF `.skp` files (from OpenSKP's
+code-built blank 2021+ document or by extending an existing 2021+ VFF file), including
+scenes, camera orientation, active section planes, and material attribute dictionaries
+stored in `material.xml` — verified byte-for-byte against Python's `create_vff()` and
+against SketchUp's C library (`SUModelFixErrors == 0`):
+
+```csharp
+using OpenSkp;
+
+var vff = SkpCreate.NewVffFile();
+int wallMat = vff.AddMaterial("Brick", (200, 70, 50));
+int walls = vff.AddLayer("Walls", (180, 60, 40));
+
+vff.AddFace(
+    new (double, double, double)[] { (0, 0, 0), (60, 0, 0), (60, 40, 0), (0, 40, 0) },
+    material: wallMat, layer: walls);
+vff.AddSectionPlane((0, 0, 12), (0, 0, -1), name: "Plan Cut", symbol: "P1", active: true);
+vff.SetCamera((120, -100, 90), (30, 20, 0), perspective: true, fov: 38.0);
+vff.AddScene("Top Plan", (30, 20, 180), (30, 20, 0), up: (0, 1, 0), perspective: false, orthoHeight: 120.0);
+
+vff.Save("modern_2021.skp");
 ```
 
 ### Editing an existing file

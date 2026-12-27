@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import logging
 import math
+import mmap
 import os
 import re
 import struct
+import tempfile
 import time
 import zipfile
+import zlib
 from bisect import bisect_left, bisect_right
 from typing import Any, Dict, List, Optional
 # material.xml/style.xml come from inside the .skp's ZIP container, which is
@@ -31,6 +34,7 @@ from defusedxml.common import DefusedXmlException
 import numpy as np
 
 from .errors import SkpParseError
+from ._earcut import earcut as _pure_earcut
 from ._vff_records import decode_record as _decode_geometry_record
 from ._packed_geometry import PackedVertices, PackedEdges, PackedFaces, _PackedTable
 
@@ -40,11 +44,9 @@ except ImportError:
     # A declared dependency, but a compiled one: hosts that embed their own
     # Python (FreeCAD's bundled interpreter, for one) often can't install
     # it, and a hard top-level import made `import openskp` itself fail
-    # there - even for callers that never triangulate a face. Only
-    # triangulate_face_3d (the scene/mesh path) needs it; parsing, the
-    # loop/edge data, the writer and editor all work without. That path
-    # degrades to fan triangulation and says so once (see
-    # _warn_earcut_missing).
+    # there - even for callers that never triangulate a face. When missing,
+    # triangulate_face_3d uses the bundled pure-Python Mapbox Earcut port
+    # (openskp._earcut), keeping concave and multi-hole faces accurate.
     mapbox_earcut = None
 
 # Silent by default (standard library convention: a library never installs
@@ -197,17 +199,20 @@ class _TlvNode:
         return getattr(self, key, default)
 
 
-def _detach_tlv_payloads(nodes):
+def _detach_tlv_payloads(nodes, offset_delta: int = 0):
     """Resolve the small subtrees retained by instances, releasing model.dat.
 
     An unread leaf otherwise keeps the entire decompressed model alive even
     after full_parse returns. Preserve all node fields, including opaque tags;
-    only the private lazy payload cache changes.
+    only the private lazy payload cache changes (and, when streaming a single
+    record slice, ``offset_delta`` restores absolute ``model.dat`` offsets).
     """
     for node in nodes:
         _ = node.payload
+        if offset_delta:
+            node.offset += offset_delta
         if node.children:
-            _detach_tlv_payloads(node.children)
+            _detach_tlv_payloads(node.children, offset_delta)
 
 
 # A real model.dat nests TLV containers about a dozen levels deep (the deepest
@@ -216,6 +221,514 @@ def _detach_tlv_payloads(nodes):
 # the parser stops at this depth with a parse error instead.
 _MAX_TLV_DEPTH = 64
 _TLV_WRAP = 1 << 32
+_SIZE_HIGH_TAG = 0x0063
+_OUTER_64_CONTAINERS = frozenset((0x01F4, 0x01F9, 0x1770, 0x1771))
+_STREAM_CHUNK = 1 << 24  # 16 MiB sequential stream buffer
+_MMAP_FALLBACK_THRESHOLD = 64 * 1024 * 1024  # 64 MiB: temp-file mmap for fallback reads
+
+
+class _FallbackToBuffer(Exception):
+    """Internal signal to fall back from sequential streaming to buffer/mmap scanning."""
+
+
+def _read_container_high_word(data, pos: int, end: int) -> Optional[int]:
+    """Read the ``0063`` upper-32-bit size word immediately following a container header."""
+    if pos + 16 > end:
+        return None
+    htag, hsz = _unpack_header(data, pos + 6)
+    if htag != _SIZE_HIGH_TAG or hsz != 4:
+        return None
+    return struct.unpack_from('<I', data, pos + 12)[0]
+
+
+def _scan_model_headers_0063(data, end: int):
+    """Resolve top-level records of an ``F401`` model using ``0063`` 64-bit size words.
+
+    Returns a list of ``(tag_hex, offset, size)`` tuples ready for lazy per-record
+    decoding, or ``None`` to fall back to the #629 solver / ordinary scan. Emits
+    ``logger.warning`` whenever a container's declared size disagrees with its
+    content so damaged containers never silently return empty models.
+    """
+    if end < 16:
+        return None
+    tag0, low0 = _unpack_header(data, 0)
+    if tag0 != 0x01F4:
+        return None
+    high0 = _read_container_high_word(data, 0, end)
+    if high0 is None:
+        return None
+
+    f4_full = (high0 << 32) | low0
+    f4_end = 6 + f4_full
+    if f4_end > end:
+        if high0 > 0 and 6 + low0 <= end:
+            logger.warning(
+                "Container F401 at offset 0 declares %d bytes (0063=%d) exceeding "
+                "model.dat size %d; falling back to low 32-bit size %d",
+                f4_full, high0, end, low0,
+            )
+            f4_end = 6 + low0
+        else:
+            # Truncated top-level record: let _require_complete_top_level raise.
+            return None
+    elif f4_end < end:
+        if end - 6 >= _TLV_WRAP and low0 == ((end - 6) & 0xFFFFFFFF):
+            logger.warning(
+                "Container F401 at offset 0 has 0063=%d on a %d-byte model.dat; "
+                "falling back to wrapped-length recovery",
+                high0, end,
+            )
+            return None
+        if end - f4_end >= 6:
+            logger.warning(
+                "Container F401 at offset 0 declares %d bytes (0063=%d) but "
+                "model.dat has %d bytes (%d trailing bytes)",
+                f4_full, high0, end, end - f4_end,
+            )
+
+    tag_strings = _TAG_STRINGS or _tag_strings()
+    headers = []
+    pos = 16
+    while pos + 6 <= f4_end:
+        ctag, clow = _unpack_header(data, pos)
+        if ctag == 0x01F9:
+            h9 = _read_container_high_word(data, pos, f4_end)
+            if h9 is None:
+                return None
+            f9_full = (h9 << 32) | clow
+            f9_end = pos + 6 + f9_full
+            if f9_end > f4_end:
+                if h9 > 0 and pos + 6 + clow <= f4_end:
+                    logger.warning(
+                        "Container F901 at offset %d declares %d bytes (0063=%d) "
+                        "exceeding F401 end %d; falling back to low 32-bit size %d",
+                        pos, f9_full, h9, f4_end, clow,
+                    )
+                    f9_end = pos + 6 + clow
+                else:
+                    logger.warning(
+                        "Container F901 at offset %d declares %d bytes (0063=%d) "
+                        "exceeding F401 end %d",
+                        pos, f9_full, h9, f4_end,
+                    )
+                    return None
+            # Unwrap 7017 > 7117 using their 0063 high words.
+            p70 = pos + 16
+            if p70 + 16 > f9_end:
+                if f9_end - p70 >= 6:
+                    logger.warning(
+                        "Container F901 at offset %d has unexpected inner layout (%d bytes)",
+                        pos, f9_end - p70,
+                    )
+                pos = f9_end
+                continue
+            t70, l70 = _unpack_header(data, p70)
+            h70 = _read_container_high_word(data, p70, f9_end)
+            if t70 != 0x1770 or h70 is None:
+                return None
+            w70_full = (h70 << 32) | l70
+            w70_end = p70 + 6 + w70_full
+            if w70_end > f9_end:
+                if h70 > 0 and p70 + 6 + l70 <= f9_end:
+                    logger.warning(
+                        "Container 7017 at offset %d declares %d bytes (0063=%d) "
+                        "exceeding F901 end %d; falling back to low 32-bit size %d",
+                        p70, w70_full, h70, f9_end, l70,
+                    )
+                    w70_end = p70 + 6 + l70
+                else:
+                    logger.warning(
+                        "Container 7017 at offset %d declares %d bytes (0063=%d) "
+                        "exceeding F901 end %d; clamping to F901 end",
+                        p70, w70_full, h70, f9_end,
+                    )
+                    w70_end = f9_end
+            elif f9_end - w70_end >= 6:
+                logger.warning(
+                    "Container 7017 at offset %d ends at %d before F901 end %d "
+                    "(%d trailing bytes)",
+                    p70, w70_end, f9_end, f9_end - w70_end,
+                )
+
+            p71 = p70 + 16
+            if p71 + 16 > w70_end:
+                if w70_end - p71 >= 6:
+                    logger.warning(
+                        "Container 7017 at offset %d has unexpected inner layout (%d bytes)",
+                        p70, w70_end - p71,
+                    )
+                pos = f9_end
+                continue
+            t71, l71 = _unpack_header(data, p71)
+            h71 = _read_container_high_word(data, p71, w70_end)
+            if t71 != 0x1771 or h71 is None:
+                return None
+            l71_full = (h71 << 32) | l71
+            l71_end = p71 + 6 + l71_full
+            if l71_end > w70_end:
+                if h71 > 0 and p71 + 6 + l71 <= w70_end:
+                    logger.warning(
+                        "Container 7117 at offset %d declares %d bytes (0063=%d) "
+                        "exceeding 7017 end %d; falling back to low 32-bit size %d",
+                        p71, l71_full, h71, w70_end, l71,
+                    )
+                    l71_end = p71 + 6 + l71
+                else:
+                    logger.warning(
+                        "Container 7117 at offset %d declares %d bytes (0063=%d) "
+                        "exceeding 7017 end %d; clamping to 7017 end",
+                        p71, l71_full, h71, w70_end,
+                    )
+                    l71_end = w70_end
+            elif w70_end - l71_end >= 6:
+                logger.warning(
+                    "Container 7117 at offset %d ends at %d before 7017 end %d "
+                    "(%d trailing bytes)",
+                    p71, l71_end, w70_end, w70_end - l71_end,
+                )
+
+            dpos = p71 + 16
+            while dpos + 6 <= l71_end:
+                dtag, dsz = _unpack_header(data, dpos)
+                if dpos + 6 + dsz > l71_end:
+                    logger.warning(
+                        "Definition record %s at offset %d declares %d bytes "
+                        "exceeding 7117 end %d",
+                        tag_strings[dtag], dpos, dsz, l71_end,
+                    )
+                    break
+                if dtag == 0x157C:
+                    headers.append(('7C15', dpos, dsz))
+                dpos += 6 + dsz
+            if l71_end - dpos >= 6:
+                logger.warning(
+                    "Container 7117 at offset %d stopped at %d with %d unread bytes",
+                    p71, dpos, l71_end - dpos,
+                )
+            pos = f9_end
+            continue
+
+        if pos + 6 + clow > f4_end:
+            logger.warning(
+                "Record %s at offset %d declares %d bytes exceeding F401 end %d",
+                tag_strings[ctag], pos, clow, f4_end,
+            )
+            break
+        headers.append((tag_strings[ctag], pos, clow))
+        pos += 6 + clow
+
+    if f4_end - pos >= 6:
+        logger.warning(
+            "Container F401 at offset 0 stopped at %d with %d unread bytes",
+            pos, f4_end - pos,
+        )
+    return headers
+
+
+class _VffSequentialStream:
+    """Sequential reader over a decompressed ``model.dat`` ZIP entry."""
+
+    __slots__ = ('_fp', 'total', 'pos')
+
+    def __init__(self, fp, total: int) -> None:
+        self._fp = fp
+        self.total = total
+        self.pos = 0
+
+    def read(self, n: int) -> bytes:
+        if n == 0:
+            return b''
+        if n > self.total - self.pos:
+            raise EOFError(f"requested {n} bytes at offset {self.pos} of {self.total}")
+        parts: List[bytes] = []
+        left = n
+        while left:
+            chunk = self._fp.read(min(left, _STREAM_CHUNK))
+            if not chunk:
+                raise EOFError(f"model.dat ended early at offset {self.pos + n - left}")
+            parts.append(chunk)
+            left -= len(chunk)
+        self.pos += n
+        return parts[0] if len(parts) == 1 else b''.join(parts)
+
+    def skip(self, n: int) -> None:
+        left = n
+        while left > 0:
+            chunk = self._fp.read(min(left, _STREAM_CHUNK))
+            if not chunk:
+                raise EOFError(f"model.dat ended early at offset {self.pos}")
+            got = len(chunk)
+            left -= got
+            self.pos += got
+
+
+def _iter_vff_model_dat_records(zf: "zipfile.ZipFile", total_size: int):
+    """Stream top-level records (and unwrapped ``7C15`` definitions) from ``model.dat``.
+
+    Reads ``0063`` upper-32-bit size words on ``F401``, ``F901``, ``7017``, and
+    ``7117`` without ever loading the full ``model.dat`` into memory. Yields
+    ``(tag_hex, abs_offset, record_bytes)`` one record at a time. Raises
+    :class:`_FallbackToBuffer` if the archive layout needs random-access
+    recovery (such as a >= 4 GiB file with ``0063 == 0``).
+    """
+    if total_size == 0:
+        return
+    tag_strings = _TAG_STRINGS or _tag_strings()
+    with zf.open('model.dat', 'r') as fp:
+        stream = _VffSequentialStream(fp, total_size)
+        if total_size < 6:
+            return
+        head0 = stream.read(6)
+        tag0, low0 = _unpack_header(head0, 0)
+
+        # Bare top-level records without an outer F401 wrapper (synthetic tests).
+        if tag0 != 0x01F4:
+            if 6 + low0 > total_size:
+                raise SkpParseError(
+                    f"model.dat is truncated: the top-level record declares {low0} "
+                    f"bytes but only {total_size - 6} remain",
+                    stage="tlv_walk", tag=tag_strings[tag0], offset=0,
+                )
+            yield (tag_strings[tag0], 0, head0 + stream.read(low0))
+            while stream.pos + 6 <= total_size:
+                rec_off = stream.pos
+                hd = stream.read(6)
+                rtag, rsz = _unpack_header(hd, 0)
+                if rec_off + 6 + rsz > total_size:
+                    raise SkpParseError(
+                        f"model.dat is truncated: the top-level record declares {rsz} "
+                        f"bytes but only {total_size - rec_off - 6} remain",
+                        stage="tlv_walk", tag=tag_strings[rtag], offset=rec_off,
+                    )
+                yield (tag_strings[rtag], rec_off, hd + stream.read(rsz))
+            return
+
+        # Standard VFF file wrapped in F401.
+        pending_head: Optional[bytes] = None
+        pending_off = 0
+        if low0 == 0 and total_size == 6:
+            return
+        if total_size >= 16:
+            peek = stream.read(6)
+            ptag, psz = _unpack_header(peek, 0)
+            if ptag == _SIZE_HIGH_TAG and psz == 4:
+                high0 = struct.unpack('<I', stream.read(4))[0]
+                f4_full = (high0 << 32) | low0
+                f4_end = 6 + f4_full
+                if f4_end > total_size:
+                    if high0 > 0 and 6 + low0 <= total_size:
+                        logger.warning(
+                            "Container F401 at offset 0 declares %d bytes (0063=%d) "
+                            "exceeding model.dat size %d; falling back to low 32-bit size %d",
+                            f4_full, high0, total_size, low0,
+                        )
+                        f4_end = 6 + low0
+                    else:
+                        raise SkpParseError(
+                            f"model.dat is truncated: the top-level record declares {f4_full} "
+                            f"bytes but only {total_size - 6} remain",
+                            stage="tlv_walk", tag="F401", offset=0,
+                        )
+                elif f4_end < total_size:
+                    if total_size - 6 >= _TLV_WRAP and low0 == ((total_size - 6) & 0xFFFFFFFF):
+                        logger.warning(
+                            "Container F401 at offset 0 has 0063=%d on a %d-byte model.dat; "
+                            "falling back to wrapped-length recovery",
+                            high0, total_size,
+                        )
+                        raise _FallbackToBuffer()
+                    if total_size - f4_end >= 6:
+                        logger.warning(
+                            "Container F401 at offset 0 declares %d bytes (0063=%d) but "
+                            "model.dat has %d bytes (%d trailing bytes)",
+                            f4_full, high0, total_size, total_size - f4_end,
+                        )
+            else:
+                if total_size - 6 >= _TLV_WRAP:
+                    raise _FallbackToBuffer()
+                if 6 + low0 > total_size:
+                    raise SkpParseError(
+                        f"model.dat is truncated: the top-level record declares {low0} "
+                        f"bytes but only {total_size - 6} remain",
+                        stage="tlv_walk", tag="F401", offset=0,
+                    )
+                f4_end = 6 + low0
+                if total_size - f4_end >= 6:
+                    logger.warning(
+                        "Container F401 at offset 0 declares %d bytes but "
+                        "model.dat has %d bytes (%d trailing bytes)",
+                        low0, total_size, total_size - f4_end,
+                    )
+                pending_head = peek
+                pending_off = 6
+        else:
+            if 6 + low0 > total_size:
+                raise SkpParseError(
+                    f"model.dat is truncated: the top-level record declares {low0} "
+                    f"bytes but only {total_size - 6} remain",
+                    stage="tlv_walk", tag="F401", offset=0,
+                )
+            f4_end = 6 + low0
+
+        def next_child_header() -> Optional[tuple[int, bytes]]:
+            nonlocal pending_head, pending_off
+            if pending_head is not None:
+                hd = pending_head
+                off = pending_off
+                pending_head = None
+                return off, hd
+            if stream.pos + 6 > f4_end:
+                return None
+            off = stream.pos
+            return off, stream.read(6)
+
+        while True:
+            nxt = next_child_header()
+            if nxt is None:
+                break
+            rec_off, hd = nxt
+            ctag, clow = _unpack_header(hd, 0)
+
+            if ctag == 0x01F9:
+                if stream.pos + 10 > f4_end:
+                    raise _FallbackToBuffer()
+                h9_head = stream.read(6)
+                ht9, hs9 = _unpack_header(h9_head, 0)
+                if ht9 != _SIZE_HIGH_TAG or hs9 != 4:
+                    raise _FallbackToBuffer()
+                h9 = struct.unpack('<I', stream.read(4))[0]
+                f9_full = (h9 << 32) | clow
+                f9_end = rec_off + 6 + f9_full
+                if f9_end > f4_end:
+                    if h9 > 0 and rec_off + 6 + clow <= f4_end:
+                        logger.warning(
+                            "Container F901 at offset %d declares %d bytes (0063=%d) "
+                            "exceeding F401 end %d; falling back to low 32-bit size %d",
+                            rec_off, f9_full, h9, f4_end, clow,
+                        )
+                        f9_end = rec_off + 6 + clow
+                    else:
+                        logger.warning(
+                            "Container F901 at offset %d declares %d bytes (0063=%d) "
+                            "exceeding F401 end %d",
+                            rec_off, f9_full, h9, f4_end,
+                        )
+                        break
+
+                if stream.pos + 16 > f9_end:
+                    if f9_end - stream.pos >= 6:
+                        logger.warning(
+                            "Container F901 at offset %d has unexpected inner layout (%d bytes)",
+                            rec_off, f9_end - stream.pos,
+                        )
+                    stream.skip(f9_end - stream.pos)
+                    continue
+                p70 = stream.pos
+                t70, l70 = _unpack_header(stream.read(6), 0)
+                ht70, hs70 = _unpack_header(stream.read(6), 0)
+                if t70 != 0x1770 or ht70 != _SIZE_HIGH_TAG or hs70 != 4:
+                    raise _FallbackToBuffer()
+                h70 = struct.unpack('<I', stream.read(4))[0]
+                w70_full = (h70 << 32) | l70
+                w70_end = p70 + 6 + w70_full
+                if w70_end > f9_end:
+                    if h70 > 0 and p70 + 6 + l70 <= f9_end:
+                        logger.warning(
+                            "Container 7017 at offset %d declares %d bytes (0063=%d) "
+                            "exceeding F901 end %d; falling back to low 32-bit size %d",
+                            p70, w70_full, h70, f9_end, l70,
+                        )
+                        w70_end = p70 + 6 + l70
+                    else:
+                        logger.warning(
+                            "Container 7017 at offset %d declares %d bytes (0063=%d) "
+                            "exceeding F901 end %d; clamping to F901 end",
+                            p70, w70_full, h70, f9_end,
+                        )
+                        w70_end = f9_end
+                elif f9_end - w70_end >= 6:
+                    logger.warning(
+                        "Container 7017 at offset %d ends at %d before F901 end %d "
+                        "(%d trailing bytes)",
+                        p70, w70_end, f9_end, f9_end - w70_end,
+                    )
+
+                if stream.pos + 16 > w70_end:
+                    if w70_end - stream.pos >= 6:
+                        logger.warning(
+                            "Container 7017 at offset %d has unexpected inner layout (%d bytes)",
+                            p70, w70_end - stream.pos,
+                        )
+                    stream.skip(f9_end - stream.pos)
+                    continue
+                p71 = stream.pos
+                t71, l71 = _unpack_header(stream.read(6), 0)
+                ht71, hs71 = _unpack_header(stream.read(6), 0)
+                if t71 != 0x1771 or ht71 != _SIZE_HIGH_TAG or hs71 != 4:
+                    raise _FallbackToBuffer()
+                h71 = struct.unpack('<I', stream.read(4))[0]
+                l71_full = (h71 << 32) | l71
+                l71_end = p71 + 6 + l71_full
+                if l71_end > w70_end:
+                    if h71 > 0 and p71 + 6 + l71 <= w70_end:
+                        logger.warning(
+                            "Container 7117 at offset %d declares %d bytes (0063=%d) "
+                            "exceeding 7017 end %d; falling back to low 32-bit size %d",
+                            p71, l71_full, h71, w70_end, l71,
+                        )
+                        l71_end = p71 + 6 + l71
+                    else:
+                        logger.warning(
+                            "Container 7117 at offset %d declares %d bytes (0063=%d) "
+                            "exceeding 7017 end %d; clamping to 7017 end",
+                            p71, l71_full, h71, w70_end,
+                        )
+                        l71_end = w70_end
+                elif w70_end - l71_end >= 6:
+                    logger.warning(
+                        "Container 7117 at offset %d ends at %d before 7017 end %d "
+                        "(%d trailing bytes)",
+                        p71, l71_end, w70_end, w70_end - l71_end,
+                    )
+
+                while stream.pos + 6 <= l71_end:
+                    d_off = stream.pos
+                    d_hd = stream.read(6)
+                    dtag, dsz = _unpack_header(d_hd, 0)
+                    if d_off + 6 + dsz > l71_end:
+                        logger.warning(
+                            "Definition record %s at offset %d declares %d bytes "
+                            "exceeding 7117 end %d",
+                            tag_strings[dtag], d_off, dsz, l71_end,
+                        )
+                        break
+                    if dtag == 0x157C:
+                        # Yield directly without holding a local reference across yield.
+                        yield ('7C15', d_off, d_hd + stream.read(dsz))
+                    else:
+                        stream.skip(dsz)
+                if l71_end - stream.pos >= 6:
+                    logger.warning(
+                        "Container 7117 at offset %d stopped at %d with %d unread bytes",
+                        p71, stream.pos, l71_end - stream.pos,
+                    )
+                if f9_end > stream.pos:
+                    stream.skip(f9_end - stream.pos)
+                continue
+
+            if rec_off + 6 + clow > f4_end:
+                logger.warning(
+                    "Record %s at offset %d declares %d bytes exceeding F401 end %d",
+                    tag_strings[ctag], rec_off, clow, f4_end,
+                )
+                break
+            yield (tag_strings[ctag], rec_off, hd + stream.read(clow))
+
+        if f4_end - stream.pos >= 6:
+            logger.warning(
+                "Container F401 at offset 0 stopped at %d with %d unread bytes",
+                stream.pos, f4_end - stream.pos,
+            )
 
 
 def _nesting_error(tag, offset):
@@ -796,33 +1309,38 @@ def iter_top_level_lazy(data, start, end, container_tags=None, *, _geometry=Fals
         container_tags = CONTAINER_TAGS
 
     try:
-        wrapped = None
-        if start == 0 and end == len(data) and 'F401' in container_tags and end >= 6 and end - 6 >= _TLV_WRAP:
-            wrapped = wrapped_model_records(
-                end,
-                lambda p: _unpack_header(data, p)[0],
-                lambda p: _unpack_header(data, p)[1],
-            )
+        headers = None
+        if start == 0 and end == len(data) and 'F401' in container_tags and end >= 16:
+            headers = _scan_model_headers_0063(data, end)
 
-        if wrapped is not None:
-            tag_strings = _TAG_STRINGS or _tag_strings()
-            headers = [(tag_strings[_unpack_header(data, p)[0]], p, size) for p, size in wrapped]
-        else:
-            headers = _flat_headers(data, start, end, container_tags)
-            _require_complete_top_level(data, start, end, headers)
-            if len(headers) == 1 and headers[0][0] == 'F401':
-                _, f401_offset, f401_size = headers[0]
-                headers = _flat_headers(data, f401_offset + 6, f401_offset + 6 + f401_size, container_tags)
+        if headers is None:
+            wrapped = None
+            if start == 0 and end == len(data) and 'F401' in container_tags and end >= 6 and end - 6 >= _TLV_WRAP:
+                wrapped = wrapped_model_records(
+                    end,
+                    lambda p: _unpack_header(data, p)[0],
+                    lambda p: _unpack_header(data, p)[1],
+                )
 
-            expanded = []
-            for tag_hex, offset, size in headers:
-                if tag_hex == 'F901':
-                    def_headers = _unwrap_definitions_container(data, offset, size, container_tags)
-                    if def_headers is not None:
-                        expanded.extend(def_headers)
-                        continue
-                expanded.append((tag_hex, offset, size))
-            headers = expanded
+            if wrapped is not None:
+                tag_strings = _TAG_STRINGS or _tag_strings()
+                headers = [(tag_strings[_unpack_header(data, p)[0]], p, size) for p, size in wrapped]
+            else:
+                headers = _flat_headers(data, start, end, container_tags)
+                _require_complete_top_level(data, start, end, headers)
+                if len(headers) == 1 and headers[0][0] == 'F401':
+                    _, f401_offset, f401_size = headers[0]
+                    headers = _flat_headers(data, f401_offset + 6, f401_offset + 6 + f401_size, container_tags)
+
+                expanded = []
+                for tag_hex, offset, size in headers:
+                    if tag_hex == 'F901':
+                        def_headers = _unwrap_definitions_container(data, offset, size, container_tags)
+                        if def_headers is not None:
+                            expanded.extend(def_headers)
+                            continue
+                    expanded.append((tag_hex, offset, size))
+                headers = expanded
     except (SkpParseError, RecursionError, MemoryError):
         raise
     except Exception as e:
@@ -985,23 +1503,6 @@ def _merge_overlapping_hole_loops(loops, v_id_to_2d, vertices_3d, normal, u_axis
     return [loops[0]] + new_hole_loops
 
 
-_earcut_warned = False
-
-
-def _warn_earcut_missing() -> None:
-    """Say, once, that concave and holed faces are being fan-triangulated
-    because mapbox_earcut isn't importable - a fan is only correct for a
-    convex outline, so the mesh path's output quietly degrades otherwise."""
-    global _earcut_warned
-    if not _earcut_warned:
-        _earcut_warned = True
-        logger.warning(
-            "mapbox_earcut is not installed: concave and holed faces fall back to fan "
-            "triangulation, which is only correct for convex outlines. "
-            "Install it (pip install mapbox_earcut) for correct meshes."
-        )
-
-
 def _split_quad_along_02(vertices_3d, quad) -> bool:
     """Whether to split the quad along its 0-2 diagonal. A concave quad whose
     reflex corner is 1 or 3 has that diagonal outside it: triangles (0,1,2)
@@ -1121,18 +1622,25 @@ def triangulate_face_3d(vertices_3d, loops, normal):
         ring_ends = []
         for loop in loops:
             ring = loop[:-1] if len(loop) >= 2 and loop[0] == loop[-1] else loop
+            if not ring:
+                continue
             flat_v_ids.extend(ring)
             ring_ends.append(len(flat_v_ids))
 
         if len(flat_v_ids) < 3:
             return []
 
-        if mapbox_earcut is None:
-            _warn_earcut_missing()
-            raise ImportError("mapbox_earcut is not installed")
-
-        flat_coords = np.array([v_id_to_2d[v_id] for v_id in flat_v_ids], dtype=np.float64)
-        tri_indices = mapbox_earcut.triangulate_float64(flat_coords, np.array(ring_ends, dtype=np.uint32))
+        if mapbox_earcut is not None:
+            flat_coords = np.array([v_id_to_2d[v_id] for v_id in flat_v_ids], dtype=np.float64)
+            tri_indices = mapbox_earcut.triangulate_float64(
+                flat_coords, np.array(ring_ends, dtype=np.uint32)
+            )
+        else:
+            coords_2d = [
+                (float(v_id_to_2d[v_id][0]), float(v_id_to_2d[v_id][1]))
+                for v_id in flat_v_ids
+            ]
+            tri_indices = _pure_earcut(coords_2d, ring_ends[:-1])
 
         earcut_triangles = [
             [flat_v_ids[tri_indices[i]], flat_v_ids[tri_indices[i + 1]], flat_v_ids[tri_indices[i + 2]]]
@@ -1140,8 +1648,6 @@ def triangulate_face_3d(vertices_3d, loops, normal):
         ]
         if earcut_triangles:
             return earcut_triangles
-    except ImportError:
-        pass  # mapbox_earcut missing; already warned once - fan fallback below
     except Exception:
         logger.debug("earcut triangulation failed for face, falling back to fan triangulation", exc_info=True)
 
@@ -1221,10 +1727,16 @@ class _GeometryBuilder:
         self.faces = {}
         self.instances = []
         self.section_planes = []
+        # Entity id of the section plane that cuts these entities (tag 1394
+        # beside the 1393 plane pool), or None.
+        self.active_section_plane_id = None
         self.texts = []
         self.dimensions = []
+        self.unresolved_dimension_count = 0
         self.construction_lines = []
         self.construction_points = []
+        self.used_material_ids = set()
+        self.owner_layer_id = None
 
 
 def _find_tag(nodes, target):
@@ -1354,6 +1866,15 @@ def _flat_tlv_has_fields(buf, begin, end, first=0x5BCD, second=0x5BCE):
     return has_first and has_second
 
 
+def _drawing_material(props):
+    """Material painted on a drawing element (07D1 of its 07D0 properties), or None."""
+    mat_b = _tlv_find(props, 0x07D1)
+    if not mat_b or len(mat_b) > 8:
+        return None
+    mid = parse_var_int(bytes(mat_b), 0, len(mat_b))
+    return mid or None
+
+
 def _parse_one_5bcc(model_dat, view, j, id2pos, inst_world):
     n = len(model_dat)
     if j + 6 > n:
@@ -1375,11 +1896,18 @@ def _parse_one_5bcc(model_dat, view, j, id2pos, inst_world):
         return None
     layer = ""
     hidden = False
+    material_id = None
+    text_str = ""
     base = _tlv_find(body, 0x59D8)
     if base is not None:
-        draw = _tlv_find(_tlv_items(base) or [], 0x07D0)
+        base_items = _tlv_items(base) or []
+        text_b = _tlv_find(base_items, 0x59D9)
+        if text_b:
+            text_str = bytes(text_b).decode('utf-8', errors='replace')
+        draw = _tlv_find(base_items, 0x07D0)
         if draw is not None:
             props = _tlv_items(draw) or []
+            material_id = _drawing_material(props)
             layer_b = _tlv_find(props, 0x07D2)
             if layer_b:
                 layer = str(parse_var_int(bytes(layer_b), 0, len(layer_b)))
@@ -1396,10 +1924,15 @@ def _parse_one_5bcc(model_dat, view, j, id2pos, inst_world):
                   if normal and len(normal) == 24 else None)
     offset_val = (struct.unpack('<d', off)[0]
                   if off and len(off) == 8 else 0.0)
+    axis_val = (
+        struct.unpack('<I', axis_bytes)[0]
+        if axis_bytes and len(axis_bytes) == 4
+        else 0
+    )
     offset_vector = None
     if (axis_bytes and len(axis_bytes) == 4
             and plane_x_val is not None and normal_val is not None):
-        axis = struct.unpack('<I', axis_bytes)[0]
+        axis = axis_val
         p_norm = plane_x_val
         p_x = normal_val
         if axis == 1:
@@ -1420,9 +1953,11 @@ def _parse_one_5bcc(model_dat, view, j, id2pos, inst_world):
         'normal': normal_val,
         'offset': offset_val,
         'offset_vector': offset_vector,
+        'axis': axis_val,
         'layer': layer,
+        'material_id': material_id,
         'hidden': hidden,
-        'text': '',
+        'text': text_str,
     }
 
 
@@ -1453,9 +1988,11 @@ def _parse_vff_text(model_dat, view, j, id2pos, inst_world):
     display_leader = (dl_b[0] != 0) if dl_b and len(dl_b) == 1 else True
     layer = ""
     hidden = False
+    material_id = None
     draw_b = _tlv_find(fields, 0x07D0)
     if draw_b is not None:
         props = _tlv_items(draw_b) or []
+        material_id = _drawing_material(props)
         layer_b = _tlv_find(props, 0x07D2)
         if layer_b:
             layer = str(parse_var_int(bytes(layer_b), 0, len(layer_b)))
@@ -1466,6 +2003,7 @@ def _parse_vff_text(model_dat, view, j, id2pos, inst_world):
         'text': text_str,
         'hidden': hidden,
         'layer': layer,
+        'material_id': material_id,
         'p': pt,
         'lp': lp,
         'screen_position': screen_pos,
@@ -1947,9 +2485,20 @@ def _vff_face_uv_point(builder, face_id, c0, c1, c2):
 
 
 _ANNOTATION_TAG_RE = re.compile(rb'\xcc\x5b|\xf0\x55')
+_UNRESOLVED_DIMENSION = object()
 
 
-def _parse_one_5bcc_resolved(model_dat, view, j, id2pos, resolver, owner, fallback_owner=None):
+def _parse_one_5bcc_resolved(
+    model_dat,
+    view,
+    j,
+    id2pos,
+    resolver,
+    owner,
+    fallback_owner=None,
+    *,
+    mark_unresolved=False,
+):
     n = len(model_dat)
     if j + 6 > n:
         return None
@@ -1967,14 +2516,21 @@ def _parse_one_5bcc_resolved(model_dat, view, j, id2pos, resolver, owner, fallba
     a = resolver.connection_point(_tlv_find(body, 0x5BCD), id2pos, owner, fallback_owner)
     b = resolver.connection_point(_tlv_find(body, 0x5BCE), id2pos, owner, fallback_owner)
     if a is None or b is None:
-        return None
+        return _UNRESOLVED_DIMENSION if mark_unresolved else None
     layer = ""
     hidden = False
+    material_id = None
+    text_str = ""
     base = _tlv_find(body, 0x59D8)
     if base is not None:
-        draw = _tlv_find(_tlv_items(base) or [], 0x07D0)
+        base_items = _tlv_items(base) or []
+        text_b = _tlv_find(base_items, 0x59D9)
+        if text_b:
+            text_str = bytes(text_b).decode('utf-8', errors='replace')
+        draw = _tlv_find(base_items, 0x07D0)
         if draw is not None:
             props = _tlv_items(draw) or []
+            material_id = _drawing_material(props)
             layer_b = _tlv_find(props, 0x07D2)
             if layer_b:
                 layer = str(parse_var_int(bytes(layer_b), 0, len(layer_b)))
@@ -1991,10 +2547,15 @@ def _parse_one_5bcc_resolved(model_dat, view, j, id2pos, resolver, owner, fallba
                   if normal and len(normal) == 24 else None)
     offset_val = (struct.unpack('<d', off)[0]
                   if off and len(off) == 8 else 0.0)
+    axis_val = (
+        struct.unpack('<I', axis_bytes)[0]
+        if axis_bytes and len(axis_bytes) == 4
+        else 0
+    )
     offset_vector = None
     if (axis_bytes and len(axis_bytes) == 4
             and plane_x_val is not None and normal_val is not None):
-        axis = struct.unpack('<I', axis_bytes)[0]
+        axis = axis_val
         p_norm = plane_x_val
         p_x = normal_val
         if axis == 1:
@@ -2015,9 +2576,11 @@ def _parse_one_5bcc_resolved(model_dat, view, j, id2pos, resolver, owner, fallba
         'normal': normal_val,
         'offset': offset_val,
         'offset_vector': offset_vector,
+        'axis': axis_val,
         'layer': layer,
+        'material_id': material_id,
         'hidden': hidden,
-        'text': '',
+        'text': text_str,
     }
 
 
@@ -2048,9 +2611,11 @@ def _parse_vff_text_resolved(model_dat, view, j, id2pos, resolver, owner):
     display_leader = (dl_b[0] != 0) if dl_b and len(dl_b) == 1 else True
     layer = ""
     hidden = False
+    material_id = None
     draw_b = _tlv_find(fields, 0x07D0)
     if draw_b is not None:
         props = _tlv_items(draw_b) or []
+        material_id = _drawing_material(props)
         layer_b = _tlv_find(props, 0x07D2)
         if layer_b:
             layer = str(parse_var_int(bytes(layer_b), 0, len(layer_b)))
@@ -2061,6 +2626,7 @@ def _parse_vff_text_resolved(model_dat, view, j, id2pos, resolver, owner):
         'text': text_str,
         'hidden': hidden,
         'layer': layer,
+        'material_id': material_id,
         'p': pt,
         'lp': lp,
         'screen_position': screen_pos,
@@ -2090,6 +2656,73 @@ def _tlv_has_nonempty_tag(buf, begin, end, tag, depth=0):
             return True
         off += 6 + ln
     return False
+
+
+def _collect_vff_annotation_records(
+    buf: bytes,
+    owner: Optional[int],
+    out: List[tuple],
+) -> None:
+    """Collect raw ``55F0`` / ``5BCC`` annotation slices from a single streamed record."""
+    n = len(buf)
+    for m in _ANNOTATION_TAG_RE.finditer(buf):
+        j = m.start()
+        if j + 6 > n:
+            continue
+        ln = struct.unpack_from('<I', buf, j + 2)[0]
+        if ln < 40 or j + 6 + ln > n:
+            continue
+        is_text = buf[j] == 0xF0
+        if not _flat_tlv_has_fields(
+            buf, j + 6, j + 6 + ln,
+            0x55F1 if is_text else 0x5BCD,
+            0x55F4 if is_text else 0x5BCE,
+        ):
+            continue
+        out.append((owner, is_text, buf[j : j + 6 + ln]))
+
+
+def _resolve_vff_annotations(
+    collected: List[tuple],
+    id2pos,
+    root_builder,
+    defs_dict,
+    world_dimensions=None,
+    max_visits=MAX_EXPANDED_INSTANCES,
+) -> int:
+    """Resolve annotation slices collected during the streaming model.dat walk."""
+    if not collected:
+        return 0
+    resolver = _InstancePathResolver(root_builder, defs_dict, max_visits=max_visits)
+    for owner, is_text, raw in collected:
+        view = memoryview(raw)
+        ln = len(raw) - 6
+        target_builder = defs_dict[owner]['builder'] if owner is not None else root_builder
+        if is_text:
+            txt = _parse_vff_text_resolved(raw, view, 0, id2pos, resolver, owner)
+            if txt is not None:
+                target_builder.texts.append(txt)
+        else:
+            dim = _parse_one_5bcc_resolved(
+                raw, view, 0, id2pos, resolver, owner, mark_unresolved=True
+            )
+            if dim is _UNRESOLVED_DIMENSION:
+                target_builder.unresolved_dimension_count += 1
+                dim = None
+            elif dim is not None:
+                target_builder.dimensions.append(dim)
+            if world_dimensions is not None:
+                if owner is None or not _tlv_has_nonempty_tag(raw, 6, 6 + ln, 0x53FE):
+                    if dim is not None:
+                        world_dimensions.append(dict(dim))
+                else:
+                    wdim = _parse_one_5bcc_resolved(
+                        raw, view, 0, id2pos, resolver, None, fallback_owner=owner
+                    )
+                    if wdim is not None:
+                        world_dimensions.append(wdim)
+        view.release()
+    return resolver.visits
 
 
 def _assign_vff_annotations(
@@ -2127,8 +2760,13 @@ def _assign_vff_annotations(
             if txt is not None:
                 target_builder.texts.append(txt)
         else:
-            dim = _parse_one_5bcc_resolved(model_dat, view, j, id2pos, resolver, owner)
-            if dim is not None:
+            dim = _parse_one_5bcc_resolved(
+                model_dat, view, j, id2pos, resolver, owner, mark_unresolved=True
+            )
+            if dim is _UNRESOLVED_DIMENSION:
+                target_builder.unresolved_dimension_count += 1
+                dim = None
+            elif dim is not None:
                 target_builder.dimensions.append(dim)
             if world_dimensions is not None:
                 if owner is None or not _tlv_has_nonempty_tag(model_dat, j + 6, j + 6 + ln, 0x53FE):
@@ -2216,6 +2854,29 @@ def _model_color_by_tag(model_dat) -> bool:
     return False
 
 
+def _view_camera(record):
+    """The model's current view (FA01 > 34BC); ``None`` without eye and target."""
+    cam = _tlv_items(record) if record else None
+    if not cam:
+        return None
+    eye_b = _tlv_find(cam, 0x34BD)
+    tgt_b = _tlv_find(cam, 0x34BE)
+    if eye_b is None or len(eye_b) != 24 or tgt_b is None or len(tgt_b) != 24:
+        return None
+    up_b = _tlv_find(cam, 0x34BF)
+    fov_b = _tlv_find(cam, 0x34C4)
+    flag_b = _tlv_find(cam, 0x34C2)
+    height_b = _tlv_find(cam, 0x34C3)
+    return {
+        'eye': struct.unpack('<3d', eye_b),
+        'target': struct.unpack('<3d', tgt_b),
+        'up': struct.unpack('<3d', up_b) if up_b is not None and len(up_b) == 24 else (0.0, 0.0, 1.0),
+        'fov': struct.unpack('<d', fov_b)[0] if fov_b is not None and len(fov_b) == 8 else 35.0,
+        'parallel': bool(flag_b) and flag_b[0] == 0,
+        'ortho_height': struct.unpack('<d', height_b)[0] if height_b is not None and len(height_b) == 8 else 0.0,
+    }
+
+
 def _parse_pages(node):
     """Scenes ("pages"). The 0702 node's payload nests 6D60 > 6D61 > one
     7148 record per page:
@@ -2232,6 +2893,11 @@ def _parse_pages(node):
       ``Page.capture_flags``)
     * 714B — entities hidden in this page, in the runs 7150 uses
     * 7150 — layers hidden in this page: (u8 length, var-int layer id) runs
+    * 7151 — the section plane this page makes the active cut, one run in
+      the same form (empty when it makes none)
+
+    Each page's 6F54 also carries its entity id (DC05 > DE05), and 6D62 next to
+    6D61 holds the id of the scene selected when the model was saved.
     """
     if node is None:
         return []
@@ -2261,7 +2927,9 @@ def _parse_pages(node):
     for t60, p60 in _tlv_items(node['payload']) or []:
         if t60 != 0x6D60:
             continue
-        for t61, p61 in _tlv_items(p60) or []:
+        t61_items = _tlv_items(p60) or []
+        selected_id = sub(t61_items, 0x6D62)
+        for t61, p61 in t61_items:
             if t61 != 0x6D61:
                 continue
             for t48, p48 in _tlv_items(p61) or []:
@@ -2273,7 +2941,7 @@ def _parse_pages(node):
                 page = {'name': '', 'eye': None, 'target': None, 'up': None,
                         'fov': 35.0, 'parallel': False, 'ortho_height': 0.0,
                         'hidden_layer_ids': [], 'hidden_entity_ids': [],
-                        'capture_flags': None}
+                        'selected': False, 'capture_flags': None}
                 flags = sub(items, 0x7149)
                 if flags is not None and len(flags) == 4:
                     page['capture_flags'] = struct.unpack('<I', flags)[0]
@@ -2281,6 +2949,10 @@ def _parse_pages(node):
                 name = sub(head, 0x6F55)
                 if name:
                     page['name'] = name.decode('utf-8', errors='replace')
+                if selected_id is not None:
+                    ids = sub(head, 0x05DC)
+                    id_bytes = sub(_tlv_items(ids), 0x05DE) if ids is not None else None
+                    page['selected'] = bool(id_bytes is not None and id_bytes == selected_id)
                 cam_wrap = _tlv_items(sub(items, 0x714A) or b'')
                 cam = _tlv_items(sub(cam_wrap, 0x34BC) or b'') if cam_wrap else None
                 if cam:
@@ -2297,6 +2969,11 @@ def _parse_pages(node):
                         page['ortho_height'] = struct.unpack('<d', height)[0]
                 page['hidden_layer_ids'] = parse_id_runs(sub(items, 0x7150))
                 page['hidden_entity_ids'] = parse_id_runs(sub(items, 0x714B))
+                active = parse_id_runs(sub(items, 0x7151))
+                page['active_section_plane_id'] = active[0] if active else None
+                style_id_raw = sub(items, 0x714C)
+                if style_id_raw:
+                    page['style_id_bytes'] = style_id_raw
                 # A scene that doesn't save its camera ("Camera Location"
                 # unticked) is still a scene: it keeps its name and hidden
                 # layers, with eye/target/up left None.
@@ -2376,19 +3053,22 @@ def _tlv_flat(payload):
     return out
 
 
-def _extract_uv_transforms(dc05_payload):
-    """Per-face texture-mapping matrices from a face's DC05 entity-info blob.
+def _extract_uv_mapping(dc05_payload):
+    """Per-face texture-mapping matrices, projection flags, and 3D projection vectors.
 
-    A positioned / photo-fitted texture stores its mapping per face under
-    ``DC05 -> DD05 -> B136 -> B236 -> 1027 -> 1127 (front) / 1227 (back)
-    -> 1327 -> 1527``: a 3x3 row-major matrix of f64 that maps
-    **texture space -> face plane**; consumers invert it to get UVs
-    (see the ``Face.uv_transform`` docs in model.py for the exact recipe).
+    A positioned / photo-fitted / projected texture stores its mapping per face under
+    ``DC05 -> DD05 -> B136 -> B236 -> 1027 -> 1127 (front) / 1227 (back) -> 1327``:
+
+    * ``1427``: u32 flags (bit 1 = texture projected)
+    * ``1527``: 3x3 row-major f64 matrix (**texture space -> face plane**)
+    * ``1627``: 3D f64 projection direction vector (active when ``flags & 2``)
 
     Returns:
-        ``(front, back)`` — each a 9-tuple of floats, or ``None`` when the
-        face carries no positioned mapping on that side.
+        ``(front_mat, back_mat, front_projected, back_projected, front_proj_vec, back_proj_vec)``
     """
+    if b'\x10\x27' not in dc05_payload:
+        return None, None, False, False, None, None
+
     def _find(seq, tag):
         for t, body in seq:
             if t == tag:
@@ -2397,29 +3077,59 @@ def _extract_uv_transforms(dc05_payload):
 
     dd05 = _find(_tlv_flat(dc05_payload), 'DD05')
     if dd05 is None:
-        return None, None
+        return None, None, False, False, None, None
     b136 = _find(_tlv_flat(dd05), 'B136')
     if b136 is None:
-        return None, None
+        return None, None, False, False, None, None
     b236 = _find(_tlv_flat(b136), 'B236')
     if b236 is None:
-        return None, None
+        return None, None, False, False, None, None
     t1027 = _find(_tlv_flat(b236), '1027')
     if t1027 is None:
-        return None, None
+        return None, None, False, False, None, None
     sides = _tlv_flat(t1027)
-    result = []
+    mats = []
+    projs = []
+    pvecs = []
     for side_tag in ('1127', '1227'):
         side = _find(sides, side_tag)
         mat = None
+        projected = False
+        pvec = None
         if side is not None:
             t1327 = _find(_tlv_flat(side), '1327')
             if t1327 is not None:
-                t1527 = _find(_tlv_flat(t1327), '1527')
+                sub = _tlv_flat(t1327)
+                t1527 = _find(sub, '1527')
                 if t1527 is not None and len(t1527) == 72:
                     mat = struct.unpack('<9d', t1527)
-        result.append(mat)
-    return result[0], result[1]
+                t1427 = _find(sub, '1427')
+                flags = (
+                    struct.unpack_from('<I', t1427, 0)[0]
+                    if t1427 is not None and len(t1427) >= 4
+                    else 0
+                )
+                projected = bool(flags & 2)
+                t1627 = _find(sub, '1627')
+                if projected and t1627 is not None and len(t1627) == 24:
+                    cand = struct.unpack('<3d', t1627)
+                    if cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2] > 1e-18:
+                        pvec = cand
+        mats.append(mat)
+        projs.append(projected)
+        pvecs.append(pvec)
+    return mats[0], mats[1], projs[0], projs[1], pvecs[0], pvecs[1]
+
+
+def _extract_uv_transforms(dc05_payload):
+    """Per-face texture-mapping matrices from a face's DC05 entity-info blob.
+
+    Returns:
+        ``(front, back)`` — each a 9-tuple of floats, or ``None`` when the
+        face carries no positioned mapping on that side.
+    """
+    front, back, _, _, _, _ = _extract_uv_mapping(dc05_payload)
+    return front, back
 
 
 def _node_from_dict(d):
@@ -2467,7 +3177,7 @@ def _drawing_hidden(record_node):
     return bool(flags is not None and flags.payload and (flags.payload[0] & 1))
 
 
-def _extract_geometry_nodes(elements, builder):
+def _extract_geometry_nodes(elements, builder, offset_delta: int = 0):
     vertices, edges, faces = builder.vertices, builder.edges, builder.faces
     edge_flags = builder.edge_flags
     for el in elements:
@@ -2478,11 +3188,13 @@ def _extract_geometry_nodes(elements, builder):
                 v_id, position, _ = el.record
                 vertices[v_id] = position
             elif tag == 'B80B':
-                e_id, flags, v1, v2, curve_id = el.record
+                e_id, flags, v1, v2, curve_id, edge_mat_id = el.record
                 edges[e_id] = (v1, v2)
                 edge_flags[e_id] = flags
                 if curve_id is not None:
                     builder.edge_curves[e_id] = curve_id
+                if edge_mat_id is not None:
+                    builder.used_material_ids.add(edge_mat_id)
             else:
                 f_id, normal, loop, hidden, material_id, back_material_id = el.record
                 # A subtree can be extracted into more than one builder.
@@ -2517,6 +3229,10 @@ def _extract_geometry_nodes(elements, builder):
                 # 26k edges: 0x06 plain, 0x07 hidden, 0x1E soft+smooth)
                 d007 = _direct_child(el.children, 'D007')
                 if d007:
+                    d107 = _direct_child(d007.children, 'D107')
+                    if d107 and d107.payload:
+                        builder.used_material_ids.add(
+                            parse_var_int(d107.payload, 0, len(d107.payload)))
                     d307 = _direct_child(d007.children, 'D307')
                     if d307 is not None and d307.payload:
                         edge_flags[e_id] = d307.payload[0]
@@ -2582,8 +3298,11 @@ def _extract_geometry_nodes(elements, builder):
                             loops.append(co_edges)
                 face_mat_id = None
                 uv_front = uv_back = None
+                uv_proj_front = uv_proj_back = False
+                uv_vec_front = uv_vec_back = None
                 face_hidden = False
                 face_layer_id = None
+                face_attribute_dicts = None
                 d007 = _direct_child(el.children, 'D007')
                 if d007:
                     d107 = _direct_child(d007.children, 'D107')
@@ -2607,7 +3326,21 @@ def _extract_geometry_nodes(elements, builder):
                             d207.payload, 0, len(d207.payload))
                     dc05 = _direct_child(d007.children, 'DC05')
                     if dc05 is not None:
-                        uv_front, uv_back = _extract_uv_transforms(dc05.payload)
+                        (
+                            uv_front,
+                            uv_back,
+                            uv_proj_front,
+                            uv_proj_back,
+                            uv_vec_front,
+                            uv_vec_back,
+                        ) = _extract_uv_mapping(dc05.payload)
+                        # Guard TLV sub-tree parsing on the B436 dictionary-name
+                        # tag bytes so faces with only an entity id or UV
+                        # transform pay no extra parse cost.
+                        if b'\xb4\x36' in dc05.payload:
+                            extracted_dicts = extract_attribute_dictionaries(d007)
+                            if extracted_dicts:
+                                face_attribute_dicts = extracted_dicts
                     # D307 = display flags, same record edges already read
                     # (base 0x06, +0x01 hidden) - faces carry the identical
                     # tag under their own D007 container.
@@ -2622,16 +3355,27 @@ def _extract_geometry_nodes(elements, builder):
                 af0d = _direct_child(el.children, 'AF0D')
                 if af0d and af0d.payload:
                     back_mat_id = parse_var_int(af0d.payload, 0, len(af0d.payload))
-                faces[f_id] = {'loops': loops, 'normal': normal,
-                                       'material_id': face_mat_id,
-                                       'back_material_id': back_mat_id,
-                                       'uv_transform': uv_front,
-                                       'uv_transform_back': uv_back,
-                                       'hidden': face_hidden,
-                                       # See the
-                                       # D207 comment above - matches the
-                                       # legacy walker's face['layer'].
-                                       'layer': face_layer_id}
+                face_record = {'loops': loops, 'normal': normal,
+                               'material_id': face_mat_id,
+                               'back_material_id': back_mat_id,
+                               'uv_transform': uv_front,
+                               'uv_transform_back': uv_back,
+                               'hidden': face_hidden,
+                               # See the
+                               # D207 comment above - matches the
+                               # legacy walker's face['layer'].
+                               'layer': face_layer_id}
+                if uv_proj_front:
+                    face_record['uv_projected'] = True
+                if uv_proj_back:
+                    face_record['uv_projected_back'] = True
+                if uv_vec_front is not None:
+                    face_record['uv_projection'] = uv_vec_front
+                if uv_vec_back is not None:
+                    face_record['uv_projection_back'] = uv_vec_back
+                if face_attribute_dicts:
+                    face_record['attribute_dictionaries'] = face_attribute_dicts
+                faces[f_id] = face_record
 
         elif tag == '6419':
             nodes_to_search = el.children if el.children else [el]
@@ -2697,10 +3441,10 @@ def _extract_geometry_nodes(elements, builder):
 
             dynamic = inst_attribute_dicts.get('dynamic_attributes', {})
             inst_id = _entity_id(el)
-            _detach_tlv_payloads(el.children)
+            _detach_tlv_payloads(el.children, offset_delta)
             builder.instances.append({
                 'persistent_id': inst_pid,
-                'offset': el.offset,
+                'offset': el.offset + offset_delta,
                 'id': inst_id,
                 'ref_guid': guid,
                 'ref_idx': def_idx,
@@ -2753,6 +3497,10 @@ def _extract_geometry_nodes(elements, builder):
                     if layer_node and layer_node.payload
                     else None
                 )
+                mat_node = _find_tag(el.children, 'D107')
+                if mat_node and mat_node.payload:
+                    builder.used_material_ids.add(
+                        parse_var_int(mat_node.payload, 0, len(mat_node.payload)))
                 builder.construction_lines.append({
                     'point': point,
                     'direction': direction,
@@ -2776,6 +3524,10 @@ def _extract_geometry_nodes(elements, builder):
                     if layer_node and layer_node.payload
                     else None
                 )
+                mat_node = _find_tag(el.children, 'D107')
+                if mat_node and mat_node.payload:
+                    builder.used_material_ids.add(
+                        parse_var_int(mat_node.payload, 0, len(mat_node.payload)))
                 builder.construction_points.append({
                     'position': (read_f64(p, 0), read_f64(p, 8), read_f64(p, 16)),
                     'layer_id': cp_layer_id,
@@ -2786,6 +3538,16 @@ def _extract_geometry_nodes(elements, builder):
             plane_node = _find_tag(el.children, '5D44')
             name_node = _find_tag(el.children, '5E44')
             symbol_node = _find_tag(el.children, '5F44')
+            layer_node = _find_tag(el.children, 'D207')
+            sp_layer_id = (
+                parse_var_int(layer_node.payload, 0, len(layer_node.payload))
+                if layer_node and layer_node.payload
+                else None
+            )
+            mat_node = _find_tag(el.children, 'D107')
+            if mat_node and mat_node.payload:
+                builder.used_material_ids.add(
+                    parse_var_int(mat_node.payload, 0, len(mat_node.payload)))
             plane = (
                 [0.0, 0.0, 1.0, 0.0]
                 if plane_node is None or len(plane_node.payload) != 32
@@ -2798,7 +3560,16 @@ def _extract_geometry_nodes(elements, builder):
                 'label': symbol_node.payload.decode('utf-8', errors='replace')
                          if symbol_node is not None else '',
                 'hidden': _drawing_hidden(el),
+                'layer_id': sp_layer_id,
+                'id': _entity_id(el),
             })
+
+        elif tag == '9413':
+            # The active section plane of these entities: the var-int entity
+            # id of one 5C44 plane (the writer's T_ACTIVE_SECTION).
+            if el.payload and len(el.payload) <= 8:
+                builder.active_section_plane_id = parse_var_int(
+                    el.payload, 0, len(el.payload))
 
         elif tag == '2C4C':
             # A Curve (384A: its entity id and edge count) and, when the curve
@@ -2818,7 +3589,7 @@ def _extract_geometry_nodes(elements, builder):
                         'start_angle': v[14], 'end_angle': v[15]}
 
         elif el.children:
-            _extract_geometry_nodes(el.children, builder)
+            _extract_geometry_nodes(el.children, builder, offset_delta)
 
 
 # ── Transforms ───────────────────────────────────────────────────────────
@@ -3092,7 +3863,36 @@ def _validate_zip_entry_size(zf: "zipfile.ZipFile", name: str) -> None:
 # version, save path, and thumbnail references, none of which any parser
 # currently surfaces either.
 _META_WRAPPER_TAG = b'\x64\x00'
+_META_MODEL_NAME_TAG = b'\x6A\x00'
+_META_MODEL_DESC_TAG = b'\x6B\x00'
 _META_UNITS_TAG = b'\x6D\x00'
+
+
+def _read_meta_name_desc(meta_bytes: bytes) -> tuple[Optional[str], Optional[str]]:
+    """Extract ``(model_name, model_description)`` from ``meta/meta.dat`` when present."""
+    start, end = 0, len(meta_bytes)
+    for _ in range(_MAX_TLV_DEPTH + 1):
+        pos = start
+        inner = None
+        m_name: Optional[str] = None
+        m_desc: Optional[str] = None
+        while pos + 6 <= end:
+            tag = meta_bytes[pos:pos + 2]
+            size = struct.unpack_from('<I', meta_bytes, pos + 2)[0]
+            if pos + 6 + size > end:
+                break
+            if tag == _META_WRAPPER_TAG:
+                inner = (pos + 6, pos + 6 + size)
+                break
+            if tag == _META_MODEL_NAME_TAG:
+                m_name = meta_bytes[pos + 6:pos + 6 + size].decode('utf-8', errors='replace')
+            elif tag == _META_MODEL_DESC_TAG:
+                m_desc = meta_bytes[pos + 6:pos + 6 + size].decode('utf-8', errors='replace')
+            pos += 6 + size
+        if inner is None:
+            return m_name, m_desc
+        start, end = inner
+    return None, None
 
 
 def _read_meta_units(meta_bytes: bytes):
@@ -3127,12 +3927,134 @@ def _read_meta_units(meta_bytes: bytes):
 
 # ── Texture extraction ───────────────────────────────────────────────────
 
+def _decode_material_xml_attr_value(el, depth: int = 0):
+    """Decode one ``<n0:Attribute>`` or ``<value>`` element from ``material.xml``."""
+    if depth > 64:
+        return None
+    vtype = (el.get('type') or '').strip()
+    if vtype == '0':
+        return None
+    if vtype == '11':
+        return [_decode_material_xml_attr_value(ch, depth + 1) for ch in el]
+    if vtype in ('17', '18'):
+        for ch in el:
+            local = ch.tag.rsplit('}', 1)[-1]
+            if local in ('point', 'vector'):
+                try:
+                    return (
+                        float(ch.get('x', '0')),
+                        float(ch.get('y', '0')),
+                        float(ch.get('z', '0')),
+                    )
+                except ValueError:
+                    return None
+        return None
+    txt = el.text or ''
+    if vtype == '10' or not vtype:
+        return txt
+    if vtype == '7':
+        return txt.strip().lower() not in ('0', 'false', '')
+    if vtype in ('2', '3', '4', '9'):
+        try:
+            return int(txt.strip())
+        except ValueError:
+            return None
+    if vtype in ('5', '6', '12'):
+        try:
+            return float(txt.strip())
+        except ValueError:
+            return None
+    if vtype == '8':
+        try:
+            packed = int(txt.strip()) & 0xFFFFFFFF
+            return (
+                packed & 0xFF,
+                (packed >> 8) & 0xFF,
+                (packed >> 16) & 0xFF,
+                (packed >> 24) & 0xFF,
+            )
+        except ValueError:
+            return None
+    return txt
+
+
+def _parse_material_xml_attribute_dictionaries(mat_elem) -> Dict[str, Dict[str, Any]]:
+    """Extract ``<n0:AttributeDictionaries>`` attached to a VFF ``<mat:material>``."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for ch in mat_elem:
+        if ch.tag.rsplit('}', 1)[-1] != 'AttributeDictionaries':
+            continue
+        for ad in ch:
+            if ad.tag.rsplit('}', 1)[-1] != 'AttributeDictionary':
+                continue
+            dname = ad.get('name')
+            if dname is None:
+                continue
+            entries: Dict[str, Any] = {}
+            for attr_el in ad:
+                if attr_el.tag.rsplit('}', 1)[-1] != 'Attribute':
+                    continue
+                akey = attr_el.get('key')
+                if akey is None:
+                    continue
+                entries[akey] = _decode_material_xml_attr_value(attr_el, 0)
+            out[dname] = entries
+    return out
+
+
+def _strip_leading_rel_prefix(path_str: str) -> str:
+    """Normalise backslashes and strip leading ``./`` or ``/`` prefixes without
+    consuming the leading dot of a dot-prefixed basename such as ``.png``."""
+    s = path_str.replace('\\', '/').strip()
+    while True:
+        if s.startswith('./'):
+            s = s[2:]
+        elif s.startswith('/'):
+            s = s[1:]
+        else:
+            break
+    return s
+
+
+def _zip_entry_utf8(zf, raw_name: str) -> str:
+    """Return the UTF-8 archive path for *raw_name*, recovering UTF-8 bytes
+    that ``zipfile.ZipFile`` decoded as CP437 when ZIP General Purpose Bit 11
+    (``0x800``) was left unset by the writer."""
+    try:
+        zi = zf.getinfo(raw_name)
+    except KeyError:
+        return raw_name
+    if zi.flag_bits & 0x800:
+        return raw_name
+    try:
+        return raw_name.encode('cp437').decode('utf-8')
+    except UnicodeError:
+        return raw_name
+
+
+def _container_own_layer_id(children):
+    """Return the container's own D007/D207 layer id on 7C15 or F601, if set."""
+    c8813 = _direct_child(children, '8813')
+    if c8813 is None:
+        return None
+    d007 = _direct_child(c8813.children, 'D007')
+    if d007 is None:
+        return None
+    d207 = _direct_child(d007.children, 'D207')
+    if d207 is not None and d207.payload:
+        return parse_var_int(d207.payload, 0, len(d207.payload))
+    return None
+
+
 def _extract_texture(zf, xml_name, mat_elem, ns):
     """Extract a material's texture from its ``<mat:texture>`` block.
 
-    SketchUp stores the texture image next to the ``material.xml`` inside the
-    ZIP (``materials/<folder>/<image>``), and the real-world tile size in the
-    ``xScale`` / ``yScale`` attributes (inches).
+    Lookup order:
+      1. The entry named by ``textureFilename`` inside the material's folder.
+      2. ``<mat:images><mat:image path="...">`` (with or without leading ``./``,
+         in the same folder or another material's folder).
+      3. Folder fallback: the first non-XML sibling in ``materials/<folder>/``,
+         excluding ``thumbnail.*`` and any map listed by ``<mat:pbrMR>``.
 
     Args:
         zf: The open ZIP file.
@@ -3159,40 +4081,125 @@ def _extract_texture(zf, xml_name, mat_elem, ns):
     except ValueError:
         y_scale = 0.0
 
-    folder = xml_name.rsplit('/', 1)[0]
+    avg_color = None
+    avg_color_raw = (tex_elem.get('avgColor') or '').strip()
+    if avg_color_raw.isdigit():
+        packed_avg = int(avg_color_raw)
+        if 0 <= packed_avg <= 0xFFFFFFFF:
+            avg_color = (
+                packed_avg & 0xFF,
+                (packed_avg >> 8) & 0xFF,
+                (packed_avg >> 16) & 0xFF,
+                (packed_avg >> 24) & 0xFF,
+            )
+
+    folder = xml_name.rsplit('/', 1)[0] if '/' in xml_name else ''
+    xml_name_utf8 = _zip_entry_utf8(zf, xml_name)
+    folder_utf8 = xml_name_utf8.rsplit('/', 1)[0] if '/' in xml_name_utf8 else ''
     data = None
-    candidate = folder + '/' + filename if filename else None
     names = zf.namelist()
-    if candidate and candidate in names:
-        _validate_zip_entry_size(zf, candidate)
-        data = zf.read(candidate)
-    else:
-        # Image name may differ from textureFilename (observed: e.g.
-        # "Saftey" vs "Safety") — take the folder's non-XML sibling.
-        for entry in names:
-            if (entry.startswith(folder + '/') and entry != xml_name
-                    and not entry.lower().endswith('.xml')):
-                _validate_zip_entry_size(zf, entry)
-                data = zf.read(entry)
-                if not filename:
-                    filename = entry.rsplit('/', 1)[-1]
+    names_set = set(names)
+    utf8_to_raw = None
+
+    def _find_entry(cand: str):
+        nonlocal utf8_to_raw
+        if not cand:
+            return None
+        if cand in names_set:
+            return cand
+        if utf8_to_raw is None:
+            utf8_to_raw = {}
+            for zi in zf.infolist():
+                if not (zi.flag_bits & 0x800):
+                    try:
+                        utf8_to_raw[zi.filename.encode('cp437').decode('utf-8')] = zi.filename
+                    except UnicodeError:
+                        pass
+        return utf8_to_raw.get(cand)
+
+    # 1. Image named by textureFilename.
+    matched_entry = None
+    if filename:
+        fn_clean = _strip_leading_rel_prefix(filename)
+        for cand in (
+            (folder + '/' + filename) if folder else filename,
+            (folder + '/' + fn_clean) if (folder and fn_clean) else fn_clean,
+            (folder_utf8 + '/' + fn_clean) if (folder_utf8 and folder_utf8 != folder and fn_clean) else '',
+            fn_clean,
+        ):
+            real_entry = _find_entry(cand)
+            if real_entry:
+                _validate_zip_entry_size(zf, real_entry)
+                data = zf.read(real_entry)
+                matched_entry = real_entry
                 break
+
+    # 2. <mat:images><mat:image path="..."> (same folder or another material's folder).
     if data is None:
-        # Colourized copies ("[Name]1", type="2") keep no image of their
-        # own — their <mat:image path> points into the SOURCE material's
-        # folder ("materials/<other>/<image>"), sometimes prefixed "./".
-        img_elem = tex_elem.find('mat:images/mat:image', ns)
-        img_path = (img_elem.get('path', '') or '') if img_elem is not None else ''
-        img_path = img_path.lstrip('./')
-        for cand in (img_path, folder + '/' + img_path):
-            if cand and cand in names:
-                _validate_zip_entry_size(zf, cand)
-                data = zf.read(cand)
-                if not filename:
-                    filename = cand.rsplit('/', 1)[-1]
-                break
-    return {'filename': filename, 'x_scale': x_scale, 'y_scale': y_scale,
-            'data': data}
+        images_elem = tex_elem.find('mat:images', ns)
+        if images_elem is not None:
+            for img_elem in images_elem.findall('mat:image', ns):
+                img_path = _strip_leading_rel_prefix(img_elem.get('path', '') or '')
+                if not img_path:
+                    continue
+                for cand in (
+                    (folder + '/' + img_path) if folder else img_path,
+                    (folder_utf8 + '/' + img_path) if (folder_utf8 and folder_utf8 != folder) else '',
+                    img_path,
+                ):
+                    real_entry = _find_entry(cand)
+                    if real_entry:
+                        _validate_zip_entry_size(zf, real_entry)
+                        data = zf.read(real_entry)
+                        matched_entry = real_entry
+                        if not filename:
+                            filename = _zip_entry_utf8(zf, real_entry).rsplit('/', 1)[-1]
+                        break
+                if data is not None:
+                    break
+
+    # 3. Folder fallback — never pick a file listed by <mat:pbrMR> or thumbnail.*.
+    if data is None:
+        excluded = set()
+        pbr_elem = mat_elem.find('mat:pbrMR', ns)
+        if pbr_elem is not None:
+            for sub in pbr_elem.iter():
+                if sub is pbr_elem:
+                    continue
+                for attr_name in ('path', 'file_name'):
+                    rel = _strip_leading_rel_prefix(sub.get(attr_name, '') or '')
+                    if rel:
+                        excluded.add(rel)
+                        if folder:
+                            excluded.add(folder + '/' + rel)
+                        if folder_utf8 and folder_utf8 != folder:
+                            excluded.add(folder_utf8 + '/' + rel)
+
+        prefix = (folder + '/') if folder else ''
+        for entry in names:
+            if not entry.startswith(prefix) or entry == xml_name or entry.endswith('/'):
+                continue
+            entry_u8 = _zip_entry_utf8(zf, entry)
+            base = entry.rsplit('/', 1)[-1]
+            base_u8 = entry_u8.rsplit('/', 1)[-1]
+            base_low = base_u8.lower()
+            if base_low.endswith('.xml') or base_low == 'thumbnail' or base_low.startswith('thumbnail.'):
+                continue
+            if entry in excluded or base in excluded or entry_u8 in excluded or base_u8 in excluded:
+                continue
+            _validate_zip_entry_size(zf, entry)
+            data = zf.read(entry)
+            matched_entry = entry
+            if not filename:
+                filename = base_u8
+            break
+    res = {'filename': filename, 'x_scale': x_scale, 'y_scale': y_scale,
+           'data': data}
+    if matched_entry is not None:
+        res['zip_entry'] = matched_entry
+    if avg_color is not None:
+        res['avg_color'] = avg_color
+    return res
 
 
 # ── Full parse pipeline ──────────────────────────────────────────────────
@@ -3249,9 +4256,7 @@ def full_parse(skp_path: str) -> Dict[str, Any]:
             "No ZIP container found", stage="zip_extract")
 
     try:
-        (layer_colors, layer_hidden, materials, materials_by_folder,
-         raw_material_entries, thumbnail_data, units, styles,
-         model_dat) = _read_vff_zip(skp_path)
+        zf_ctx = zipfile.ZipFile(skp_path, 'r')
     except (SkpParseError, FileNotFoundError, PermissionError, IsADirectoryError,
             RecursionError, MemoryError):
         raise
@@ -3259,228 +4264,447 @@ def full_parse(skp_path: str) -> Dict[str, Any]:
         raise SkpParseError(
             f"Invalid or damaged ZIP container: {e}", stage="zip_extract"
         ) from e
-    logger.debug("Read model.dat: %d bytes", len(model_dat))
 
-    compact_geometry = len(model_dat) >= _COMPACT_MODEL_BYTES
-
-    # 3. Walk the TLV tree one top-level record at a time (instead of
-    # building the whole file's tree at once) so peak memory is bounded by
-    # the single largest definition/layer-manager/material-manager/root
-    # block, not by the file's total node count. Real production files can
-    # have 100k+ separate component definitions; materializing all of them
-    # simultaneously is what actually exhausts memory on large files - not
-    # the (comparatively modest, ~1x) cost of decompressing model.dat
-    # itself. See iter_top_level_lazy() for the mechanics.
-
-    layer_id_to_name = {}
-    layer_styles = {}
-    line_styles = {}
-    layer_folder_to_name = {}
-    material_id_to_name = {}
-    defs_dict = {}
-    root_builder = _GeometryBuilder()
-    model_attribute_dicts = {}
-    vertex_positions = {}
-    page_node = None
-
-    def entity_key(payload):
-        # DC05 payload -> persistent id: either a DE05 var-int wrapper or the
-        # bare var-int itself.
-        if payload.startswith(bytes([0xDE, 0x05])):
-            de05_len = read_u32(payload, 2)
-            return parse_var_int(payload, 6, de05_len)
-        return parse_var_int(payload, 0, len(payload))
-
-    def collect_line_styles_buf(payload):
-        for rtag, rbody in _tlv_flat(payload):
-            if rtag == '7640':
-                ls_id = 0
-                ls_name = ''
-                for ctag, cbody in _tlv_flat(rbody):
-                    if ctag == 'DC05' and cbody:
-                        ls_id = entity_key(cbody)
-                    elif ctag == '7740':
-                        ls_name = cbody.decode('utf-8', errors='replace')
-                if ls_id and ls_name:
-                    line_styles[ls_id] = ls_name
-            elif rbody:
-                collect_line_styles_buf(rbody)
-
-    def walk(nodes):
-        """One pre-order pass over a top-level record's subtree, doing the
-        work that used to take separate full traversals: layers (993A),
-        line styles (0802), materials (C832), component definitions (7C15),
-        vertex positions (C409), and the first scenes node (0702)."""
-        nonlocal page_node
-        for el in nodes:
-            tag = el.tag
-            children = () if isinstance(el, _GeometryRecordNode) else el.children
-
-            if tag == '993A':
-                # Layer ID -> name
-                for child in children:
-                    if child.tag == '8C3C':
-                        kids = child.children
-                        dc05 = _find_tag(kids, 'DC05')
-                        name_node = _find_tag(kids, '8D3C')
-                        if dc05 and name_node:
-                            l_id = entity_key(dc05.payload)
-                            l_name = name_node.payload.decode('utf-8', errors='replace')
-                            layer_id_to_name[l_id] = l_name
-                            mat_wrap = _find_tag(kids, '8F3C')
-                            if mat_wrap and len(mat_wrap.payload) >= 6:
-                                pl = mat_wrap.payload
-                                pos = 0
-                                while pos <= len(pl) - 6:
-                                    sub_size = read_u32(pl, pos + 2)
-                                    if pos + 6 + sub_size > len(pl):
-                                        break
-                                    if pl[pos] == 0xC8 and pl[pos + 1] == 0x32:
-                                        ip = pos + 6
-                                        iend = pos + 6 + sub_size
-                                        while ip <= iend - 6:
-                                            i_size = read_u32(pl, ip + 2)
-                                            if ip + 6 + i_size > iend:
-                                                break
-                                            if pl[ip] == 0xCC and pl[ip + 1] == 0x32:
-                                                folder = pl[ip + 6:ip + 6 + i_size].decode('utf-8', errors='replace')
-                                                layer_folder_to_name[folder] = l_name
-                                            ip += 6 + i_size
-                                    pos += 6 + sub_size
-                            # 8E3C: a single byte, 1 = hidden / 0 = visible -
-                            # confirmed byte-for-byte against a real
-                            # production file's own Tags panel (openskp
-                            # FrameSmart pipeline report, 2026-09-08): every
-                            # layer showing a hollow (hidden) eye icon had
-                            # 8E3C=01, every visible one had 8E3C=00. This is
-                            # the VFF-format counterpart of the legacy
-                            # format's already-known layer-hidden flag.
-                            hidden_node = _find_tag(kids, '8E3C')
-                            if hidden_node and hidden_node.payload:
-                                layer_hidden[l_name] = hidden_node.payload[0] == 1
-                            style_node = _find_tag(kids, '913C')
-                            if style_node and style_node.payload:
-                                sid = entity_key(style_node.payload)
-                                if sid:
-                                    layer_styles[l_name] = sid
-
-            elif tag == '0802':
-                if el.payload:
-                    collect_line_styles_buf(el.payload)
-
-            elif tag == 'C832':
-                # Material ID -> name
-                dc05 = _find_tag(children, 'DC05')
-                name_node = _find_tag(children, 'CC32')
-                if dc05 and name_node:
-                    m_id = entity_key(dc05.payload)
-                    material_id_to_name[m_id] = name_node.payload.decode('utf-8', errors='replace')
-
-            elif tag == '7C15':
-                # Component definitions
-                guid = None
-                name = None
-                faces_camera = False
-                shadows_face_sun = False
-                is_image = False
-                is_group = False
-                for child in children:
-                    ctag = child.tag
-                    if ctag == '7D15' and len(child.payload) == 16:
-                        guid = guid_from_windows_bytes(child.payload)
-                    elif ctag == '7E15':
-                        name = child.payload.decode('utf-8', errors='replace')
-                    elif ctag == '581B':
-                        # Component behavior flags: sub-TLV 5D1B == 1 marks
-                        # "always faces camera" (2D people/tree cut-outs);
-                        # its companion 5E1B is "shadows face sun".
-                        pos = 0
-                        pl = child.payload
-                        while pos <= len(pl) - 6:
-                            sub_tag = pl[pos:pos+2].hex().upper()
-                            sub_size = read_u32(pl, pos+2)
-                            if pos + 6 + sub_size > len(pl):
-                                break
-                            if sub_tag == '5D1B' and sub_size >= 1:
-                                faces_camera = parse_var_int(
-                                    pl, pos+6, sub_size) == 1
-                            elif sub_tag == '5E1B' and sub_size >= 1:
-                                shadows_face_sun = parse_var_int(
-                                    pl, pos+6, sub_size) == 1
-                            pos += 6 + sub_size
-                    elif ctag == '8315' and child.payload:
-                        # Definition kind: 0 for a component, 1 for a
-                        # group (SketchUp's own API reports the same
-                        # split), 2 for the quad definition backing an
-                        # Image entity.
-                        kind = parse_var_int(child.payload, 0, len(child.payload))
-                        is_image = kind == 2
-                        is_group = kind == 1
-                ent_id = _entity_id(el)
-                builder = _GeometryBuilder()
-                _extract_geometry_nodes(children, builder)
-                if compact_geometry:
-                    builder._compact_geometry()
-                defs_dict[ent_id] = {'guid': guid, 'name': name,
-                                     'always_faces_camera': faces_camera,
-                                     'shadows_face_sun': shadows_face_sun,
-                                     'is_image': is_image, 'is_group': is_group,
-                                     'attribute_dictionaries':
-                                         entity_attribute_dictionaries(children),
-                                     'builder': builder}
-
-            elif tag == 'C409':
-                # Vertex persistent id (hex) -> (x, y, z) inches, for
-                # dimensions: C409's DC05 holds the id, C509 the 3 x f64
-                # position. Ids are unique file-wide, so one flat map
-                # resolves a connection point whichever context holds it.
-                if isinstance(el, _GeometryRecordNode):
-                    _, position, key = el.record
-                    vertex_positions[key] = position
-                else:
-                    dc05 = _find_tag(children, 'DC05')
-                    c509 = _find_tag(children, 'C509')
-                    if dc05 and c509 and len(c509.payload) == 24:
-                        p = dc05.payload
-                        if p[:2] == b'\xde\x05':
-                            idlen = read_u32(p, 2)
-                            idb = p[6:6 + idlen]
-                        else:
-                            idb = p
-                        vertex_positions[idb.hex()] = struct.unpack('<3d', c509.payload)
-
-            elif tag == '0702':
-                if page_node is None:
-                    page_node = el
-
-            if children:
-                walk(children)
-
-    for index, total, el in iter_top_level_lazy(
-            model_dat, 0, len(model_dat), CONTAINER_TAGS, _geometry=True):
+    with zf_ctx as zf:
         try:
-            walk([el])
-            if el.tag == 'F601':
-                _extract_geometry_nodes(el.children, root_builder)
-                model_attribute_dicts = entity_attribute_dictionaries(el.children)
-        except (SkpParseError, RecursionError, MemoryError):
+            (layer_colors, layer_hidden, materials, materials_by_folder,
+             raw_material_entries, thumbnail_data, units, styles,
+             model_dat_size, meta_name, meta_desc) = _read_vff_zip_meta(zf)
+        except (SkpParseError, FileNotFoundError, PermissionError, IsADirectoryError,
+                RecursionError, MemoryError):
             raise
         except Exception as e:
             raise SkpParseError(
-                f"Failed while processing top-level record: {e}",
-                stage="tlv_walk", record_index=index, total_records=total,
-                tag=el['tag'],
+                f"Invalid or damaged ZIP container: {e}", stage="zip_extract"
             ) from e
-        if index % _PROGRESS_INTERVAL == 0 or index == total - 1:
-            logger.debug("Processed %d/%d top-level records", index + 1, total)
-        # Drop the consumer's reference as well as the generator's. Otherwise
-        # the for-loop retains this tree until the next one has been decoded.
-        del el
+        logger.debug("Streaming model.dat: %d bytes", model_dat_size)
+
+        compact_geometry = model_dat_size >= _COMPACT_MODEL_BYTES
+
+        def _run_model_walk(stream_mode: bool, model_buf=None):
+            nonlocal layer_colors, layer_hidden
+            layer_id_to_name = {}
+            layer_styles = {}
+            line_styles = {}
+            layer_folder_to_name = {}
+            material_id_to_name = {}
+            image_material_folders = set()
+            defs_dict = {}
+            root_builder = _GeometryBuilder()
+            model_attribute_dicts = {}
+            vertex_positions = {}
+            page_node = None
+            camera = None
+            current_style = {'folder': '', 'working_copy': '', 'modified': False,
+                             'listed': [], 'current_id': None}
+            vff_def_sizes = {}
+            vff_root_bytes = 0
+            model_props_0902 = {}
+            pending_annotations: List[tuple] = []
+            face_colors = None
+            color_by_tag = False
+            last_def_id = None
+
+            def parse_current_style(catalog: bytes):
+                def _field(entry: bytes, wanted: str):
+                    for t, v in _tlv_flat(entry):
+                        if t == wanted:
+                            return v
+                    return None
+
+                listed = []
+                current_id = None
+                out = {'folder': '', 'working_copy': '', 'modified': False,
+                       'listed': [], 'current_id': None}
+                for ctag, cval in _tlv_flat(catalog):
+                    if ctag == '7969':
+                        for etag, entry in _tlv_flat(cval):
+                            if etag != '6C6B':
+                                continue
+                            nm = _field(entry, '6F6B')
+                            ids = _field(entry, 'DC05')
+                            eid = _field(ids, 'DE05') if ids is not None else None
+                            if nm is not None and eid is not None:
+                                listed.append((eid, nm.decode('utf-8', errors='replace')))
+                    elif ctag == '7A69':
+                        current_id = cval
+                    elif ctag == '7C69':
+                        out['modified'] = bool(cval and cval[0] != 0)
+                    elif ctag == '7B69':
+                        for etag, entry in _tlv_flat(cval):
+                            if etag == '6C6B':
+                                nm = _field(entry, '6F6B')
+                                if nm is not None:
+                                    out['working_copy'] = nm.decode('utf-8', errors='replace')
+                out['listed'] = listed
+                out['current_id'] = current_id
+                if current_id is not None:
+                    for eid, folder_name in listed:
+                        if eid == current_id:
+                            out['folder'] = folder_name
+                return out
+
+            def entity_key(payload):
+                if payload.startswith(bytes([0xDE, 0x05])):
+                    de05_len = read_u32(payload, 2)
+                    return parse_var_int(payload, 6, de05_len)
+                return parse_var_int(payload, 0, len(payload))
+
+            def collect_line_styles_buf(payload):
+                for rtag, rbody in _tlv_flat(payload):
+                    if rtag == '7640':
+                        ls_id = 0
+                        ls_name = ''
+                        for ctag, cbody in _tlv_flat(rbody):
+                            if ctag == 'DC05' and cbody:
+                                ls_id = entity_key(cbody)
+                            elif ctag == '7740':
+                                ls_name = cbody.decode('utf-8', errors='replace')
+                        if ls_id and ls_name:
+                            line_styles[ls_id] = ls_name
+                    elif rbody:
+                        collect_line_styles_buf(rbody)
+
+            def walk(nodes, offset_delta: int = 0):
+                nonlocal page_node, last_def_id
+                for el in nodes:
+                    tag = el.tag
+                    children = () if isinstance(el, _GeometryRecordNode) else el.children
+
+                    if tag == '993A':
+                        for child in children:
+                            if child.tag == '8C3C':
+                                kids = child.children
+                                dc05 = _find_tag(kids, 'DC05')
+                                name_node = _find_tag(kids, '8D3C')
+                                if dc05 and name_node:
+                                    l_id = entity_key(dc05.payload)
+                                    l_name = name_node.payload.decode('utf-8', errors='replace')
+                                    layer_id_to_name[l_id] = l_name
+                                    mat_wrap = _find_tag(kids, '8F3C')
+                                    if mat_wrap and len(mat_wrap.payload) >= 6:
+                                        pl = mat_wrap.payload
+                                        pos = 0
+                                        while pos <= len(pl) - 6:
+                                            sub_size = read_u32(pl, pos + 2)
+                                            if pos + 6 + sub_size > len(pl):
+                                                break
+                                            if pl[pos] == 0xC8 and pl[pos + 1] == 0x32:
+                                                ip = pos + 6
+                                                iend = pos + 6 + sub_size
+                                                while ip <= iend - 6:
+                                                    i_size = read_u32(pl, ip + 2)
+                                                    if ip + 6 + i_size > iend:
+                                                        break
+                                                    if pl[ip] == 0xCC and pl[ip + 1] == 0x32:
+                                                        folder = pl[ip + 6:ip + 6 + i_size].decode('utf-8', errors='replace')
+                                                        layer_folder_to_name[folder] = l_name
+                                                    ip += 6 + i_size
+                                            pos += 6 + sub_size
+                                    hidden_node = _find_tag(kids, '8E3C')
+                                    if hidden_node and hidden_node.payload:
+                                        layer_hidden[l_name] = hidden_node.payload[0] == 1
+                                    style_node = _find_tag(kids, '913C')
+                                    if style_node and style_node.payload:
+                                        sid = entity_key(style_node.payload)
+                                        if sid:
+                                            layer_styles[l_name] = sid
+
+                    elif tag == '0802':
+                        if el.payload:
+                            collect_line_styles_buf(el.payload)
+
+                    elif tag == 'C832':
+                        dc05 = _find_tag(children, 'DC05')
+                        name_node = _find_tag(children, 'CC32')
+                        if dc05 and name_node:
+                            m_id = entity_key(dc05.payload)
+                            m_folder = name_node.payload.decode('utf-8', errors='replace')
+                            material_id_to_name[m_id] = m_folder
+                            ca32 = _direct_child(children, 'CA32')
+                            if ca32 is not None and ca32.payload and ca32.payload[0] == 1:
+                                image_material_folders.add(m_folder)
+
+                    elif tag == '7C15':
+                        guid = None
+                        name = None
+                        desc = ''
+                        faces_camera = False
+                        shadows_face_sun = False
+                        is_image = False
+                        is_group = False
+                        thumb_path: Optional[str] = None
+                        for child in children:
+                            ctag = child.tag
+                            if ctag == '7D15' and len(child.payload) == 16:
+                                guid = guid_from_windows_bytes(child.payload)
+                            elif ctag == '7E15':
+                                name = child.payload.decode('utf-8', errors='replace')
+                            elif ctag == '7F15':
+                                desc = child.payload.decode('utf-8', errors='replace')
+                            elif ctag == '8515' and child.payload:
+                                for t1, v1 in _tlv_flat(child.payload):
+                                    if t1 == '1C25':
+                                        for t2, v2 in _tlv_flat(v1):
+                                            if t2 == '1E25':
+                                                for t3, v3 in _tlv_flat(v2):
+                                                    if t3 == '2A23' and v3:
+                                                        thumb_path = v3.decode('utf-8', errors='replace')
+                            elif ctag == '581B':
+                                pos = 0
+                                pl = child.payload
+                                while pos <= len(pl) - 6:
+                                    sub_tag = pl[pos:pos+2].hex().upper()
+                                    sub_size = read_u32(pl, pos+2)
+                                    if pos + 6 + sub_size > len(pl):
+                                        break
+                                    if sub_tag == '5D1B' and sub_size >= 1:
+                                        faces_camera = parse_var_int(
+                                            pl, pos+6, sub_size) == 1
+                                    elif sub_tag == '5E1B' and sub_size >= 1:
+                                        shadows_face_sun = parse_var_int(
+                                            pl, pos+6, sub_size) == 1
+                                    pos += 6 + sub_size
+                            elif ctag == '8315' and child.payload:
+                                kind = parse_var_int(child.payload, 0, len(child.payload))
+                                is_image = kind == 2
+                                is_group = kind == 1
+                        ent_id = _entity_id(el)
+                        last_def_id = ent_id
+                        vff_def_sizes[ent_id] = (6 + el.size, thumb_path)
+                        builder = _GeometryBuilder()
+                        builder.owner_layer_id = _container_own_layer_id(children)
+                        _extract_geometry_nodes(children, builder, offset_delta)
+                        if compact_geometry:
+                            builder._compact_geometry()
+                        defs_dict[ent_id] = {'guid': guid, 'name': name,
+                                             'description': desc,
+                                             'always_faces_camera': faces_camera,
+                                             'shadows_face_sun': shadows_face_sun,
+                                             'is_image': is_image, 'is_group': is_group,
+                                             'attribute_dictionaries':
+                                                 entity_attribute_dictionaries(children),
+                                             'builder': builder}
+
+                    elif tag == 'C409':
+                        if isinstance(el, _GeometryRecordNode):
+                            _, position, key = el.record
+                            vertex_positions[key] = position
+                        else:
+                            dc05 = _find_tag(children, 'DC05')
+                            c509 = _find_tag(children, 'C509')
+                            if dc05 and c509 and len(c509.payload) == 24:
+                                p = dc05.payload
+                                if p[:2] == b'\xde\x05':
+                                    idlen = read_u32(p, 2)
+                                    idb = p[6:6 + idlen]
+                                else:
+                                    idb = p
+                                vertex_positions[idb.hex()] = struct.unpack('<3d', c509.payload)
+
+                    elif tag == '0702':
+                        if page_node is None:
+                            page_node = el
+
+                    if children:
+                        walk(children, offset_delta)
+
+            def _process_top_node(el, index: int, total: Optional[int], offset_delta: int = 0) -> None:
+                nonlocal camera, current_style, vff_root_bytes, model_attribute_dicts
+                try:
+                    walk([el], offset_delta)
+                    if el.tag == 'FA01':
+                        for ftag, fbody in _tlv_flat(el.payload):
+                            if ftag == 'BC34':
+                                camera = _view_camera(fbody)
+                    elif el.tag == '0602':
+                        for ftag, fbody in _tlv_flat(el.payload):
+                            if ftag == '7869':
+                                current_style = parse_current_style(fbody)
+                    elif el.tag == '0902' and el.payload and (meta_name is None or meta_desc is None):
+                        try:
+                            for n_top in parse_tlv_recursive(el.payload, 0, len(el.payload), _PROP_CONTAINER_TAGS):
+                                for n_b2 in n_top.children:
+                                    for idx_b, n_b3 in enumerate(n_b2.children):
+                                        if n_b3.tag == 'B436' and n_b3.payload == b'ModelProperties' and idx_b + 1 < len(n_b2.children):
+                                            cur_k = None
+                                            for ne in n_b2.children[idx_b + 1].children:
+                                                if ne.tag == 'B636':
+                                                    cur_k = ne.payload.decode('utf-8', errors='replace')
+                                                elif ne.tag == 'A438' and cur_k is not None:
+                                                    model_props_0902[cur_k] = _decode_vff_attr_value(ne)
+                                                    cur_k = None
+                        except Exception:
+                            pass
+                    elif el.tag == 'F601':
+                        vff_root_bytes = 6 + el.size
+                        root_builder.owner_layer_id = _container_own_layer_id(el.children)
+                        _extract_geometry_nodes(el.children, root_builder, offset_delta)
+                        model_attribute_dicts = entity_attribute_dictionaries(el.children)
+                except (SkpParseError, RecursionError, MemoryError):
+                    raise
+                except Exception as e:
+                    raise SkpParseError(
+                        f"Failed while processing top-level record: {e}",
+                        stage="tlv_walk", record_index=index, total_records=total,
+                        tag=el['tag'],
+                    ) from e
+
+            if stream_mode:
+                index = 0
+                try:
+                    for tag_hex, abs_off, rec_bytes in _iter_vff_model_dat_records(zf, model_dat_size):
+                        last_def_id = None
+                        try:
+                            nodes = _parse_tlv_geometry(rec_bytes, 0, len(rec_bytes), CONTAINER_TAGS)
+                        except SkpParseError as e:
+                            if abs_off and e.offset is not None:
+                                e.offset += abs_off
+                            raise
+                        except (RecursionError, MemoryError):
+                            raise
+                        except Exception as e:
+                            raise SkpParseError(
+                                f"Failed while parsing top-level record: {e}",
+                                stage="tlv_walk", record_index=index,
+                                tag=tag_hex, offset=abs_off,
+                            ) from e
+                        if nodes:
+                            el = nodes[0]
+                            del nodes
+                            _process_top_node(el, index, None, abs_off)
+                            if tag_hex == '7C15':
+                                _collect_vff_annotation_records(rec_bytes, last_def_id, pending_annotations)
+                            else:
+                                _collect_vff_annotation_records(rec_bytes, None, pending_annotations)
+                                if face_colors is None:
+                                    face_colors = _model_face_colors(rec_bytes)
+                                if tag_hex == 'FB01' and not color_by_tag:
+                                    color_by_tag = _model_color_by_tag(rec_bytes)
+                            del el
+                        del rec_bytes
+                        if index % _PROGRESS_INTERVAL == 0:
+                            logger.debug("Processed %d top-level records", index + 1)
+                        index += 1
+                except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+                    raise SkpParseError(
+                        f"Invalid or damaged ZIP container: {e}", stage="zip_extract"
+                    ) from e
+            else:
+                for index, total, el in iter_top_level_lazy(
+                        model_buf, 0, len(model_buf), CONTAINER_TAGS, _geometry=True):
+                    _process_top_node(el, index, total)
+                    if index % _PROGRESS_INTERVAL == 0 or index == total - 1:
+                        logger.debug("Processed %d/%d top-level records", index + 1, total)
+                    del el
+                if page_node is not None:
+                    _detach_tlv_payloads([page_node])
+
+            dimensions = []
+            try:
+                if stream_mode:
+                    _resolve_vff_annotations(
+                        pending_annotations, vertex_positions, root_builder, defs_dict, dimensions
+                    )
+                else:
+                    _assign_vff_annotations(
+                        model_buf, vertex_positions, root_builder, defs_dict, dimensions
+                    )
+            except (RecursionError, MemoryError):
+                raise
+            except Exception:
+                logger.debug("Failed to parse annotations", exc_info=True)
+                dimensions = []
+
+            if not stream_mode:
+                try:
+                    face_colors = _model_face_colors(model_buf)
+                except (RecursionError, MemoryError):
+                    raise
+                except Exception:
+                    logger.debug("Failed to parse model face colours", exc_info=True)
+                    face_colors = None
+                try:
+                    color_by_tag = _model_color_by_tag(model_buf)
+                except (RecursionError, MemoryError):
+                    raise
+                except Exception:
+                    logger.debug("Failed to parse model color_by_tag", exc_info=True)
+                    color_by_tag = False
+
+            try:
+                pages = _parse_pages(page_node)
+            except (RecursionError, MemoryError):
+                raise
+            except Exception:
+                logger.debug("Failed to parse pages", exc_info=True)
+                pages = []
+
+            return (
+                layer_id_to_name, layer_styles, line_styles, layer_folder_to_name,
+                material_id_to_name, image_material_folders, defs_dict, root_builder,
+                model_attribute_dicts, pages, camera, current_style,
+                vff_def_sizes, vff_root_bytes, model_props_0902, dimensions,
+                face_colors, color_by_tag,
+            )
+
+        try:
+            walk_result = _run_model_walk(stream_mode=True)
+        except _FallbackToBuffer:
+            if model_dat_size < _MMAP_FALLBACK_THRESHOLD:
+                try:
+                    model_buf = zf.read('model.dat')
+                except (SkpParseError, RecursionError, MemoryError):
+                    raise
+                except Exception as e:
+                    raise SkpParseError(
+                        f"Invalid or damaged ZIP container: {e}", stage="zip_extract"
+                    ) from e
+                walk_result = _run_model_walk(stream_mode=False, model_buf=model_buf)
+                del model_buf
+            else:
+                tmp_fp = tempfile.TemporaryFile()
+                mm = None
+                try:
+                    try:
+                        with zf.open('model.dat', 'r') as src_fp:
+                            while True:
+                                chunk = src_fp.read(_STREAM_CHUNK)
+                                if not chunk:
+                                    break
+                                tmp_fp.write(chunk)
+                    except (SkpParseError, RecursionError, MemoryError):
+                        raise
+                    except Exception as e:
+                        raise SkpParseError(
+                            f"Invalid or damaged ZIP container: {e}", stage="zip_extract"
+                        ) from e
+                    tmp_fp.flush()
+                    mm = mmap.mmap(tmp_fp.fileno(), 0, access=mmap.ACCESS_READ)
+                    walk_result = _run_model_walk(stream_mode=False, model_buf=mm)
+                finally:
+                    if mm is not None:
+                        mm.close()
+                    tmp_fp.close()
+
+    (
+        layer_id_to_name, layer_styles, line_styles, layer_folder_to_name,
+        material_id_to_name, image_material_folders, defs_dict, root_builder,
+        model_attribute_dicts, pages, camera, current_style,
+        vff_def_sizes, vff_root_bytes, model_props_0902, dimensions,
+        face_colors, color_by_tag,
+    ) = walk_result
 
     logger.info(
         "Parse complete: %s (%d defs, %.2fs)",
         skp_path, len(defs_dict), time.monotonic() - t0,
     )
+
+    for st in styles:
+        sfolder = st.get('folder', '')
+        st['active'] = bool(current_style['folder'] and sfolder == current_style['folder'])
+        st['modified'] = bool(st['active'] and current_style['modified'])
+        st['working_copy'] = bool(current_style['working_copy'] and sfolder == current_style['working_copy'])
 
     layer_line_styles = {
         l_name: line_styles[sid]
@@ -3496,6 +4720,7 @@ def full_parse(skp_path: str) -> Dict[str, Any]:
             layer_colors[tag_name] = rgb
             layer_hidden.setdefault(tag_name, False)
         else:
+            mat_obj['owner_type'] = 1 if folder_name in image_material_folders else 0
             materials[mat_name] = mat_obj
             if folder_name:
                 materials_by_folder[folder_name] = mat_obj
@@ -3507,43 +4732,29 @@ def full_parse(skp_path: str) -> Dict[str, Any]:
     if 'Layer0' not in layer_hidden:
         layer_hidden['Layer0'] = False
 
-    dimensions = []
-    try:
-        _assign_vff_annotations(model_dat, vertex_positions, root_builder, defs_dict, dimensions)
-    except (RecursionError, MemoryError):
-        raise
-    except Exception:
-        logger.debug("Failed to parse annotations", exc_info=True)
-        dimensions = []
-
     if compact_geometry:
         root_builder._compact_geometry()
     defs_dict['ROOT'] = {'guid': 'ROOT', 'name': 'ROOT_MODEL', 'builder': root_builder,
                          'attribute_dictionaries': model_attribute_dicts}
 
-    try:
-        pages = _parse_pages(page_node)
-    except (RecursionError, MemoryError):
-        raise
-    except Exception:
-        logger.debug("Failed to parse pages", exc_info=True)
-        pages = []
-    try:
-        face_colors = _model_face_colors(model_dat)
-    except (RecursionError, MemoryError):
-        raise
-    except Exception:
-        logger.debug("Failed to parse model face colours", exc_info=True)
-        face_colors = None
-    try:
-        color_by_tag = _model_color_by_tag(model_dat)
-    except (RecursionError, MemoryError):
-        raise
-    except Exception:
-        logger.debug("Failed to parse model color_by_tag", exc_info=True)
-        color_by_tag = False
+    resolved_model_name = (
+        meta_name if meta_name is not None
+        else (model_props_0902.get('Name') if isinstance(model_props_0902.get('Name'), str) else '')
+    )
+    resolved_model_desc = (
+        meta_desc if meta_desc is not None
+        else (model_props_0902.get('Description') if isinstance(model_props_0902.get('Description'), str) else '')
+    )
+
+    current_style['page_style_ids'] = [
+        (p.get('name', ''), p['style_id_bytes'])
+        for p in pages
+        if p.get('style_id_bytes')
+    ]
 
     return {
+        'model_name': resolved_model_name,
+        'model_description': resolved_model_desc,
         'model_attribute_dictionaries': model_attribute_dicts,
         'version': version,
         'layer_colors': layer_colors,
@@ -3551,6 +4762,7 @@ def full_parse(skp_path: str) -> Dict[str, Any]:
         'layer_line_styles': layer_line_styles,
         'layer_id_to_name': layer_id_to_name,
         'pages': pages,
+        'camera': camera,
         'dimensions': dimensions,
         'material_id_to_name': material_id_to_name,
         'materials': materials,
@@ -3562,12 +4774,80 @@ def full_parse(skp_path: str) -> Dict[str, Any]:
         'color_by_tag': color_by_tag,
         'unread_root_entities': 0,
         'units': units,
+        'style_catalog': current_style,
+        'vff_def_sizes': vff_def_sizes,
+        'vff_root_bytes': vff_root_bytes,
     }
 
 
 _XML_ENTITY_RE = re.compile(r'&(lt|gt|amp|apos|quot|#\d+|#x[0-9a-fA-F]+);')
 _MATERIAL_TAG_RE = re.compile(r'<(?:[A-Za-z_][\w.-]*:)?material\b([^>]*)>', re.IGNORECASE)
 _MATERIAL_NAME_ATTR_RE = re.compile(r'(?:^|\s)name\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.IGNORECASE)
+_STYLE_TAG_RE = re.compile(r'<(?:[A-Za-z_][\w.-]*:)?style\b([^>]*)>', re.IGNORECASE)
+_STYLE_ITEM_RE = re.compile(
+    r'<(?:[A-Za-z_][\w.-]*:)?item\b([^>]*)>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?item>',
+    re.IGNORECASE,
+)
+_STYLE_VARIANT_RE = re.compile(
+    r'<(?:[A-Za-z_][\w.-]*:)?variant\b([^>]*)>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?variant>',
+    re.IGNORECASE,
+)
+
+
+def _xml_attr(attrs: str, attr_name: str) -> str:
+    m = re.search(rf'(?:^|\s){re.escape(attr_name)}\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, re.IGNORECASE)
+    if not m:
+        return ''
+    raw = m.group(1) if m.group(1) is not None else m.group(2)
+    return _decode_xml_entities_raw(raw)
+
+
+def _parse_style_xml_bytes(raw_bytes: bytes, folder: str):
+    ET.fromstring(raw_bytes)
+    xml = raw_bytes.decode('utf-8', errors='replace')
+    m = _STYLE_TAG_RE.search(xml)
+    if not m:
+        return None
+    s_attrs = m.group(1)
+    name = _xml_attr(s_attrs, 'name')
+    description = _xml_attr(s_attrs, 'desc')
+    colors = {}
+    items = {}
+    for im in _STYLE_ITEM_RE.finditer(xml):
+        id_str = _xml_attr(im.group(1), 'id')
+        try:
+            iid = int(id_str)
+        except ValueError:
+            continue
+        if iid < 0:
+            continue
+        vm = _STYLE_VARIANT_RE.search(im.group(2))
+        if not vm:
+            continue
+        type_str = _xml_attr(vm.group(1), 'type')
+        try:
+            vtype = int(type_str)
+        except ValueError:
+            vtype = 0
+        vval = vm.group(2).strip(' \t\r\n')
+        if iid in (2002, 2003):
+            try:
+                v = int(vval) & 0xFFFFFFFF
+                colors[iid] = (v & 255, (v >> 8) & 255, (v >> 16) & 255)
+            except ValueError:
+                pass
+        items[iid] = {'type': vtype, 'value': vval}
+    return {
+        'name': name,
+        'description': description,
+        'front_color': colors.get(2002),
+        'back_color': colors.get(2003),
+        'items': items,
+        'folder': folder,
+        'active': False,
+        'working_copy': False,
+        'modified': False,
+    }
 
 
 def _decode_xml_entities_raw(value: str) -> str:
@@ -3609,125 +4889,103 @@ def _extract_raw_material_xml_name(xml_data: bytes) -> Optional[str]:
     return _decode_xml_entities_raw(raw.replace('\r\n', '\n').replace('\r', '\n'))
 
 
+def _read_vff_zip_meta(zf: "zipfile.ZipFile"):
+    """Extract materials, styles, thumbnail, units, and validated ``model.dat`` size from *zf*."""
+    zip_names = zf.namelist()
+    zip_names_set = set(zip_names)
+    logger.debug("Opened ZIP container: %d entries", len(zip_names))
+
+    layer_colors = {}
+    layer_hidden = {}
+    materials = {}
+    materials_by_folder = {}
+    raw_material_entries = []
+    MAT_NS = {'mat': 'http://sketchup.google.com/schemas/sketchup/1.0/material'}
+    for name in zip_names:
+        if name.endswith('material.xml') and name.startswith('materials/'):
+            _validate_zip_entry_size(zf, name)
+            xml_data = zf.read(name)
+            try:
+                root = ET.fromstring(xml_data)
+                mat_elem = root.find('.//mat:material', MAT_NS)
+                if mat_elem is not None:
+                    raw_mat_name = _extract_raw_material_xml_name(xml_data)
+                    mat_name = raw_mat_name if raw_mat_name is not None else mat_elem.get('name', 'unknown')
+                    r = int(mat_elem.get('colorRed', 128))
+                    g = int(mat_elem.get('colorGreen', 128))
+                    b = int(mat_elem.get('colorBlue', 128))
+                    if mat_elem.get('useTrans') == '1':
+                        trans = 1.0 - float(mat_elem.get('trans', 0.0))
+                        trans = min(max(trans, 0.0), 1.0)
+                    else:
+                        trans = 1.0
+                    folder_name = name.split('/')[1] if len(name.split('/')) > 1 else ''
+                    colorized = mat_elem.get('type') == '2'
+                    try:
+                        colorize_type = int(mat_elem.get('colorizeType', 0) or 0)
+                    except ValueError:
+                        colorize_type = 0
+                    mat_obj = {'name': mat_name, 'color': {'r': r, 'g': g, 'b': b}, 'transparency': trans,
+                               'colorized': colorized, 'colorize_type': colorize_type,
+                               'folder': folder_name}
+                    tex = _extract_texture(zf, name, mat_elem, MAT_NS)
+                    if tex is not None:
+                        mat_obj['texture'] = tex
+                    mat_attrs = _parse_material_xml_attribute_dictionaries(mat_elem)
+                    if mat_attrs:
+                        mat_obj['attribute_dictionaries'] = mat_attrs
+                    raw_material_entries.append((folder_name, mat_obj, (r, g, b)))
+            except Exception:
+                logger.debug("Failed to parse material.xml %r", name, exc_info=True)
+
+    thumbnail_data = None
+    if 'meta/model_thumbnail.png' in zip_names_set:
+        _validate_zip_entry_size(zf, 'meta/model_thumbnail.png')
+        thumbnail_data = zf.read('meta/model_thumbnail.png')
+
+    units = None
+    meta_name = None
+    meta_desc = None
+    if 'meta/meta.dat' in zip_names_set:
+        try:
+            _validate_zip_entry_size(zf, 'meta/meta.dat')
+            meta_bytes = zf.read('meta/meta.dat')
+            units = _read_meta_units(meta_bytes)
+            meta_name, meta_desc = _read_meta_name_desc(meta_bytes)
+        except Exception:
+            units = None
+            logger.debug("Failed to read units from meta/meta.dat", exc_info=True)
+
+    styles = []
+    for name in zip_names:
+        if not (name.startswith('styles/') and name.endswith('style.xml')):
+            continue
+        try:
+            _validate_zip_entry_size(zf, name)
+            raw_style_xml = zf.read(name)
+            folder = name[7:-10] if len(name) > 17 else ''
+            parsed_st = _parse_style_xml_bytes(raw_style_xml, folder)
+        except (ET.ParseError, DefusedXmlException):
+            continue
+        if parsed_st is not None:
+            styles.append(parsed_st)
+
+    logger.debug("Parsed %d materials, %d styles", len(materials), len(styles))
+
+    _validate_zip_entry_size(zf, 'model.dat')
+    model_dat_size = zf.getinfo('model.dat').file_size
+    return (layer_colors, layer_hidden, materials, materials_by_folder,
+            raw_material_entries, thumbnail_data, units, styles, model_dat_size,
+            meta_name, meta_desc)
+
+
 def _read_vff_zip(skp_path: str):
     """Extract materials, styles, thumbnail, units, and model.dat from a VFF ZIP."""
-    # ZipFile accounts for a prepended SKP header when locating entries.
-    # Reading the file directly avoids retaining a second, file-sized ZIP
-    # buffer throughout parsing. Close it on malformed members as well.
     with zipfile.ZipFile(skp_path, 'r') as zf:
-        logger.debug("Opened ZIP container: %d entries", len(zf.namelist()))
-
-        # Materials & layer colors
-        layer_colors = {}
-        # Modern (VFF) files derive layer COLOR from Layer_<name>-prefixed
-        # materials, which carry no visibility flag of their own - real
-        # visibility comes from the model.dat layer manager's own 8E3C byte,
-        # read in collect_layers() below. Seeded to False (visible) here so a
-        # layer that never went through collect_layers (e.g. a layer with no
-        # painted material at all) still gets a sane default.
-        layer_hidden = {}
-        materials = {}
-        materials_by_folder = {}
-        raw_material_entries = []
-        MAT_NS = {'mat': 'http://sketchup.google.com/schemas/sketchup/1.0/material'}
-        for name in zf.namelist():
-            if name.endswith('material.xml') and name.startswith('materials/'):
-                _validate_zip_entry_size(zf, name)
-                xml_data = zf.read(name)
-                try:
-                    root = ET.fromstring(xml_data)
-                    mat_elem = root.find('.//mat:material', MAT_NS)
-                    if mat_elem is not None:
-                        raw_mat_name = _extract_raw_material_xml_name(xml_data)
-                        mat_name = raw_mat_name if raw_mat_name is not None else mat_elem.get('name', 'unknown')
-                        r = int(mat_elem.get('colorRed', 128))
-                        g = int(mat_elem.get('colorGreen', 128))
-                        b = int(mat_elem.get('colorBlue', 128))
-                        # 'trans' only applies when useTrans="1"; otherwise the
-                        # attribute is a leftover default and the material is
-                        # fully opaque. Without this check most materials read
-                        # as 50% transparent (or fully invisible for trans="0").
-                        # The stored value is a TRANSPARENCY (0 = opaque,
-                        # 1 = fully transparent) — e.g. SketchUp's library
-                        # "Translucent Glass Blue" (70% opacity) stores
-                        # trans="0.3" — so the exposed opacity is 1 - trans.
-                        if mat_elem.get('useTrans') == '1':
-                            trans = 1.0 - float(mat_elem.get('trans', 0.0))
-                            trans = min(max(trans, 0.0), 1.0)
-                        else:
-                            trans = 1.0
-                        folder_name = name.split('/')[1] if len(name.split('/')) > 1 else ''
-                        # type="2" marks a colourized copy ("[Name]1"): the
-                        # shared texture must be re-tinted toward the material
-                        # colour before display. colorizeType 0 = hue shift,
-                        # 1 = tint (greyscale then colour).
-                        colorized = mat_elem.get('type') == '2'
-                        try:
-                            colorize_type = int(mat_elem.get('colorizeType', 0) or 0)
-                        except ValueError:
-                            colorize_type = 0
-                        mat_obj = {'name': mat_name, 'color': {'r': r, 'g': g, 'b': b}, 'transparency': trans,
-                                   'colorized': colorized, 'colorize_type': colorize_type}
-                        tex = _extract_texture(zf, name, mat_elem, MAT_NS)
-                        if tex is not None:
-                            mat_obj['texture'] = tex
-                        raw_material_entries.append((folder_name, mat_obj, (r, g, b)))
-                except Exception:
-                    logger.debug("Failed to parse material.xml %r", name, exc_info=True)
-
-        # Thumbnail
-        thumbnail_data = None
-        if 'meta/model_thumbnail.png' in zf.namelist():
-            _validate_zip_entry_size(zf, 'meta/model_thumbnail.png')
-            thumbnail_data = zf.read('meta/model_thumbnail.png')
-
-        # Units (meta/meta.dat) - VFF-only; legacy files carry no equivalent
-        # container.
-        units = None
-        if 'meta/meta.dat' in zf.namelist():
-            try:
-                _validate_zip_entry_size(zf, 'meta/meta.dat')
-                units = _read_meta_units(zf.read('meta/meta.dat'))
-            except Exception:
-                units = None
-                logger.debug("Failed to read units from meta/meta.dat", exc_info=True)
-
-        # Styles: face colors live in styles/*/style.xml as signed-int32 ABGR
-        # variants — item id 2002 is the front (default) face color, 2003 the
-        # back face color (the 4000-series items are background/sky/ground).
-        # Viewers need them to shade unpainted faces the way SketchUp does (an author may e.g. set a green back color so unpainted
-        # garden faces read as grass).
-        styles = []
-        for name in zf.namelist():
-            if not (name.startswith('styles/') and name.endswith('style.xml')):
-                continue
-            try:
-                _validate_zip_entry_size(zf, name)
-                sroot = ET.fromstring(zf.read(name))
-            except (ET.ParseError, DefusedXmlException):
-                continue
-            STY = '{http://sketchup.google.com/schemas/sketchup/1.0/style}'
-            TYP = '{http://sketchup.google.com/schemas/1.0/types}'
-            style_el = sroot.find(f'{STY}style')
-            if style_el is None:
-                continue
-            colors = {}
-            for item in style_el.findall(f'{STY}item'):
-                iid = item.get('id')
-                var = item.find(f'{TYP}variant')
-                if iid in ('2002', '2003') and var is not None and var.text:
-                    try:
-                        v = int(var.text) & 0xFFFFFFFF
-                    except ValueError:
-                        continue
-                    colors[iid] = (v & 255, (v >> 8) & 255, (v >> 16) & 255)
-            styles.append({'name': style_el.get('name', ''),
-                           'front_color': colors.get('2002'),
-                           'back_color': colors.get('2003')})
-
-        logger.debug("Parsed %d materials, %d styles", len(materials), len(styles))
-
-        _validate_zip_entry_size(zf, 'model.dat')
+        (layer_colors, layer_hidden, materials, materials_by_folder,
+         raw_material_entries, thumbnail_data, units, styles, _model_dat_size,
+         meta_name, meta_desc) = _read_vff_zip_meta(zf)
         model_dat = zf.read('model.dat')
     return (layer_colors, layer_hidden, materials, materials_by_folder,
-            raw_material_entries, thumbnail_data, units, styles, model_dat)
+            raw_material_entries, thumbnail_data, units, styles, model_dat,
+            meta_name, meta_desc)

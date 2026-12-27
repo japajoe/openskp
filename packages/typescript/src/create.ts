@@ -13,7 +13,7 @@
  * **Scope (deliberately limited for this first version, matching Python's
  * own):** faces built directly from vertex coordinates, sharing vertices
  * and edges automatically wherever coordinates coincide exactly.
- * Solid-color and PNG/JPEG-textured materials, named layers, reusable
+ * Solid-color and PNG/JPEG/TIFF-textured materials, named layers, reusable
  * component definitions with multiple positioned instances, and groups
  * are all supported. A definition can nest instances (or group instances)
  * of another, already-closed definition inside its own body. A face's
@@ -28,7 +28,9 @@
  * into real, always-planar triangles instead of throwing.
  *
  * Coordinates are in **inches** - SketchUp's own native internal unit for
- * this era of the format. Every file opens to the standard "Iso" view.
+ * this era of the format. Every new file opens in OpenSKP's default 3D
+ * perspective start view (`eye = (90, -120, 80)`, `target = (0, 0, 0)`,
+ * `fov = 35°`).
  *
  * **Empty-document construction.** `buildBlankV17()` in `blank-document.ts`
  * synthesizes the entire classic v17 empty document field by field in code
@@ -37,11 +39,63 @@
  * downstream object references.
  */
 import {
+  ATTR_ARRAY,
+  ATTR_BOOL,
+  ATTR_BYTE,
+  ATTR_COLOR,
+  ATTR_DOUBLE,
+  ATTR_FLOAT,
+  ATTR_INT32,
+  ATTR_LENGTH,
+  ATTR_NULL,
+  ATTR_POINT3D,
+  ATTR_SHORT,
+  ATTR_STRING,
+  ATTR_TIME,
+  ATTR_VECTOR3D,
+  BlankDocument,
+  TypedAttributeValue,
+  attrArray,
+  attrBool,
+  attrByte,
+  attrColor,
+  attrDouble,
+  attrFloat,
+  attrInt32,
+  attrLength,
+  attrNull,
+  attrPoint3d,
+  attrShort,
+  attrString,
+  attrTime,
+  attrVector3d,
   buildBlankV17,
+  encodeClassicAttrDicts,
+  isTypedAttributeValue,
   packCameraBody,
-  uuidToBytesLe,
+  packSkFontBody,
 } from './blank-document';
+
+export {
+  attrArray,
+  attrBool,
+  attrByte,
+  attrColor,
+  attrDouble,
+  attrFloat,
+  attrInt32,
+  attrLength,
+  attrNull,
+  attrPoint3d,
+  attrShort,
+  attrString,
+  attrTime,
+  attrVector3d,
+  isTypedAttributeValue,
+};
+export type { TypedAttributeValue };
 import { nodeFs } from './node-builtins';
+import { decodePngRgba } from './glb-textures';
 import { faceUvBasis } from './model';
 
 // This package has no hard dependency on @types/node (it targets the
@@ -72,7 +126,7 @@ export interface Rotation {
  * Python's writer (which raises for an out-of-range `int` rather than
  * silently widening it) this widens instead - a deliberate, documented
  * judgment call. */
-export type AttributeValue = string | number;
+export type AttributeValue = string | number | TypedAttributeValue;
 export type AttributeDict = Record<string, AttributeValue>;
 
 /** Drawing properties for linear dimensions. */
@@ -80,6 +134,16 @@ export interface DimensionOptions {
   /** Layer slot (from `addLayer`); unset = Layer0. */
   layer?: number;
   hidden?: boolean;
+  /** Text shown instead of the measured length (SketchUp's Dimension#text); empty = auto-computed measurement. */
+  text?: string;
+}
+
+/** Drawing properties for section planes. */
+export interface SectionPlaneOptions {
+  /** Layer slot (from `addLayer`); unset = Layer0. */
+  layer?: number;
+  hidden?: boolean;
+  locked?: boolean;
 }
 
 /** Text placement and drawing properties; point/leader are in owner-local inches. */
@@ -110,67 +174,10 @@ export class SkpWriteError extends Error {
 // encoding is translated.
 // ---------------------------------------------------------------------
 
-function hexToBytes(hex: string): number[] {
-  const out: number[] = [];
-  for (let i = 0; i < hex.length; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
-  return out;
-}
-
 const BLANK_DOC = buildBlankV17();
-
-/** Offsets (relative to the start of the document "tail") of internal
- * references that must be renumbered by the same amount as the number of
- * new archive slots inserted before them. */
-const TAIL_REF_POSITIONS = BLANK_DOC.tailRefPositions;
-
-/** Every file this writer produces opens to the standard "Iso" view (eye
- * along the (1, -1, 1) octant looking at the origin, parallel projection). */
-const ISO_CAMERA_UP: Point3 = [-0.4082482904638631, 0.4082482904638631, 0.8164965809277261];
-const ISO_CAMERA_ORTHO_HEIGHT = 92.82032302755093;
-const ISO_CAMERA_BODY = packCameraBody({
-  eye: [100.0, -100.0, 100.0],
-  target: [0.0, 0.0, 0.0],
-  up: ISO_CAMERA_UP,
-  clipNear: 1.0,
-  clipFar: 1000.0,
-  perspective: false,
-  fov: 30.0,
-  orthoHeight: ISO_CAMERA_ORTHO_HEIGHT,
-});
-const ISO_CAMERA_PREFIX_OFFSET = BLANK_DOC.cameraBodyOffset + 6;
-const ISO_CAMERA_PREFIX_PATCH = Array.from(ISO_CAMERA_BODY.subarray(6, 104));
-const ISO_SAVED_STYLE_GUID = Array.from(uuidToBytesLe('6169a8d0-443c-472d-99a4-667d1adfa836'));
-const ISO_WORKING_STYLE_GUID = Array.from(uuidToBytesLe('44c8534e-0277-4692-bba9-5827bba7e261'));
-const ISO_CAMERA_TAIL_PATCHES: Array<[number, number[]]> = [
-  [BLANK_DOC.savedStyleGuidTailRel, ISO_SAVED_STYLE_GUID],
-  [BLANK_DOC.workingStyleGuidTailRel, ISO_WORKING_STYLE_GUID.slice(0, 15)],
-];
-
-/** Offset (relative to the layer insertion point) of the active-layer
- * anchor - a back-reference to the model's first layer (Layer0). */
-const ACTIVE_LAYER_ANCHOR_REL = BLANK_DOC.activeLayerRefPos - BLANK_DOC.layerInsertPos;
-
-/** Absolute offset of the u64 persistent-id counter that lives before the
- * material insertion point: the next unused pid across every section. */
-const PID_COUNTER_POS = BLANK_DOC.pidCounterOffset;
 
 const MATERIAL_SCHEMA = 12;
 const DIB_SCHEMA = 3;
-
-/** Byte pattern found in one SDK-authored textured-material sample's
- * "applied height" field, decoding to ~1.29e-231 as an f64 - not a
- * meaningful height value. Confirmed 2026-08-27 via real SketchUp
- * screenshots that a material written with this exact value renders as a
- * corrupted, vertically-smeared texture, so it was never a genuine
- * "never scaled" default - almost certainly uninitialized memory in the
- * one sample file this was calibrated against, given `writeTexturedMaterial`'s
- * applied WIDTH is unconditionally 1.0 (a clearly deliberate value) with
- * no equivalent garbage pattern. No longer used as this project's own
- * default (see `writeTexturedMaterial`, which now defaults to 1.0
- * instead) - kept only as a documented historical artifact of what real
- * SketchUp can apparently write here. */
-const _TEXTURE_H_SENTINEL = hexToBytes('f0ffffffffffff0f');
-
 const DEFINITION_SCHEMA = 11;
 const INSTANCE_SCHEMA = 6;
 const GROUP_SCHEMA = 1;
@@ -197,19 +204,62 @@ const SKFONT_SCHEMA = 1;
 const TEXT_SCHEMA = 9;
 const CONSTRUCTIONLINE_SCHEMA = 1;
 const CONSTRUCTIONPOINT_SCHEMA = 0;
+const VIEW_PAGE_SCHEMA = 13;
+const PAGE_CAPTURE_ALL = 0x7f;
 
-// Byte-exact templates harvested from a real SketchUp 2017 file (28
-// dimensions, capilla quiroz corpus model); see
-// docs/dimension-record-notes.md for the full layout. Ported verbatim
-// from create.py's own _DIM_FONT_PAYLOAD/_TEXT_DELIM.
-const DIM_FONT_PAYLOAD = hexToBytes(
-  '000000' + // preamble: null attrs + pid mask 0
-    'fffeff065400610068006f006d006100' + // "Tahoma"
-    '0000' +
-    '08000000' +
-    '00' +
-    'ecf57abd5eaf2340' // height f64
-);
+// 64x32 plain light-grey RGB PNG matching Python's create._scene_thumbnail_png().
+// SketchUp re-renders scene thumbnails itself; it only needs a valid PNG here.
+const SCENE_THUMBNAIL_PNG = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x2d, 0xff, 0xe9,
+  0xd3, 0x00, 0x00, 0x00, 0x3f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0xed, 0xcf, 0x31, 0x0d, 0x00,
+  0x30, 0x0c, 0xc0, 0xb0, 0xf2, 0x47, 0x36, 0x58, 0x05, 0xb1, 0xc3, 0xaa, 0x14, 0x23, 0x48, 0xe6,
+  0x1d, 0x37, 0x3a, 0xe0, 0x57, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03,
+  0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03, 0x5a, 0x03,
+  0x5a, 0x03, 0xda, 0x02, 0x59, 0x77, 0xc1, 0x0f, 0xfb, 0x62, 0x1f, 0x32, 0x00, 0x00, 0x00, 0x00,
+  0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
+
+const SCENE_AXES_HEADER = new Uint8Array([
+  0x01, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01, 0, 0, 0, 0, 0,
+]);
+const SCENE_AXES_DOUBLES: readonly number[] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+const SCENE_TAIL_FLAGS = new Uint8Array([0x00, 0x00, 0x01, 0x01, 0x01]);
+const STYLE_DECL_PREFIX = [0xff, 0xff, 0x02, 0x00, 0x09, 0x00, 0x43, 0x53, 0x6b, 0x70, 0x53, 0x74, 0x79, 0x6c, 0x65];
+
+export interface SetCameraOptions {
+  up?: Point3;
+  perspective?: boolean;
+  fov?: number;
+  orthoHeight?: number;
+}
+
+export interface AddSceneOptions extends SetCameraOptions {
+  hiddenLayers?: Iterable<number>;
+}
+
+interface StoredScene {
+  name: string;
+  eye: Point3;
+  target: Point3;
+  up: Point3;
+  perspective: boolean;
+  fov: number;
+  orthoHeight: number;
+  hiddenLayers: number[];
+}
+
+interface SceneBlock {
+  data: Uint8Array;
+  slotsUsed: number;
+  firstSceneSlot: number;
+  styleSlot: number;
+  styleClassSlot: number;
+  nextPid: number;
+}
+
+const DEFAULT_DIM_FONT_PAYLOAD = packSkFontBody();
+
 // Sentinel a CConstructionLine's start/end distance-parameter carries when
 // unbounded in that direction - real SketchUp's own value, ground-truth
 // verified against Sketchup::ConstructionLine#start/#end returning nil for
@@ -221,21 +271,17 @@ const CCAMERA_SLOT = BLANK_DOC.ccameraSlot;
 const ATTR_CONTAINER_SLOT = BLANK_DOC.attrContainerSlot;
 const ATTRIBUTE_NAMED_SLOT = BLANK_DOC.attributeNamedSlot;
 
-const ATTR_TYPE_INT32 = 0x04;
-const ATTR_TYPE_DOUBLE = 0x06;
-const ATTR_TYPE_STRING = 0x0a;
-
-/** The 176 bytes (everything after CCamera's 2-byte class-ref tag) real
- * SketchUp writes for a definition's default thumbnail camera - copied
- * verbatim. */
-const CAMERA_TEMPLATE = hexToBytes(
-  '00000000000000000000000000000000000000000000f03f0000000000000000' +
-    '00000000000000000000000000000000004000000000000000000000000000f0' +
-    '3f0000000000000000000000000000000000000000000000000100000000003e' +
-    '40000000000000f03f0000000000000000000000000000000000000000000000' +
-    '0000000000000000000100fffeff00000000000000000000000000000000f03f' +
-    '00000000000000000000000000000000'
-);
+/** Unit camera body serialized inside each CComponentDefinition's CThumbnail. */
+const THUMBNAIL_CAMERA_BODY = packCameraBody({
+  eye: [0.0, 0.0, 1.0],
+  target: [0.0, 0.0, 0.0],
+  up: [0.0, 1.0, 0.0],
+  clipNear: 0.0,
+  clipFar: 0.0,
+  perspective: true,
+  fov: 35.0,
+  orthoHeight: 1.0,
+});
 
 /** The definition record's 22-byte "base block" - all zero except
  * offsets 3-4, matching the same 1,1 padding convention `drawbase`
@@ -318,6 +364,79 @@ function resolveMatrix3x3(matrix3x3?: Matrix3x3, rotation?: Rotation): Matrix3x3
   return matrix3x3;
 }
 
+/** `resolveMatrix3x3`, after rejecting a placement whose translation, matrix,
+ * or rotation holds a NaN or an infinite number. */
+function resolvePlacement(
+  translation: Point3,
+  matrix3x3?: Matrix3x3,
+  rotation?: Rotation
+): Matrix3x3 | undefined {
+  if (rotation !== undefined) {
+    const { axis, angleRadians } = rotation;
+    if (
+      !Number.isFinite(axis[0]) ||
+      !Number.isFinite(axis[1]) ||
+      !Number.isFinite(axis[2]) ||
+      !Number.isFinite(angleRadians)
+    ) {
+      throw new SkpWriteError('rotation axis and angle must contain only finite numbers');
+    }
+  }
+  const matrix = resolveMatrix3x3(matrix3x3, rotation);
+  if (matrix !== undefined) {
+    for (let i = 0; i < matrix.length; i++) {
+      if (!Number.isFinite(matrix[i])) {
+        throw new SkpWriteError('matrix3x3 must contain only finite numbers');
+      }
+    }
+  }
+  if (
+    !Number.isFinite(translation[0]) ||
+    !Number.isFinite(translation[1]) ||
+    !Number.isFinite(translation[2])
+  ) {
+    throw new SkpWriteError('translation must contain only finite numbers');
+  }
+  return matrix;
+}
+
+/** Reject a circle or arc whose centre, normal, radius or angles hold a NaN
+ * or an infinite number. `normal` is the normalized one: a non-finite input
+ * normal normalizes to NaN. */
+function checkFiniteCurve(
+  center: Point3,
+  normal: Point3,
+  radius: number,
+  ...angles: number[]
+): void {
+  if (!Number.isFinite(center[0]) || !Number.isFinite(center[1]) || !Number.isFinite(center[2])) {
+    throw new SkpWriteError('a curve centre must contain only finite numbers');
+  }
+  if (!Number.isFinite(normal[0]) || !Number.isFinite(normal[1]) || !Number.isFinite(normal[2])) {
+    throw new SkpWriteError('a curve normal must contain only finite numbers');
+  }
+  if (!Number.isFinite(radius)) {
+    throw new SkpWriteError('a curve radius must be finite');
+  }
+  for (const a of angles) {
+    if (!Number.isFinite(a)) {
+      throw new SkpWriteError('arc angles must contain only finite numbers');
+    }
+  }
+}
+
+function finitePoints(points: readonly Point3[], label: string): Point3[] {
+  const out: Point3[] = [];
+  for (const p of points) {
+    const pt = toPoint3(p);
+    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1]) || !Number.isFinite(pt[2])) {
+      throw new SkpWriteError(`${label} point coordinate must be finite, got (${pt[0]}, ${pt[1]}, ${pt[2]})`);
+    }
+    out.push(pt);
+  }
+  return out;
+}
+
 /** Turn `(point, (u, v))` pins from tiles into texture-space inches so
  * SketchUp's read-side division by `(appliedWidth, appliedHeight)` lands
  * back on `(u, v)`. */
@@ -340,6 +459,13 @@ function circleBasis(normal: Point3): [Point3, Point3] {
   const u = normalize3(uRaw);
   const w = normalize3(cross(normal, u));
   return [u, w];
+}
+
+function positiveRadius(radius: number): number {
+  if (radius <= 0) {
+    throw new SkpWriteError(`a curve radius must be positive, got ${radius}`);
+  }
+  return radius;
 }
 
 function circlePoints(center: Point3, radius: number, numSegments: number, u: Point3, w: Point3): Point3[] {
@@ -446,6 +572,12 @@ class GrowableBytes {
   }
 }
 
+function f32Bytes(v: number): number[] {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setFloat32(0, v, true);
+  return Array.from(b);
+}
+
 function f64Bytes(v: number): number[] {
   const b = new Uint8Array(8);
   new DataView(b.buffer).setFloat64(0, v, true);
@@ -508,6 +640,47 @@ function shiftRef(buf: number[], pos: number, shift: number): number {
   return 4;
 }
 
+function backrefBytes(slot: number): Uint8Array {
+  if (slot < 0x7fff) {
+    return new Uint8Array([slot & 0xff, (slot >> 8) & 0xff]);
+  }
+  const b = u32Bytes(slot);
+  return new Uint8Array([0xff, 0x7f, b[0], b[1], b[2], b[3]]);
+}
+
+function defaultSceneUp(eye: Point3, target: Point3): Point3 {
+  const dx = target[0] - eye[0];
+  const dy = target[1] - eye[1];
+  const dz = target[2] - eye[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (len === 0 || !Number.isFinite(len)) {
+    throw new SkpWriteError('scene camera eye and target coincide');
+  }
+  const nx = dx / len;
+  const ny = dy / len;
+  const nz = dz / len;
+  const ux = -nz * nx;
+  const uy = -nz * ny;
+  const uz = 1.0 - nz * nz;
+  const ulen = Math.hypot(ux, uy, uz);
+  if (ulen < 1e-9) return [0.0, 1.0, 0.0];
+  return [ux / ulen, uy / ulen, uz / ulen];
+}
+
+function checkNoUnpairedSurrogateText(text: string, label: string): void {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= text.length || text.charCodeAt(i + 1) < 0xdc00 || text.charCodeAt(i + 1) > 0xdfff) {
+        throw new SkpWriteError(`${label} is not valid text: unpaired UTF-16 surrogate`);
+      }
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new SkpWriteError(`${label} is not valid text: unpaired UTF-16 surrogate`);
+    }
+  }
+}
+
 function randomGuidBytes(): number[] {
   const bytes = new Uint8Array(16);
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
@@ -551,10 +724,10 @@ function archiveUuid(value?: string): number[] {
   return order.map((idx) => bytes[idx]);
 }
 
-/** CDib's format tag for the two image formats this project has
- * confirmed via SDK ground truth - PNG and JPEG, both real SketchUp
- * encodes as the source file's bytes verbatim, distinguished only by
- * this tag. */
+/** CDib's format tag for the image formats real SketchUp embeds as the
+ * source file's bytes verbatim inside a classic `CDib` object: PNG (4),
+ * JPEG (1), and little- or big-endian TIFF (3), confirmed against
+ * SDK-authored classic files. */
 function detectImageSubtype(imageBytes: Uint8Array): number {
   if (
     imageBytes.length >= 8 &&
@@ -566,8 +739,15 @@ function detectImageSubtype(imageBytes: Uint8Array): number {
   if (imageBytes.length >= 3 && imageBytes[0] === 0xff && imageBytes[1] === 0xd8 && imageBytes[2] === 0xff) {
     return 1;
   }
+  if (
+    imageBytes.length >= 4 &&
+    ((imageBytes[0] === 0x49 && imageBytes[1] === 0x49 && imageBytes[2] === 0x2a && imageBytes[3] === 0x00) ||
+      (imageBytes[0] === 0x4d && imageBytes[1] === 0x4d && imageBytes[2] === 0x00 && imageBytes[3] === 0x2a))
+  ) {
+    return 3;
+  }
   throw new SkpWriteError(
-    'unrecognized image format - only PNG and JPEG textures are supported for now ' +
+    'unrecognized image format - only PNG, JPEG, and TIFF textures are supported ' +
       "(detected from the file's own magic bytes, not its extension)"
   );
 }
@@ -603,12 +783,19 @@ class ArchiveWriter {
   // One CSkFont per file, serialized inline at the first dimension/text's
   // font field (exactly as SketchUp writes it) and re-used by back-ref
   // afterwards - see writeDimension/writeText.
-  private dimFontSlot: number | null = null;
+  dimFontSlot: number | null = null;
+  private dimFontPayload: Uint8Array;
 
-  constructor(nextSlot: number, classSlot: Record<string, number>, nextPid = 1) {
+  constructor(
+    nextSlot: number,
+    classSlot: Record<string, number>,
+    nextPid = 1,
+    dimFontPayload: Uint8Array = DEFAULT_DIM_FONT_PAYLOAD
+  ) {
     this.nextSlot = nextSlot;
     this.classSlot = { ...classSlot };
     this.nextPid = nextPid;
+    this.dimFontPayload = dimFontPayload;
   }
 
   get length(): number {
@@ -639,8 +826,16 @@ class ArchiveWriter {
     this.bytes.push(...u32Bytes(v));
   }
 
+  private pushI16(v: number): void {
+    this.pushU16(v & 0xffff);
+  }
+
   private pushI32(v: number): void {
     this.pushU32(v);
+  }
+
+  private pushF32(v: number): void {
+    this.bytes.push(...f32Bytes(v));
   }
 
   private pushF64(v: number): void {
@@ -753,17 +948,167 @@ class ArchiveWriter {
     this.pushBytes(this.encodePid(realPid));
   }
 
+  private validateSingleAttributeValue(key: string, value: AttributeValue, depth = 0): void {
+    if (depth > 64) {
+      throw new SkpWriteError(`attribute ${JSON.stringify(key)}: array nesting exceeds maximum depth`);
+    }
+    if (typeof value === 'boolean') {
+      throw new SkpWriteError(
+        `attribute ${JSON.stringify(key)}: bool is not a supported bare value type - use 0/1 or attrBool(...) instead`
+      );
+    }
+    if (typeof value === 'string') return;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new SkpWriteError(`attribute ${JSON.stringify(key)}: non-finite float ${value}`);
+      }
+      return;
+    }
+    if (isTypedAttributeValue(value)) {
+      switch (value.kind) {
+        case 'null':
+        case 'bool':
+        case 'string':
+          return;
+        case 'byte':
+          if (!Number.isInteger(value.value) || value.value < 0 || value.value > 0xff) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: byte ${value.value} is out of 0..255 range`);
+          }
+          return;
+        case 'short':
+          if (!Number.isInteger(value.value) || value.value < -32768 || value.value > 32767) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: int16 ${value.value} is out of signed 16-bit range`);
+          }
+          return;
+        case 'int32':
+          if (!Number.isInteger(value.value) || value.value < -(2 ** 31) || value.value >= 2 ** 31) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: int32 ${value.value} is out of signed 32-bit range`);
+          }
+          return;
+        case 'time':
+          if (!Number.isInteger(value.value) || value.value < 0 || value.value >= 2 ** 32) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: Timestamp ${value.value} is out of unsigned 32-bit range`);
+          }
+          return;
+        case 'float':
+        case 'double':
+        case 'length':
+          if (!Number.isFinite(value.value)) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: non-finite float ${value.value}`);
+          }
+          return;
+        case 'color':
+          if (
+            value.value.length !== 4 ||
+            !value.value.every((c) => Number.isInteger(c) && c >= 0 && c <= 255)
+          ) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: color channels must be 4 integers in 0..255`);
+          }
+          return;
+        case 'point3d':
+        case 'vector3d':
+          if (value.value.length !== 3 || !value.value.every(Number.isFinite)) {
+            throw new SkpWriteError(`attribute ${JSON.stringify(key)}: ${value.kind} must contain 3 finite numbers`);
+          }
+          return;
+        case 'array':
+          for (const item of value.items) {
+            this.validateSingleAttributeValue(key, item, depth + 1);
+          }
+          return;
+      }
+    }
+    throw new SkpWriteError(`attribute ${JSON.stringify(key)}: unsupported value type`);
+  }
+
   /** Shares writeAttributeDict's own exact validation rules so a caller
    * can check every attribute dict a multi-part write will need BEFORE
    * that write starts mutating this.bytes. */
   validateAttributeEntries(entries: AttributeDict): void {
     for (const [key, value] of Object.entries(entries)) {
-      if (typeof value === 'boolean') {
-        throw new SkpWriteError(`attribute ${JSON.stringify(key)}: bool is not a supported value type - use 0/1 instead`);
+      this.validateSingleAttributeValue(key, value, 0);
+    }
+  }
+
+  private writeSingleAttributeValue(value: AttributeValue): void {
+    if (typeof value === 'string') {
+      this.pushU8(ATTR_STRING);
+      this.writeStr(value);
+      return;
+    }
+    if (typeof value === 'number') {
+      if (Number.isInteger(value) && value >= -(2 ** 31) && value < 2 ** 31) {
+        this.pushU8(ATTR_INT32);
+        this.pushI32(value);
+      } else {
+        this.pushU8(ATTR_DOUBLE);
+        this.pushF64(value);
       }
-      if (typeof value !== 'string' && typeof value !== 'number') {
-        throw new SkpWriteError(`attribute ${JSON.stringify(key)}: unsupported value type (only str and number are supported)`);
-      }
+      return;
+    }
+    switch (value.kind) {
+      case 'null':
+        this.pushU8(ATTR_NULL);
+        return;
+      case 'byte':
+        this.pushU8(ATTR_BYTE);
+        this.pushU8(value.value);
+        return;
+      case 'short':
+        this.pushU8(ATTR_SHORT);
+        this.pushI16(value.value);
+        return;
+      case 'int32':
+        this.pushU8(ATTR_INT32);
+        this.pushI32(value.value);
+        return;
+      case 'float':
+        this.pushU8(ATTR_FLOAT);
+        this.pushF32(value.value);
+        return;
+      case 'double':
+        this.pushU8(ATTR_DOUBLE);
+        this.pushF64(value.value);
+        return;
+      case 'bool':
+        this.pushU8(ATTR_BOOL);
+        this.pushU8(value.value ? 1 : 0);
+        return;
+      case 'color':
+        this.pushU8(ATTR_COLOR);
+        this.pushBytes(value.value);
+        return;
+      case 'time':
+        this.pushU8(ATTR_TIME);
+        this.pushU32(value.value >>> 0);
+        return;
+      case 'string':
+        this.pushU8(ATTR_STRING);
+        this.writeStr(value.value);
+        return;
+      case 'array':
+        this.pushU8(ATTR_ARRAY);
+        this.pushU32(value.items.length);
+        for (const item of value.items) {
+          this.writeSingleAttributeValue(item);
+        }
+        return;
+      case 'length':
+        this.pushU8(ATTR_LENGTH);
+        this.pushF64(value.value);
+        return;
+      case 'point3d':
+        this.pushU8(ATTR_POINT3D);
+        this.pushF64(value.value[0]);
+        this.pushF64(value.value[1]);
+        this.pushF64(value.value[2]);
+        return;
+      case 'vector3d':
+        this.pushU8(ATTR_VECTOR3D);
+        this.pushF64(value.value[0]);
+        this.pushF64(value.value[1]);
+        this.pushF64(value.value[2]);
+        return;
     }
   }
 
@@ -779,16 +1124,7 @@ class ArchiveWriter {
     this.writeStr(dictName);
     for (const [key, value] of Object.entries(entries)) {
       this.writeStr(key);
-      if (typeof value === 'string') {
-        this.pushU8(ATTR_TYPE_STRING);
-        this.writeStr(value);
-      } else if (Number.isInteger(value) && value >= -(2 ** 31) && value < 2 ** 31) {
-        this.pushU8(ATTR_TYPE_INT32);
-        this.pushI32(value);
-      } else {
-        this.pushU8(ATTR_TYPE_DOUBLE);
-        this.pushF64(value);
-      }
+      this.writeSingleAttributeValue(value);
     }
     this.writeStr(''); // empty-key terminator
     this.pushU32(0); // ground truth: read and discarded by legacy.ts's reader too
@@ -814,7 +1150,7 @@ class ArchiveWriter {
     this.pushU32(backMatrix !== undefined ? 1 : 0); // bflags bit 0: back painted/positioned
   }
 
-  private drawbase(mat = 0, layer = 0, hidden = false, soft = false, smooth = false): void {
+  private drawbase(mat = 0, layer = 0, hidden = false, soft = false, smooth = false, locked = false): void {
     const b = new Array(10).fill(0);
     b[0] = mat & 0xff;
     b[1] = (mat >> 8) & 0xff;
@@ -826,6 +1162,7 @@ class ArchiveWriter {
     b[4] = 1;
     b[5] = soft ? 1 : 0;
     b[6] = smooth ? 1 : 0;
+    b[7] = locked ? 1 : 0;
     b[8] = layer & 0xff;
     b[9] = (layer >> 8) & 0xff;
     this.pushBytes(b);
@@ -894,7 +1231,7 @@ class ArchiveWriter {
   private writeDimFontRef(): void {
     if (this.dimFontSlot === null) {
       this.dimFontSlot = this.newOfKnownClass('CSkFont', SKFONT_SCHEMA);
-      this.pushBytes(DIM_FONT_PAYLOAD);
+      this.pushBytes(this.dimFontPayload);
     } else {
       this.writeBackref(this.dimFontSlot);
     }
@@ -964,10 +1301,11 @@ class ArchiveWriter {
         throw new SkpWriteError('addDimension endpoints coincide');
       }
     }
+    const dimText = validateDimensionText(options.text ?? '');
     this.newOfKnownClass('CDimensionLinear', DIMENSIONLINEAR_SCHEMA);
     this.preamble();
     this.drawbase(0, options.layer ?? 0, options.hidden ?? false);
-    this.writeStr(''); // auto-computed measurement text
+    this.writeStr(dimText); // empty = auto-computed measurement text
     this.writeDimFontRef();
     // connection 1: [u8 0][u32 0][u32 type=1][u32 4][point A], null ref
     this.pushZeros(5);
@@ -1090,28 +1428,95 @@ class ArchiveWriter {
    * saves per the reader (legacy.ts's readSectionPlane) - omitted here
    * since this writer only ever produces v17-tagged files, same scope as
    * writeDimension/writeText/writeConstructionLine. */
-  writeSectionPlane(point: Point3, normal: Point3): void {
-    const nlen = Math.sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
-    if (nlen === 0.0) throw new SkpWriteError('addSectionPlane: normal must be nonzero');
-    const a = normal[0] / nlen;
-    const b = normal[1] / nlen;
-    const c = normal[2] / nlen;
-    const d = -(a * point[0] + b * point[1] + c * point[2]);
+  writeSectionPlane(point: Point3, normal: Point3, options: SectionPlaneOptions = {}): void {
+    const [a, b, c, d] = prepareSectionPlane(point, normal);
     this.newOfKnownClass('CSectionPlane', SECTIONPLANE_SCHEMA);
     this.preamble();
-    this.drawbase();
+    this.drawbase(0, options.layer ?? 0, options.hidden ?? false, false, false, options.locked ?? false);
     this.pushF64(a);
     this.pushF64(b);
     this.pushF64(c);
     this.pushF64(d);
   }
 
+  writeScenes(
+    scenes: readonly StoredScene[],
+    ccameraSlot: number,
+    rendering: ArrayLike<number>,
+    shadow: ArrayLike<number>,
+    styleObject: ArrayLike<number>
+  ): { firstSceneSlot: number; styleSlot: number; styleClassSlot: number } {
+    let firstSceneSlot = 0;
+    let styleSlot = 0;
+    let styleClassSlot = 0;
+    for (let i = 0; i < scenes.length; i++) {
+      const scene = scenes[i];
+      const sceneSlot = this.newOfKnownClass('CViewPage', VIEW_PAGE_SCHEMA);
+      if (i === 0) firstSceneSlot = sceneSlot;
+      this.preamble();
+      this.writeStr(scene.name);
+      this.writeStr('');
+      this.pushU32(PAGE_CAPTURE_ALL);
+      this.pushU16(0x8000 | ccameraSlot);
+      this.alloc();
+      this.pushBytes(
+        packCameraBody({
+          eye: scene.eye,
+          target: scene.target,
+          up: scene.up,
+          clipNear: 1.0,
+          clipFar: 1000.0,
+          perspective: scene.perspective,
+          fov: scene.fov,
+          orthoHeight: scene.orthoHeight,
+        })
+      );
+      this.writeNull(); // no thumbnail CDib
+      this.pushU8(0);
+      this.pushBytes(rendering);
+      if (i === 0) {
+        this.pushBytes(styleObject);
+        styleClassSlot = this.alloc();
+        styleSlot = this.alloc();
+      } else {
+        this.writeBackref(styleSlot);
+      }
+      this.pushZeros(3);
+      this.pushBytes(shadow);
+      this.pushBytes(SCENE_AXES_HEADER);
+      for (const v of SCENE_AXES_DOUBLES) this.pushF64(v);
+      this.pushU8(0);
+      this.pushU32(0); // no hidden entities
+      this.pushU32(scene.hiddenLayers.length);
+      for (const handle of scene.hiddenLayers) this.writeBackref(handle);
+      this.pushU32(0); // no section planes
+      this.pushU8(0x01);
+      this.pushF64(-1.0);
+      this.pushF64(-1.0);
+      this.pushBytes(SCENE_TAIL_FLAGS);
+      this.pushU32(SCENE_THUMBNAIL_PNG.length);
+      this.pushBytes(SCENE_THUMBNAIL_PNG);
+    }
+    return { firstSceneSlot, styleSlot, styleClassSlot };
+  }
+
   /** Write one solid-color CMaterial record and return its slot. */
   writeMaterial(
-    name: string, rgba: readonly [number, number, number, number], opacity?: number
+    name: string,
+    rgba: readonly [number, number, number, number],
+    opacity?: number,
+    attributeDicts: ReadonlyArray<[string, AttributeDict]> = []
   ): number {
+    if (opacity !== undefined && !Number.isFinite(opacity)) {
+      throw new SkpWriteError('material opacity must be finite');
+    }
+    for (const [, entries] of attributeDicts) this.validateAttributeEntries(entries);
     const slot = this.newOfKnownClass('CMaterial', MATERIAL_SCHEMA);
-    this.preamble();
+    if (attributeDicts.length > 0) {
+      this.preambleWithRealAttrs(undefined, undefined, attributeDicts);
+    } else {
+      this.preamble();
+    }
     this.writeStr(name);
     this.pushU16(0); // texflag: solid color, no texture
     this.pushBytes(rgba);
@@ -1135,22 +1540,62 @@ class ArchiveWriter {
    * 8.0 x 16.0 for a brick) - the reader's own ground-truth-derived UV
    * formula divides a face's final UV by the material's applied
    * width/height, for a default-projected face exactly as much as a
-   * positioned (`frontUv`/`backUv`) one. Until 2026-08-28 this defaulted
-   * to a corrupted sentinel byte pattern instead (see
-   * _TEXTURE_H_SENTINEL's own comment) - confirmed via real SketchUp
-   * screenshots to render as a streaky, vertically-smeared texture
-   * regardless of projection mode.
+   * positioned (`frontUv`/`backUv`) one.
    *
    * `appliedWidth` and `opacity` are appended after `appliedHeight`
    * (rather than sitting next to it, matching Python's ordering) so an
    * existing positional call passing `appliedHeight` as the 5th argument
    * keeps meaning what it always meant. */
+  private static averageTextureRgba(
+    imageBytes: Uint8Array,
+    subtype: number
+  ): [number, number, number, number] {
+    if (subtype !== 4) return [255, 255, 255, 255];
+    try {
+      const { width, height, rgba } = decodePngRgba(imageBytes);
+      const count = width * height;
+      if (count <= 0 || rgba.length !== count * 4) return [255, 255, 255, 255];
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let sa = 0;
+      for (let i = 0; i < rgba.length; i += 4) {
+        sr += rgba[i];
+        sg += rgba[i + 1];
+        sb += rgba[i + 2];
+        sa += rgba[i + 3];
+      }
+      return [
+        Math.floor(sr / count),
+        Math.floor(sg / count),
+        Math.floor(sb / count),
+        Math.floor(sa / count),
+      ];
+    } catch {
+      return [255, 255, 255, 255];
+    }
+  }
+
   writeTexturedMaterial(
-    name: string, imageBytes: Uint8Array, texturePath: string, subtype: number,
-    appliedHeight?: number, appliedWidth?: number, opacity?: number
+    name: string,
+    imageBytes: Uint8Array,
+    texturePath: string,
+    subtype: number,
+    appliedHeight?: number,
+    appliedWidth?: number,
+    opacity?: number,
+    attributeDicts: ReadonlyArray<[string, AttributeDict]> = []
   ): number {
+    if (opacity !== undefined && !Number.isFinite(opacity)) {
+      throw new SkpWriteError('texture opacity must be finite');
+    }
+    for (const [, entries] of attributeDicts) this.validateAttributeEntries(entries);
     const slot = this.newOfKnownClass('CMaterial', MATERIAL_SCHEMA);
-    this.preamble();
+    if (attributeDicts.length > 0) {
+      this.preambleWithRealAttrs(undefined, undefined, attributeDicts);
+    } else {
+      this.preamble();
+    }
     this.writeStr(name);
     this.pushU16(1); // texflag: textured
     this.pushZeros(2); // texture-flag pad (v17+)
@@ -1172,9 +1617,10 @@ class ArchiveWriter {
     this.pushF64(appliedWidth !== undefined ? appliedWidth : 1.0);
     this.pushF64(appliedHeight !== undefined ? appliedHeight : 1.0);
     this.writeStr(texturePath);
-    // avg color: neutral opaque white (alpha 255 in both color slots, matching
-    // SketchUp's C SDK; colorization is gated on the u32 material-type field below).
-    this.pushBytes([255, 255, 255, 255, 0, 255, 255, 255, 255]);
+    const [avgR, avgG, avgB, avgA] = ArchiveWriter.averageTextureRgba(imageBytes, subtype);
+    // Image average RGBA, 0x00 separator, then material paint RGBA (alpha 255;
+    // colorization is gated on the u32 material-type field below).
+    this.pushBytes([avgR, avgG, avgB, avgA, 0, avgR, avgG, avgB, 255]);
     this.writeStr(''); // second name field - empty in ground truth
     this.pushU32(1);
     this.pushU32(0); // blob (colorize-related, ground truth: 1, 0)
@@ -1193,9 +1639,20 @@ class ArchiveWriter {
    * each top-level layer record contains a second, embedded pid - so
    * each layer consumes 2 pids, not 1. `withPids=false` (used only for
    * the layer a component definition embeds internally) omits both. */
-  writeLayer(name: string, withPids = true, hidden = false, rgba?: readonly [number, number, number, number]): number {
+  writeLayer(
+    name: string,
+    withPids = true,
+    hidden = false,
+    rgba?: readonly [number, number, number, number],
+    attributeDicts: ReadonlyArray<[string, AttributeDict]> = []
+  ): number {
+    for (const [, entries] of attributeDicts) this.validateAttributeEntries(entries);
     const slot = this.newOfKnownClass('CLayer', LAYER_SCHEMA);
-    this.preamble(withPids ? undefined : 0);
+    if (attributeDicts.length > 0) {
+      this.preambleWithRealAttrs(undefined, undefined, attributeDicts, withPids ? undefined : 0);
+    } else {
+      this.preamble(withPids ? undefined : 0);
+    }
     this.writeStr(name);
     const pid2 = withPids ? this.allocPid() : 0;
     // byte 0 is the hidden flag, bytes 1-2 are always zero (ground truth)
@@ -1218,7 +1675,7 @@ class ArchiveWriter {
     this.preamble(0); // structural container: ground truth carries no pid
     this.pushU16(0x8000 | CCAMERA_SLOT);
     this.alloc();
-    this.pushBytes(CAMERA_TEMPLATE);
+    this.pushBytes(THUMBNAIL_CAMERA_BODY);
     this.writeNull(); // no thumbnail image
   }
 
@@ -1248,7 +1705,13 @@ class ArchiveWriter {
 
   /** Close out a CComponentDefinition record: relationship count, GUID,
    * name, timestamp, behavior flags, and a default thumbnail. */
-  writeDefinitionTail(name: string, isGroup = false, guid?: number[]): number {
+  writeDefinitionTail(
+    name: string,
+    isGroup = false,
+    guid?: number[],
+    alwaysFacesCamera = false,
+    shadowsFaceSun = false
+  ): number {
     this.pushU32(0); // nrel: CRelationship count - always 0, not supported
     this.pushU16(0);
     this.pushBytes(guid ?? archiveUuid());
@@ -1256,12 +1719,15 @@ class ArchiveWriter {
     this.writeStr(''); // description - empty in ground truth
     this.writeStr(''); // second name field - empty in ground truth
     this.pushU32(Math.floor(Date.now() / 1000));
-    // 43-byte gap; byte -9 carries the always-faces-camera/shadows-face-sun
-    // behavior flags - both left off, matching neither being exposed yet.
+    // 43-byte gap; byte -9 (offset 34 of the 39-byte prefix) carries the
+    // always-faces-camera (bit 0) and shadows-face-sun (bit 1) behavior flags.
     // The last u32 is 1 for the definition of a group and 0 for a component's
     // (what SketchUp's own API reports as SUComponentType_Group).
+    const behaviorByte = (alwaysFacesCamera ? 1 : 0) | (shadowsFaceSun ? 2 : 0);
     const groupFlagPos = this.bytes.length + 39;
-    this.pushZeros(39);
+    this.pushZeros(34);
+    this.pushU8(behaviorByte);
+    this.pushZeros(4);
     this.pushU32(isGroup ? 1 : 0);
     this.writeThumbnail();
     // where that u32 sits, so a definition first closed as a component can be flagged later, when
@@ -1364,16 +1830,17 @@ class ArchiveWriter {
     closed: boolean,
     hiddenEdges = false, softEdges = false, smoothEdges = false,
     curveParams?: CurveParams,
-    polylineNumEdges?: number
+    polylineNumEdges?: number,
+    edgeLayer = 0
   ): [number[], number[], number] {
     const n = points.length;
     const pairCount = closed ? n : n - 1;
     type SegCurve = { kind: 'arc'; params: CurveParams; runId: number } | { kind: 'poly'; numEdges: number; runId: number };
     const curveForSeg: Array<SegCurve | undefined> = new Array(pairCount).fill(undefined);
-    if (curveParams !== undefined || polylineNumEdges !== undefined) {
+    if ((curveParams !== undefined || polylineNumEdges !== undefined) && pairCount >= 2) {
       const tempSlots = new Map<string, number>();
       let nextTemp = -1;
-      const simEdges = new Set<string>(edgeRegistry.keys());
+      const addedEdges = new Set<string>();
       const segIsNew = new Array<boolean>(pairCount).fill(false);
       for (let i = 0; i < pairCount; i++) {
         const k1 = vertexKey(points[i]);
@@ -1396,9 +1863,9 @@ class ArchiveWriter {
           }
         }
         const ek = edgeKey(s1, s2);
-        if (!simEdges.has(ek)) {
+        if (!edgeRegistry.has(ek) && !addedEdges.has(ek)) {
           segIsNew[i] = true;
-          simEdges.add(ek);
+          addedEdges.add(ek);
         }
       }
       let runs: number[][] = [];
@@ -1462,7 +1929,7 @@ class ArchiveWriter {
 
       const edgeSlot = this.newOfKnownClass('CEdge', 2);
       this.preamble();
-      this.drawbase(0, 0, hiddenEdges, softEdges, smoothEdges);
+      this.drawbase(0, edgeLayer, hiddenEdges, softEdges, smoothEdges);
       for (const [pt, vk] of [[p1, k1], [p2, k2]] as const) {
         const known = vertexSlots.get(vk);
         if (known === undefined) {
@@ -1508,17 +1975,29 @@ class ArchiveWriter {
     return newEntities;
   }
 
+  /** Write independent edges without assigning a curve to the chain. */
+  writeEdges(
+    points: readonly Point3[], vertexSlots: Map<string, number>, edgeRegistry: Map<string, [number, number]>,
+    options: AddPolylineOptions
+  ): number {
+    const [, , newEntities] = this.writeEdgeChain(
+      points, vertexSlots, edgeRegistry, options.closed ?? false,
+      options.hiddenEdges, options.softEdges, options.smoothEdges, undefined, undefined, options.layer
+    );
+    return newEntities;
+  }
+
   /** Write a freeform polyline curve - a chain of straight CEdge records
    * connecting `points` in order, all sharing one CCurve grouping, no
    * face. Returns how many new root-entity-list slots were consumed. */
   writePolyline(
     points: readonly Point3[], vertexSlots: Map<string, number>, edgeRegistry: Map<string, [number, number]>,
-    closed = false, hiddenEdges = false, softEdges = false, smoothEdges = false
+    closed = false, hiddenEdges = false, softEdges = false, smoothEdges = false, layer = 0
   ): number {
     const n = points.length;
     const pairCount = closed ? n : n - 1;
     const [, , newEntities] = this.writeEdgeChain(
-      points, vertexSlots, edgeRegistry, closed, hiddenEdges, softEdges, smoothEdges, undefined, pairCount
+      points, vertexSlots, edgeRegistry, closed, hiddenEdges, softEdges, smoothEdges, undefined, pairCount, layer
     );
     return newEntities;
   }
@@ -1526,7 +2005,9 @@ class ArchiveWriter {
   /** Write one planar face and return how many new root-entity-list
    * slots it consumed (edges newly declared, plus the face itself).
    * `points` form a closed polygon in order (do not repeat the first
-   * point). `holes`, if given, cuts out independent closed polygons -
+   * point). `holes`, if given, cuts out independent closed polygons,
+   * each saved wound opposite to the outer boundary as SketchUp saves
+   * it, whichever way it is passed -
    * ground truth (an SDK-authored window-in-a-wall face) shows a hole is
    * just another CLoop, distinguished only by its first flag byte (0
    * instead of 1). */
@@ -1571,7 +2052,8 @@ class ArchiveWriter {
     );
     let newEntities = edgeNewEntities;
     const holeLoops: Array<[number[], number[]]> = [];
-    for (const hole of holes) {
+    for (const passed of holes) {
+      const hole = woundOpposite(passed, [nx, ny, nz]);
       const [hEdgeSlots, hEdgeSenses, hNew] = this.writeEdgeChain(
         hole, vertexSlots, edgeRegistry, true, hiddenEdges, softEdges, smoothEdges, undefined
       );
@@ -1667,6 +2149,21 @@ function planeFromPolygon(points: readonly Point3[]): [number, number, number, n
     }
   }
   return [nx, ny, nz, d];
+}
+
+/** `hole` in the order SketchUp saves it: reversed when its Newell
+ * normal points the same way as `normal`, the outer boundary's. */
+function woundOpposite(hole: readonly Point3[], normal: readonly [number, number, number]): readonly Point3[] {
+  const n = hole.length;
+  let hx = 0, hy = 0, hz = 0;
+  for (let i = 0; i < n; i++) {
+    const [x0, y0, z0] = hole[i];
+    const [x1, y1, z1] = hole[(i + 1) % n];
+    hx += (y0 - y1) * (z0 + z1);
+    hy += (z0 - z1) * (x0 + x1);
+    hz += (x0 - x1) * (y0 + y1);
+  }
+  return hx * normal[0] + hy * normal[1] + hz * normal[2] > 0 ? [...hole].reverse() : hole;
 }
 
 /** Same fit/tolerance planeFromPolygon uses, but returns a bool for "not
@@ -1785,14 +2282,18 @@ function styleU32(v: number): number {
   return Math.trunc(v) >>> 0;
 }
 
-function patchDocumentPrefix(prefix: number[], options: NormalizedDocumentOptions): void {
-  const u = BLANK_DOC.unitOptionOffsets;
+function patchDocumentPrefix(
+  prefix: number[],
+  options: NormalizedDocumentOptions,
+  doc: BlankDocument = BLANK_DOC
+): void {
+  const u = doc.unitOptionOffsets;
   writeU32At(prefix, u.LengthPrecision, options.lengthPrecision);
   writeU32At(prefix, u.LengthFormat, 0); // LengthFormat: decimal
   writeU32At(prefix, u.LengthUnit, options.lengthUnit);
   writeU32At(prefix, u.AreaUnit, options.lengthUnit);
   writeU32At(prefix, u.VolumeUnit, options.lengthUnit);
-  for (const [id, offset, isBool] of BLANK_DOC.renderingOptionFields) {
+  for (const [id, offset, isBool] of doc.renderingOptionFields) {
     const v = options.styleItems.get(id);
     if (v === undefined) continue;
     if (isBool) {
@@ -1803,10 +2304,15 @@ function patchDocumentPrefix(prefix: number[], options: NormalizedDocumentOption
   }
 }
 
-function patchStyleItems(tail: number[], startPos: number, options: NormalizedDocumentOptions): void {
+function patchStyleItems(
+  tail: number[],
+  startPos: number,
+  options: NormalizedDocumentOptions,
+  doc: BlankDocument = BLANK_DOC
+): void {
   let pos = startPos;
   const dv = new DataView(new ArrayBuffer(8));
-  for (let i = 0; i < BLANK_DOC.styleItemCount; i++) {
+  for (let i = 0; i < doc.styleItemCount; i++) {
     const id = readU32At(tail, pos) | 0;
     const valid = readU32At(tail, pos + 4) !== 0;
     pos += 8;
@@ -1853,6 +2359,8 @@ export interface AddFaceOptions {
   attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
   /** Fan-triangulate a non-coplanar polygon instead of throwing. */
   autoTriangulate?: boolean;
+  /** Closed polygons cut out of the face. Pass each wound either way: it
+   * is saved wound opposite to the outer boundary, as SketchUp saves it. */
   holes?: Point3[][];
 }
 
@@ -1878,10 +2386,14 @@ export interface AddArcOptions {
 
 export interface AddPolylineOptions {
   closed?: boolean;
+  /** Layer slot (from `addLayer`) for every edge of the polyline; unset = Layer0. */
+  layer?: number;
   hiddenEdges?: boolean;
   softEdges?: boolean;
   smoothEdges?: boolean;
 }
+
+export type PolylineOptions = AddPolylineOptions;
 
 export interface GuideOptions {
   layer?: number;
@@ -1931,12 +2443,50 @@ export interface AddGroupInstanceOptions {
   hidden?: boolean;
 }
 
+export interface AddMaterialOptions {
+  opacity?: number;
+  attributes?: AttributeDict;
+  attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
+}
+
+export interface AddTextureMaterialOptions {
+  appliedWidth?: number;
+  appliedHeight?: number;
+  width?: number;
+  height?: number;
+  opacity?: number;
+  filename?: string;
+  attributes?: AttributeDict;
+  attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
+}
+
+export type TextureMaterialOptions = AddTextureMaterialOptions;
+
+export interface AddLayerOptions {
+  color?: readonly number[];
+  hidden?: boolean;
+  attributes?: AttributeDict;
+  attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
+}
+
+export interface CreateOptions {
+  attributes?: AttributeDict;
+  attributeDictName?: string;
+  attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
+}
+
 export interface AddComponentDefinitionOptions {
   attributes?: AttributeDict;
   attributeDictName?: string;
   attributeDicts?: ReadonlyArray<readonly [string, AttributeDict]>;
   /** Canonical UUID: 32 hex digits or 8-4-4-4-12, case-insensitive. Empty/omitted creates a new identity. */
   guid?: string;
+  isGroup?: boolean;
+  alwaysFacesCamera?: boolean;
+  shadowsFaceSun?: boolean;
 }
 
 export interface AddGroupOptions {
@@ -1998,11 +2548,7 @@ function prepareText(
     throw new SkpWriteError('string too long to encode');
   }
   const p = finitePoint3(point, 'addText');
-  const ld = finitePoint3(leader, 'addText');
-  const lb: Point3 = [p[0] + ld[0], p[1] + ld[1], p[2] + ld[2]];
-  if (!Number.isFinite(lb[0]) || !Number.isFinite(lb[1]) || !Number.isFinite(lb[2])) {
-    throw new SkpWriteError('addText coordinates must be finite');
-  }
+  const lb = finitePoint3(leader, 'addText');
   const rawLeaderType = options.leaderType ?? 2;
   const arrowType = options.arrowType ?? 3;
   if (
@@ -2064,6 +2610,44 @@ function resolveConstructionLineParams(
   return [p, [d[0] / dlen, d[1] / dlen, d[2] / dlen], -CLINE_INFINITE, CLINE_INFINITE];
 }
 
+function validateDimensionText(text: string): string {
+  if (typeof text !== 'string') {
+    throw new SkpWriteError('addDimension: text must be a string');
+  }
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= text.length || text.charCodeAt(i + 1) < 0xdc00 || text.charCodeAt(i + 1) > 0xdfff) {
+        throw new SkpWriteError('addDimension: text contains an unpaired UTF-16 surrogate');
+      }
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new SkpWriteError('addDimension: text contains an unpaired UTF-16 surrogate');
+    }
+  }
+  if (text.length >= 0xffffffff) {
+    throw new SkpWriteError('string too long to encode');
+  }
+  return text;
+}
+
+function prepareSectionPlane(point: Point3, normal: Point3): [number, number, number, number] {
+  const p = finitePoint3(point, 'addSectionPlane');
+  const n = finitePoint3(normal, 'addSectionPlane');
+  const nlen = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+  if (!Number.isFinite(nlen) || nlen === 0.0) {
+    throw new SkpWriteError('addSectionPlane: normal must be nonzero');
+  }
+  const a = n[0] / nlen;
+  const b = n[1] / nlen;
+  const c = n[2] / nlen;
+  const d = -(a * p[0] + b * p[1] + c * p[2]);
+  if (!Number.isFinite(d)) {
+    throw new SkpWriteError('addSectionPlane: section plane offset must be finite');
+  }
+  return [a, b, c, d];
+}
+
 function attributeDictsFrom(
   attributes: AttributeDict | undefined,
   name: string,
@@ -2107,8 +2691,12 @@ export class ComponentDefinitionBuilder {
   private newEntityCount = 0;
   private closed = false;
   private groupPlacement?: GroupPlacement;
-  private groupFlagPos?: number;
+  /** @internal */
+  _groupFlagPos?: number;
   private guidBytes: number[];
+  private isGroupFlag: boolean;
+  private alwaysFacesCamera: boolean;
+  private shadowsFaceSun: boolean;
 
   /** @internal */
   constructor(
@@ -2117,7 +2705,10 @@ export class ComponentDefinitionBuilder {
     name: string,
     countPatchPos: number,
     groupPlacement?: GroupPlacement,
-    guidBytes?: number[]
+    guidBytes?: number[],
+    isGroupFlag = false,
+    alwaysFacesCamera = false,
+    shadowsFaceSun = false
   ) {
     this._skp = skp;
     this.slot = slot;
@@ -2125,6 +2716,9 @@ export class ComponentDefinitionBuilder {
     this.countPatchPos = countPatchPos;
     this.groupPlacement = groupPlacement;
     this.guidBytes = guidBytes ?? archiveUuid();
+    this.isGroupFlag = isGroupFlag || groupPlacement !== undefined;
+    this.alwaysFacesCamera = alwaysFacesCamera;
+    this.shadowsFaceSun = shadowsFaceSun;
   }
 
   private checkWritable(action: string): void {
@@ -2140,9 +2734,9 @@ export class ComponentDefinitionBuilder {
     this._skp._checkMaterialHandle(options.material, 'material');
     this._skp._checkMaterialHandle(options.backMaterial, 'backMaterial');
     this._skp._checkLayerHandle(options.layer);
-    const pts = points.map(toPoint3);
+    const pts = finitePoints(points, 'face');
     if (pts.length < 3) throw new SkpWriteError('a face needs at least 3 points');
-    const holes = (options.holes ?? []).map((h) => h.map(toPoint3));
+    const holes = (options.holes ?? []).map((h) => finitePoints(h, 'face hole'));
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._skp._appliedSizes.get(options.material) : undefined);
     const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._skp._appliedSizes.get(options.backMaterial) : undefined);
@@ -2167,6 +2761,8 @@ export class ComponentDefinitionBuilder {
     }
     const c = toPoint3(center);
     const n = normalize3(toPoint3(normal));
+    radius = positiveRadius(radius);
+    checkFiniteCurve(c, n, radius);
     const [u, w] = circleBasis(n);
     const xaxis: Point3 = [radius * u[0], radius * u[1], radius * u[2]];
     const curveParams: CurveParams = { center: c, normal: n, xaxis, startAngle: 0, endAngle: 2 * Math.PI, radius, numSegments };
@@ -2193,6 +2789,8 @@ export class ComponentDefinitionBuilder {
     }
     const c = toPoint3(center);
     const n = normalize3(toPoint3(normal));
+    radius = positiveRadius(radius);
+    checkFiniteCurve(c, n, radius, startAngle, endAngle);
     const [u, w] = circleBasis(n);
     const xaxis: Point3 = [radius * u[0], radius * u[1], radius * u[2]];
     const curveParams: CurveParams = { center: c, normal: n, xaxis, startAngle, endAngle, radius, numSegments };
@@ -2203,13 +2801,27 @@ export class ComponentDefinitionBuilder {
     );
   }
 
+  /** Join consecutive points without creating a curve. Existing edges keep their flags and layer. */
+  addEdges(points: readonly Point3[], options: AddPolylineOptions = {}): void {
+    this.checkWritable('edges');
+    this._skp._checkLayerHandle(options.layer);
+    const pts = finitePoints(points, 'edge');
+    if (pts.length < 2) throw new SkpWriteError('edges need at least 2 points');
+    const added = this._skp._definitionWriter().writeEdges(
+      pts, this.vertexSlots, this.edgeRegistry, options
+    );
+    this.newEntityCount += added;
+  }
+
   addPolyline(points: readonly Point3[], options: AddPolylineOptions = {}): void {
     this.checkWritable('polylines');
-    const pts = points.map(toPoint3);
+    this._skp._checkLayerHandle(options.layer);
+    const pts = finitePoints(points, 'polyline');
     if (pts.length < 2) throw new SkpWriteError('a polyline needs at least 2 points');
     this.newEntityCount += this._skp._definitionWriter().writePolyline(
       pts, this.vertexSlots, this.edgeRegistry,
-      options.closed ?? false, options.hiddenEdges ?? false, options.softEdges ?? false, options.smoothEdges ?? false
+      options.closed ?? false, options.hiddenEdges ?? false, options.softEdges ?? false, options.smoothEdges ?? false,
+      options.layer ?? 0
     );
   }
 
@@ -2237,6 +2849,14 @@ export class ComponentDefinitionBuilder {
     this.newEntityCount += 1;
   }
 
+  /** Add a section plane inside this component definition. */
+  addSectionPlane(point: Point3, normal: Point3, options: SectionPlaneOptions = {}): void {
+    this.checkWritable('section planes');
+    this._skp._checkLayerHandle(options.layer);
+    this._skp._definitionWriter().writeSectionPlane(toPoint3(point), toPoint3(normal), options);
+    this.newEntityCount += 1;
+  }
+
   /** Place one instance of another, already-closed component definition
    * inside this one - the same nesting real SketchUp supports.
    * `definition` must come from this same builder, and be a different,
@@ -2253,10 +2873,11 @@ export class ComponentDefinitionBuilder {
     if (definition === (this as unknown as ComponentDefinitionBuilder)) {
       throw new SkpWriteError(`component definition ${JSON.stringify(this.name)} cannot nest an instance of itself`);
     }
-    const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
+    const translation: Point3 = options.translation ?? [0, 0, 0];
+    const matrix3x3 = resolvePlacement(translation, options.matrix3x3, options.rotation);
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     this.newEntityCount += this._skp._definitionWriter().writeInstance(
-      definition.slot, options.name ?? definition.name, options.translation ?? [0, 0, 0], matrix3x3,
+      definition.slot, options.name ?? definition.name, translation, matrix3x3,
       options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false
     );
   }
@@ -2277,14 +2898,15 @@ export class ComponentDefinitionBuilder {
     if (definition === (this as unknown as ComponentDefinitionBuilder)) {
       throw new SkpWriteError(`component definition ${JSON.stringify(this.name)} cannot nest a group instance of itself`);
     }
-    const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
+    const translation: Point3 = options.translation ?? [0, 0, 0];
+    const matrix3x3 = resolvePlacement(translation, options.matrix3x3, options.rotation);
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     this.newEntityCount += this._skp._definitionWriter().writeGroup(
-      definition.slot, options.name ?? definition.name, options.translation ?? [0, 0, 0], matrix3x3,
+      definition.slot, options.name ?? definition.name, translation, matrix3x3,
       options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false
     );
     // the definition behind a group is a group's definition to SketchUp: flag it (it closed earlier in the same definition buffer, which is only copied out on save). A definition placed both as a group and as a component instance reads as a group.
-    if (definition.groupFlagPos !== undefined) this._skp._patchDefinitionCount(definition.groupFlagPos, 1);
+    if (definition._groupFlagPos !== undefined) this._skp._patchDefinitionCount(definition._groupFlagPos, 1);
   }
 
   /** Add a FREE linear dimension between two explicit points (inches,
@@ -2330,7 +2952,13 @@ export class ComponentDefinitionBuilder {
     }
     const writer = this._skp._definitionWriter();
     this._skp._patchDefinitionCount(this.countPatchPos, this.newEntityCount);
-    this.groupFlagPos = writer.writeDefinitionTail(this.name, this.groupPlacement !== undefined, this.guidBytes);
+    this._groupFlagPos = writer.writeDefinitionTail(
+      this.name,
+      this.isGroupFlag,
+      this.guidBytes,
+      this.alwaysFacesCamera,
+      this.shadowsFaceSun
+    );
     this.closed = true;
     this._skp._clearOpenDefinition();
     if (this.groupPlacement !== undefined) {
@@ -2345,19 +2973,21 @@ export class ComponentDefinitionBuilder {
  * `.skp` file. Construct via `create()`, not directly.
  */
 export class SkpBuilder {
+  private doc: BlankDocument;
   private data: Uint8Array;
-  private materialInsertPos = BLANK_DOC.materialInsertPos;
-  private base = BLANK_DOC.materialBaseSlot;
-  private layerCountPos = BLANK_DOC.layerCountPos;
-  private origLayerCount = BLANK_DOC.origLayerCount;
-  private layerInsertPos = BLANK_DOC.layerInsertPos;
-  private defCountPos = BLANK_DOC.defCountPos;
-  private origDefCount = BLANK_DOC.origDefCount;
-  private rootCountPos = BLANK_DOC.rootCountPos;
-  private origRootCount = BLANK_DOC.origRootCount;
-  private tailPos = BLANK_DOC.tailPos;
-  private scaffoldNextSlot = BLANK_DOC.scaffoldNextSlot;
-  private scaffoldClassSlot: Record<string, number> = { ...BLANK_DOC.scaffoldClassSlot };
+  private materialInsertPos: number;
+  private base: number;
+  private layerCountPos: number;
+  private origLayerCount: number;
+  private layerInsertPos: number;
+  private defCountPos: number;
+  private origDefCount: number;
+  private rootCountPos: number;
+  private origRootCount: number;
+  private tailPos: number;
+  private scaffoldNextSlot: number;
+  private scaffoldClassSlot: Record<string, number>;
+  private dimFontPayload: Uint8Array;
 
   private materialWriter: ArchiveWriter;
   /** Every material registered so far, by name - populated by
@@ -2367,12 +2997,13 @@ export class SkpBuilder {
   readonly _appliedSizes = new Map<number, [number, number]>();
   private materialCount = 0;
 
-  private layerWriterBase = BLANK_DOC.layerWriterBaseSlot;
+  private layerWriterBase: number;
   private layerWriter: ArchiveWriter | null = null;
   private layerWriterStart: number | null = null;
   /** Every layer registered so far, by name - populated by addLayer. */
   readonly layersByName = new Map<string, number>();
   private layerCount = 0;
+  private scenes: StoredScene[] = [];
 
   private definitionWriterInstance: ArchiveWriter | null = null;
   private definitionWriterStart: number | null = null;
@@ -2391,16 +3022,41 @@ export class SkpBuilder {
   /** First persistent id this builder hands out: the blank document's initial counter. */
   private pidStart: number;
 
-  constructor() {
-    this.data = BLANK_DOC.data;
-    // Materials always start allocating at `base`, the same slot the
-    // (possibly absent) material section would have occupied.
-    //
-    // Persistent IDs run in ONE sequence across every section of the file,
-    // continuing from the blank document's initial counter (a u64 at
-    // PID_COUNTER_POS).
-    this.pidStart = readU64(this.data, PID_COUNTER_POS);
-    this.materialWriter = new ArchiveWriter(this.base, {}, this.pidStart);
+  constructor(doc: BlankDocument = BLANK_DOC, preserveDocGuid = false) {
+    this.doc = doc;
+    let hasCustomDocGuid = preserveDocGuid;
+    if (!hasCustomDocGuid && doc !== BLANK_DOC) {
+      for (let i = 0; i < 16; i++) {
+        if (doc.data[doc.modelGuidOffset + i] !== BLANK_DOC.data[BLANK_DOC.modelGuidOffset + i]) {
+          hasCustomDocGuid = true;
+          break;
+        }
+      }
+    }
+    this.modelGuid = hasCustomDocGuid ? null : archiveUuid('');
+    this.data = doc.data;
+    this.materialInsertPos = doc.materialInsertPos;
+    this.base = doc.materialBaseSlot;
+    this.layerCountPos = doc.layerCountPos;
+    this.origLayerCount = doc.origLayerCount;
+    this.layerInsertPos = doc.layerInsertPos;
+    this.defCountPos = doc.defCountPos;
+    this.origDefCount = doc.origDefCount;
+    this.rootCountPos = doc.rootCountPos;
+    this.origRootCount = doc.origRootCount;
+    this.tailPos = doc.tailPos;
+    this.scaffoldNextSlot = doc.scaffoldNextSlot;
+    this.scaffoldClassSlot = { ...doc.scaffoldClassSlot };
+    this.layerWriterBase = doc.layerWriterBaseSlot;
+    this.dimFontPayload = packSkFontBody(
+      doc.dimFontName,
+      doc.dimFontPointSize,
+      doc.dimFontFlags,
+      doc.dimFontUseWorldSize,
+      doc.dimFontWorldSize
+    );
+    this.pidStart = readU64(this.data, doc.pidCounterOffset);
+    this.materialWriter = new ArchiveWriter(this.base, {}, this.pidStart, this.dimFontPayload);
   }
 
   /** The next free persistent ID: sections are written in order (materials,
@@ -2443,7 +3099,7 @@ export class SkpBuilder {
     this.documentOptions = { lengthUnit, lengthPrecision, styleItems };
   }
 
-  addMaterial(name: string, rgba: readonly number[], opacity?: number): number {
+  addMaterial(name: string, rgba: readonly number[], opacityOrOptions?: number | AddMaterialOptions): number {
     if (this.geometryWriter !== null) throw new SkpWriteError('addMaterial must be called before any addFace calls');
     if (this.layerWriter !== null) throw new SkpWriteError('addMaterial must be called before any addLayer calls');
     if (this.definitionWriterInstance !== null) {
@@ -2455,7 +3111,20 @@ export class SkpBuilder {
     if (full.length !== 4 || !full.every((c) => Number.isInteger(c) && c >= 0 && c <= 255)) {
       throw new SkpWriteError('rgba must be 3 or 4 integers in 0-255');
     }
-    const slot = this.materialWriter.writeMaterial(name, full as [number, number, number, number], opacity);
+    const opts: AddMaterialOptions =
+      typeof opacityOrOptions === 'number' ? { opacity: opacityOrOptions } : (opacityOrOptions ?? {});
+    let opacity = opts.opacity;
+    if (full[3] < 255) {
+      if (opacity === undefined) opacity = full[3] / 255.0;
+      full = [full[0], full[1], full[2], 255];
+    }
+    const attributeDicts = attributeDictsFrom(opts.attributes, opts.attributeDictName ?? 'attributes', opts.attributeDicts);
+    const slot = this.materialWriter.writeMaterial(
+      name,
+      full as [number, number, number, number],
+      opacity,
+      attributeDicts
+    );
     this.materialsByName.set(name, slot);
     this.materialCount += 1;
     return slot;
@@ -2481,8 +3150,13 @@ export class SkpBuilder {
    * `appliedHeight` as the 4th argument keeps meaning what it always
    * meant. */
   addTextureMaterial(
-    name: string, imageBytes: Uint8Array, texturePath = '',
-    appliedHeight?: number, appliedWidth?: number, opacity?: number
+    name: string,
+    imageBytes: Uint8Array,
+    texturePath = '',
+    appliedHeight?: number,
+    appliedWidth?: number,
+    opacity?: number,
+    options: Omit<AddMaterialOptions, 'opacity'> = {}
   ): number {
     if (this.geometryWriter !== null) {
       throw new SkpWriteError('addTextureMaterial must be called before any addFace calls');
@@ -2495,8 +3169,20 @@ export class SkpBuilder {
     }
     if (this.materialsByName.has(name)) return this.materialsByName.get(name)!;
     const subtype = detectImageSubtype(imageBytes);
+    const attributeDicts = attributeDictsFrom(
+      options.attributes,
+      options.attributeDictName ?? 'attributes',
+      options.attributeDicts
+    );
     const slot = this.materialWriter.writeTexturedMaterial(
-      name, imageBytes, texturePath, subtype, appliedHeight, appliedWidth, opacity
+      name,
+      imageBytes,
+      texturePath,
+      subtype,
+      appliedHeight,
+      appliedWidth,
+      opacity,
+      attributeDicts
     );
     this.materialsByName.set(name, slot);
     this._appliedSizes.set(slot, [appliedWidth ?? 1.0, appliedHeight ?? 1.0]);
@@ -2504,7 +3190,68 @@ export class SkpBuilder {
     return slot;
   }
 
-  addLayer(name: string, options: { color?: readonly number[]; hidden?: boolean } = {}): number {
+  /** Register an image-textured material from PNG, JPEG, or TIFF bytes in
+   * memory using an options object. An omitted `options.filename` stores
+   * `name` plus `.png`, `.jpg`, or `.tif` according to the detected format. */
+  addTextureMaterialBytes(
+    name: string,
+    imageBytes: Uint8Array,
+    options: AddTextureMaterialOptions = {}
+  ): number {
+    if (this.geometryWriter !== null) {
+      throw new SkpWriteError('addTextureMaterialBytes must be called before any addFace calls');
+    }
+    if (this.layerWriter !== null) {
+      throw new SkpWriteError('addTextureMaterialBytes must be called before any addLayer calls');
+    }
+    if (this.definitionWriterInstance !== null) {
+      throw new SkpWriteError('addTextureMaterialBytes must be called before any addComponentDefinition calls');
+    }
+    if (this.materialsByName.has(name)) return this.materialsByName.get(name)!;
+    if (imageBytes.length === 0) {
+      throw new SkpWriteError(`empty texture image bytes for material: ${name}`);
+    }
+    const subtype = detectImageSubtype(imageBytes);
+    const ext = subtype === 1 ? '.jpg' : subtype === 3 ? '.tif' : '.png';
+    const storedPath = options.filename !== undefined ? options.filename : `${name}${ext}`;
+    const appliedWidth =
+      options.appliedWidth !== undefined
+        ? options.appliedWidth
+        : options.width !== undefined && options.width > 0
+          ? options.width
+          : undefined;
+    const appliedHeight = options.appliedHeight ?? options.height;
+    const attributeDicts = attributeDictsFrom(
+      options.attributes,
+      options.attributeDictName ?? 'attributes',
+      options.attributeDicts
+    );
+    const slot = this.materialWriter.writeTexturedMaterial(
+      name,
+      imageBytes,
+      storedPath,
+      subtype,
+      appliedHeight,
+      appliedWidth,
+      options.opacity,
+      attributeDicts
+    );
+    this.materialsByName.set(name, slot);
+    this._appliedSizes.set(slot, [appliedWidth ?? 1.0, appliedHeight ?? 1.0]);
+    this.materialCount += 1;
+    return slot;
+  }
+
+  /** @internal Bind `"Layer0"` in `layersByName` to the scaffold's built-in `Layer0` slot (shifted by materials). */
+  _registerBuiltInLayer0(): number {
+    const materialShift = this.materialWriter.nextSlot - this.base;
+    const rawSlot = (this.data[this.doc.activeLayerRefPos] | (this.data[this.doc.activeLayerRefPos + 1] << 8)) & 0x7fff;
+    const slot = rawSlot + materialShift;
+    this.layersByName.set('Layer0', slot);
+    return slot;
+  }
+
+  addLayer(name: string, options: AddLayerOptions = {}): number {
     if (this.geometryWriter !== null) throw new SkpWriteError('addLayer must be called before any addFace calls');
     if (this.definitionWriterInstance !== null) {
       throw new SkpWriteError('addLayer must be called before any addComponentDefinition calls');
@@ -2519,12 +3266,22 @@ export class SkpBuilder {
       }
       rgba = c as [number, number, number, number];
     }
+    const attributeDicts = attributeDictsFrom(
+      options.attributes,
+      options.attributeDictName ?? 'attributes',
+      options.attributeDicts
+    );
     if (this.layerWriter === null) {
       const materialShift = this.materialWriter.nextSlot - this.base;
       this.layerWriterStart = this.layerWriterBase + materialShift;
-      this.layerWriter = new ArchiveWriter(this.layerWriterStart, this.materialShiftedClassSlot(), this.materialWriter.nextPid);
+      this.layerWriter = new ArchiveWriter(
+        this.layerWriterStart,
+        this.materialShiftedClassSlot(),
+        this.materialWriter.nextPid,
+        this.dimFontPayload
+      );
     }
-    const slot = this.layerWriter.writeLayer(name, true, options.hidden ?? false, rgba);
+    const slot = this.layerWriter.writeLayer(name, true, options.hidden ?? false, rgba, attributeDicts);
     this.layersByName.set(name, slot);
     this.layerCount += 1;
     return slot;
@@ -2585,9 +3342,14 @@ export class SkpBuilder {
   }
 
   private startDefinition(
-    name: string, caller: string, groupPlacement?: GroupPlacement,
+    name: string,
+    caller: string,
+    groupPlacement?: GroupPlacement,
     attributeDicts: ReadonlyArray<[string, AttributeDict]> = [],
-    guidBytes?: number[]
+    guidBytes?: number[],
+    isGroup = false,
+    alwaysFacesCamera = false,
+    shadowsFaceSun = false
   ): ComponentDefinitionBuilder {
     if (this.geometryWriter !== null) {
       throw new SkpWriteError(`${caller} must be called before any addFace/addInstance calls`);
@@ -2603,12 +3365,23 @@ export class SkpBuilder {
       this.definitionWriterInstance = new ArchiveWriter(
         this.definitionWriterStart,
         this.postLayerClassSlot(),
-        this.nextPid()
+        this.nextPid(),
+        this.dimFontPayload
       );
     }
     const [slot, countPatchPos] = this.definitionWriterInstance.writeDefinitionHeader(attributeDicts);
     this.definitionCount += 1;
-    const comp = new ComponentDefinitionBuilder(this, slot, name, countPatchPos, groupPlacement, guidBytes);
+    const comp = new ComponentDefinitionBuilder(
+      this,
+      slot,
+      name,
+      countPatchPos,
+      groupPlacement,
+      guidBytes,
+      isGroup,
+      alwaysFacesCamera,
+      shadowsFaceSun
+    );
     this.openDefinition = comp;
     return comp;
   }
@@ -2633,7 +3406,16 @@ export class SkpBuilder {
   ): ComponentDefinitionBuilder {
     const guidBytes = archiveUuid(options.guid);
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
-    const def = this.startDefinition(name, 'addComponentDefinition', undefined, attributeDicts, guidBytes);
+    const def = this.startDefinition(
+      name,
+      'addComponentDefinition',
+      undefined,
+      attributeDicts,
+      guidBytes,
+      options.isGroup ?? false,
+      options.alwaysFacesCamera ?? false,
+      options.shadowsFaceSun ?? false
+    );
     build(def);
     def._close();
     return def;
@@ -2652,10 +3434,11 @@ export class SkpBuilder {
   addGroup(build: (def: ComponentDefinitionBuilder) => void, options: AddGroupOptions = {}): ComponentDefinitionBuilder {
     this._checkMaterialHandle(options.material, 'material');
     this._checkLayerHandle(options.layer);
-    const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
+    const translation: Point3 = options.translation ?? [0, 0, 0];
+    const matrix3x3 = resolvePlacement(translation, options.matrix3x3, options.rotation);
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     const placement: GroupPlacement = [
-      options.translation ?? [0, 0, 0], matrix3x3, options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false,
+      translation, matrix3x3, options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false,
     ];
     const def = this.startDefinition(options.name ?? 'Group', 'addGroup', placement);
     build(def);
@@ -2684,14 +3467,48 @@ export class SkpBuilder {
         `component definition ${JSON.stringify(definition.name)} belongs to a different builder (a different create() call) - its slot number is meaningless here`
       );
     }
-    const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
+    const translation: Point3 = options.translation ?? [0, 0, 0];
+    const matrix3x3 = resolvePlacement(translation, options.matrix3x3, options.rotation);
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     this.ensureGeometryWriter();
     this.newEntityCount += (this.geometryWriter as ArchiveWriter).writeInstance(
-      definition.slot, options.name ?? definition.name, options.translation ?? [0, 0, 0], matrix3x3,
+      definition.slot, options.name ?? definition.name, translation, matrix3x3,
       options.material ?? 0, options.layer ?? 0, attributeDicts, options.hidden ?? false
     );
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
+  }
+
+  /** Place one root-level `CGroup` referencing an already-closed `definition` and flag `definition` as a group. */
+  addGroupInstance(definition: ComponentDefinitionBuilder, options: AddGroupInstanceOptions = {}): void {
+    this._checkMaterialHandle(options.material, 'material');
+    this._checkLayerHandle(options.layer);
+    if (definition._skp !== this) {
+      throw new SkpWriteError(
+        `component definition ${JSON.stringify(definition.name)} belongs to a different builder (a different create() call) - its slot number is meaningless here`
+      );
+    }
+    const translation: Point3 = options.translation ?? [0, 0, 0];
+    const matrix3x3 = resolvePlacement(translation, options.matrix3x3, options.rotation);
+    const attributeDicts = attributeDictsFrom(
+      options.attributes,
+      options.attributeDictName ?? 'attributes',
+      options.attributeDicts
+    );
+    this.ensureGeometryWriter();
+    if (definition._groupFlagPos !== undefined) {
+      this._patchDefinitionCount(definition._groupFlagPos, 1);
+    }
+    this.newEntityCount += (this.geometryWriter as ArchiveWriter).writeGroup(
+      definition.slot,
+      options.name ?? definition.name,
+      translation,
+      matrix3x3,
+      options.material ?? 0,
+      options.layer ?? 0,
+      attributeDicts,
+      options.hidden ?? false
+    );
+    this.faceCount += 1;
   }
 
   /** Place a SketchUp Image entity (File > Import > Image) - a picture
@@ -2734,6 +3551,8 @@ export class SkpBuilder {
    * orientation/texture all confirmed correct there - see CHECKLIST.md). */
   addImage(imageBytes: Uint8Array, width: number, height: number, options: AddImageOptions = {}): void {
     this._checkLayerHandle(options.layer);
+    const translation: Point3 = options.translation ?? [0, 0, 0];
+    const matrix3x3 = resolvePlacement(translation, options.matrix3x3, options.rotation);
     const mat = this.addTextureMaterial(`__openskp_image_${this.materialCount}`, imageBytes, options.texturePath ?? '');
     const imageDef = this.addComponentDefinition(`Image${this.definitionCount}`, (def) => {
       // Standard (0,0)-at-bottom-left, V increasing upward - no vertical
@@ -2753,10 +3572,9 @@ export class SkpBuilder {
         }
       );
     });
-    const matrix3x3 = resolveMatrix3x3(options.matrix3x3, options.rotation);
     this.ensureGeometryWriter();
     this.newEntityCount += (this.geometryWriter as ArchiveWriter).writeImage(
-      imageDef.slot, options.translation ?? [0, 0, 0], matrix3x3, options.layer ?? 0, options.hidden ?? false
+      imageDef.slot, translation, matrix3x3, options.layer ?? 0, options.hidden ?? false
     );
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
   }
@@ -2776,8 +3594,12 @@ export class SkpBuilder {
     this.geometryWriter = new ArchiveWriter(
       this.scaffoldNextSlot + materialShift + this.layerShift() + this.definitionShift(),
       this.postDefinitionClassSlot(),
-      this.nextPid()
+      this.nextPid(),
+      this.dimFontPayload
     );
+    if (this.definitionWriterInstance !== null) {
+      this.geometryWriter.dimFontSlot = this.definitionWriterInstance.dimFontSlot;
+    }
     // Flush any groups that closed earlier, in the order they were
     // created - deferred until now so closing one group doesn't lock in
     // root-level slot numbering before a later addGroup/
@@ -2797,9 +3619,9 @@ export class SkpBuilder {
     this._checkMaterialHandle(options.material, 'material');
     this._checkMaterialHandle(options.backMaterial, 'backMaterial');
     this._checkLayerHandle(options.layer);
-    const pts = points.map(toPoint3);
+    const pts = finitePoints(points, 'face');
     if (pts.length < 3) throw new SkpWriteError('a face needs at least 3 points');
-    const holes = (options.holes ?? []).map((h) => h.map(toPoint3));
+    const holes = (options.holes ?? []).map((h) => finitePoints(h, 'face hole'));
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._appliedSizes.get(options.material) : undefined);
     const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._appliedSizes.get(options.backMaterial) : undefined);
@@ -2827,6 +3649,8 @@ export class SkpBuilder {
     }
     const c = toPoint3(center);
     const n = normalize3(toPoint3(normal));
+    radius = positiveRadius(radius);
+    checkFiniteCurve(c, n, radius);
     const attributeDicts = attributeDictsFrom(options.attributes, options.attributeDictName ?? 'attributes', options.attributeDicts);
     const frontUv = scalePins(options.frontUv, options.material !== undefined ? this._appliedSizes.get(options.material) : undefined);
     const backUv = scalePins(options.backUv, options.backMaterial !== undefined ? this._appliedSizes.get(options.backMaterial) : undefined);
@@ -2857,6 +3681,8 @@ export class SkpBuilder {
     }
     const c = toPoint3(center);
     const n = normalize3(toPoint3(normal));
+    radius = positiveRadius(radius);
+    checkFiniteCurve(c, n, radius, startAngle, endAngle);
     this.ensureGeometryWriter();
     const [u, w] = circleBasis(n);
     const xaxis: Point3 = [radius * u[0], radius * u[1], radius * u[2]];
@@ -2869,15 +3695,30 @@ export class SkpBuilder {
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
   }
 
+  /** Join consecutive points without creating a curve. Existing edges keep their flags and layer. */
+  addEdges(points: readonly Point3[], options: AddPolylineOptions = {}): void {
+    this._checkLayerHandle(options.layer);
+    const pts = finitePoints(points, 'edge');
+    if (pts.length < 2) throw new SkpWriteError('edges need at least 2 points');
+    this.ensureGeometryWriter();
+    const added = (this.geometryWriter as ArchiveWriter).writeEdges(
+      pts, this.vertexSlots, this.edgeRegistry, options
+    );
+    this.newEntityCount += added;
+    if (added > 0) this.faceCount += 1; // Allow an edge-only model in toBytes.
+  }
+
   /** Add one freeform polyline curve - a chain of straight edges grouped
    * into one genuine SketchUp "Curve" entity, no face. */
   addPolyline(points: readonly Point3[], options: AddPolylineOptions = {}): void {
-    const pts = points.map(toPoint3);
+    this._checkLayerHandle(options.layer);
+    const pts = finitePoints(points, 'polyline');
     if (pts.length < 2) throw new SkpWriteError('a polyline needs at least 2 points');
     this.ensureGeometryWriter();
     this.newEntityCount += (this.geometryWriter as ArchiveWriter).writePolyline(
       pts, this.vertexSlots, this.edgeRegistry,
-      options.closed ?? false, options.hiddenEdges ?? false, options.softEdges ?? false, options.smoothEdges ?? false
+      options.closed ?? false, options.hiddenEdges ?? false, options.softEdges ?? false, options.smoothEdges ?? false,
+      options.layer ?? 0
     );
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
   }
@@ -2896,6 +3737,7 @@ export class SkpBuilder {
     options: DimensionOptions = {}
   ): void {
     this._checkLayerHandle(options.layer);
+    validateDimensionText(options.text ?? '');
     const a = toPoint3(p1);
     const b = toPoint3(p2);
     if (typeof offsetOrVector === 'number') {
@@ -2990,11 +3832,142 @@ export class SkpBuilder {
    * with the given `normal` (need not be unit length), matching
    * `Entities#add_section_plane([point, normal])`. See
    * ArchiveWriter.writeSectionPlane for the record's ground truth. */
-  addSectionPlane(point: Point3, normal: Point3): void {
+  addSectionPlane(point: Point3, normal: Point3, options: SectionPlaneOptions = {}): void {
+    this._checkLayerHandle(options.layer);
+    prepareSectionPlane(toPoint3(point), toPoint3(normal));
     this.ensureGeometryWriter();
-    (this.geometryWriter as ArchiveWriter).writeSectionPlane(toPoint3(point), toPoint3(normal));
+    (this.geometryWriter as ArchiveWriter).writeSectionPlane(toPoint3(point), toPoint3(normal), options);
     this.newEntityCount += 1;
     this.faceCount += 1; // reuses the "at least one root entity" check in toBytes
+  }
+
+  /**
+   * Add a scene (SketchUp's Scenes tabs; a "page" in the SDK): a named camera
+   * plus the layers (tags) it hides. Captures everything (flags `0x7F`), keeps
+   * insertion order, and selects the first scene without changing the model
+   * start camera.
+   */
+  addScene(
+    name: string,
+    eye: Point3,
+    target: Point3,
+    upOrOptions?: Point3 | AddSceneOptions,
+    maybeOptions?: AddSceneOptions
+  ): void {
+    let upArg: Point3 | undefined;
+    let opts: AddSceneOptions = {};
+    if (Array.isArray(upOrOptions)) {
+      upArg = upOrOptions as Point3;
+      opts = maybeOptions ?? {};
+    } else if (upOrOptions !== undefined) {
+      opts = upOrOptions as AddSceneOptions;
+      upArg = opts.up;
+    }
+    if (typeof name !== 'string' || name.length === 0) {
+      throw new SkpWriteError('a scene needs a name');
+    }
+    checkNoUnpairedSurrogateText(name, 'scene name');
+    if (name.length >= 0xff) {
+      throw new SkpWriteError('scene name too long to encode (255 char limit)');
+    }
+    if (this.scenes.some((s) => s.name === name)) {
+      throw new SkpWriteError(`a scene named ${JSON.stringify(name)} already exists`);
+    }
+    const known = new Set(this.layersByName.values());
+    const seen = new Set<number>();
+    const hidden: number[] = [];
+    const unknown: number[] = [];
+    if (opts.hiddenLayers !== undefined) {
+      for (const h of opts.hiddenLayers) {
+        if (!Number.isInteger(h) || !known.has(h)) {
+          unknown.push(h);
+        } else if (!seen.has(h)) {
+          seen.add(h);
+          hidden.push(h);
+        }
+      }
+    }
+    if (unknown.length > 0) {
+      throw new SkpWriteError(`hidden_layers has handles addLayer never returned: ${JSON.stringify(unknown)}`);
+    }
+    const eyePt = toPoint3(eye);
+    const targetPt = toPoint3(target);
+    const fov = opts.fov !== undefined ? Number(opts.fov) : 35.0;
+    const orthoHeight = opts.orthoHeight !== undefined ? Number(opts.orthoHeight) : 200.0;
+    const perspective = opts.perspective ?? true;
+    const upPtRaw = upArg !== undefined ? toPoint3(upArg) : undefined;
+    const nums = [...eyePt, ...targetPt, fov, orthoHeight, ...(upPtRaw ?? [])];
+    if (!nums.every((v) => Number.isFinite(v))) {
+      throw new SkpWriteError('scene camera values must be finite numbers');
+    }
+    const dx = targetPt[0] - eyePt[0];
+    const dy = targetPt[1] - eyePt[1];
+    const dz = targetPt[2] - eyePt[2];
+    const dlen = Math.hypot(dx, dy, dz);
+    if (dlen === 0 || !Number.isFinite(dlen)) {
+      throw new SkpWriteError('scene camera eye and target coincide');
+    }
+    const upPt = upPtRaw ?? defaultSceneUp(eyePt, targetPt);
+    const cx = dy * upPt[2] - dz * upPt[1];
+    const cy = dz * upPt[0] - dx * upPt[2];
+    const cz = dx * upPt[1] - dy * upPt[0];
+    if (Math.hypot(cx, cy, cz) <= 1e-9 * dlen * Math.max(Math.hypot(upPt[0], upPt[1], upPt[2]), 1e-300)) {
+      throw new SkpWriteError('scene up vector is zero or parallel to the view direction');
+    }
+    if (!(fov > 0 && fov < 180)) {
+      throw new SkpWriteError('scene field of view must be between 0 and 180 degrees');
+    }
+    if (!(orthoHeight > 0)) {
+      throw new SkpWriteError('scene ortho_height must be positive');
+    }
+    this.scenes.push({
+      name,
+      eye: eyePt,
+      target: targetPt,
+      up: upPt,
+      perspective,
+      fov,
+      orthoHeight,
+      hiddenLayers: hidden,
+    });
+  }
+
+  private serializeScenes(
+    firstSlot: number,
+    nextPid: number,
+    patchedPrefix: readonly number[],
+    patchedTail: readonly number[]
+  ): SceneBlock {
+    const doc = this.doc;
+    const roOff = doc.renderingOptionsOffset;
+    const roLen = doc.renderingOptionsLen;
+    const rendering = patchedPrefix.slice(roOff, roOff + roLen);
+    const shOff = doc.shadowInfoTailRel;
+    const shLen = doc.shadowInfoLen;
+    const shadow = patchedTail.slice(shOff, shOff + shLen);
+    const styleObject = patchedTail.slice(doc.styleObjectTailRel, doc.styleTailRefs[0]);
+    const styleOk =
+      styleObject.length >= STYLE_DECL_PREFIX.length &&
+      STYLE_DECL_PREFIX.every((b, idx) => styleObject[idx] === b);
+    if (rendering.length !== roLen || shadow.length !== shLen || !styleOk) {
+      throw new SkpWriteError('scaffold layout not as expected for scenes');
+    }
+    const sw = new ArchiveWriter(firstSlot, {}, nextPid, this.dimFontPayload);
+    const { firstSceneSlot, styleSlot, styleClassSlot } = sw.writeScenes(
+      this.scenes,
+      doc.ccameraSlot,
+      rendering,
+      shadow,
+      styleObject
+    );
+    return {
+      data: sw.bytes.view(),
+      slotsUsed: sw.nextSlot - firstSlot,
+      firstSceneSlot,
+      styleSlot,
+      styleClassSlot,
+      nextPid: sw.nextPid,
+    };
   }
 
   /** Return the finished file's bytes. */
@@ -3012,6 +3985,7 @@ export class SkpBuilder {
     const geometryInitialSlot = this.scaffoldNextSlot + materialShift + layerShift + definitionShift;
     const geometryShift = (this.geometryWriter as ArchiveWriter).nextSlot - geometryInitialSlot;
     const newRootCount = this.origRootCount + this.newEntityCount;
+    const totalTailShift = materialShift + layerShift + definitionShift + geometryShift;
 
     // Collect the archive's pieces and assemble them into one exact-size
     // buffer at the end: no intermediate number[] of the whole file.
@@ -3027,19 +4001,34 @@ export class SkpBuilder {
     // zero-material scaffold, not a gap that needs new bytes inserted.
     // Real SketchUp overwrites them in place rather than growing the
     // file by 4 extra bytes here.
-    const prefix = Array.from(this.data.subarray(0, this.materialInsertPos - 4));
+    const doc = this.doc;
+    const prefix = Array.from(this.data.subarray(0, doc.materialCountPos));
     if (this.modelGuid !== null) {
-      for (let i = 0; i < 16; i++) prefix[BLANK_DOC.modelGuidOffset + i] = this.modelGuid[i];
+      for (let i = 0; i < 16; i++) prefix[doc.modelGuidOffset + i] = this.modelGuid[i];
     }
     if (this.documentOptions !== null) {
-      patchDocumentPrefix(prefix, this.documentOptions);
+      patchDocumentPrefix(prefix, this.documentOptions, doc);
     }
+
+    const tail = Array.from(this.data.subarray(this.tailPos));
+    if (this.documentOptions !== null) {
+      patchStyleItems(tail, doc.savedStyleItemsTailRel, this.documentOptions, doc);
+      patchStyleItems(tail, doc.workingStyleItemsTailRel, this.documentOptions, doc);
+    }
+
+    let sceneBlock: SceneBlock | null = null;
+    if (this.scenes.length > 0) {
+      sceneBlock = this.serializeScenes(
+        this.scaffoldNextSlot + totalTailShift,
+        this.nextPid(),
+        prefix,
+        tail
+      );
+    }
+
     // The model's 64-bit next-persistent-ID counter: the next unused pid
     // after every section has allocated its entities.
-    writeU64At(prefix, PID_COUNTER_POS, this.nextPid());
-    for (let i = 0; i < ISO_CAMERA_PREFIX_PATCH.length; i++) {
-      prefix[ISO_CAMERA_PREFIX_OFFSET + i] = ISO_CAMERA_PREFIX_PATCH[i];
-    }
+    writeU64At(prefix, doc.pidCounterOffset, sceneBlock ? sceneBlock.nextPid : this.nextPid());
     out.push(prefix);
     out.push(u32Bytes(this.materialCount));
     out.push(this.materialWriter.bytes.view());
@@ -3057,7 +4046,7 @@ export class SkpBuilder {
     // needs +materialShift (never +layerShift - Layer0 itself never moves
     // just because more layers are appended after it).
     const middle2a = Array.from(this.data.subarray(this.layerInsertPos, this.defCountPos));
-    if (materialShift) shiftRef(middle2a, ACTIVE_LAYER_ANCHOR_REL, materialShift);
+    if (materialShift) shiftRef(middle2a, doc.activeLayerRefPos - doc.layerInsertPos, materialShift);
     out.push(middle2a);
 
     out.push(u32Bytes(this.origDefCount + this.definitionCount));
@@ -3071,33 +4060,54 @@ export class SkpBuilder {
     out.push(this.data.subarray(this.rootCountPos + 4, this.tailPos));
     out.push((this.geometryWriter as ArchiveWriter).bytes.view());
 
-    const tail = Array.from(this.data.subarray(this.tailPos));
-    if (this.documentOptions !== null) {
-      patchStyleItems(tail, BLANK_DOC.savedStyleItemsTailRel, this.documentOptions);
-      patchStyleItems(tail, BLANK_DOC.workingStyleItemsTailRel, this.documentOptions);
-    }
-    const totalTailShift = materialShift + layerShift + definitionShift + geometryShift;
-    // TAIL_REF_POSITIONS and ISO_CAMERA_TAIL_PATCHES's positions both
-    // index into this same tail buffer. A ref-shift that widens to the
-    // 6-byte escape form grows the buffer at that point, pushing every
-    // later position forward - so every action is applied in ascending
-    // original-offset order, tracking that growth.
-    const isoPatches = new Map(ISO_CAMERA_TAIL_PATCHES);
-    const actions: Array<[number, 'ref' | 'patch']> = [
-      ...TAIL_REF_POSITIONS.map((pos): [number, 'ref'] => [pos, 'ref']),
-      ...Array.from(isoPatches.keys()).map((pos): [number, 'patch'] => [pos, 'patch']),
-    ].sort((a, b) => a[0] - b[0]);
-    let growth = 0;
-    for (const [pos, kind] of actions) {
-      const here = pos + growth;
-      if (kind === 'ref') {
-        growth += shiftRef(tail, here, totalTailShift);
-      } else {
-        const patch = isoPatches.get(pos) as number[];
-        for (let i = 0; i < patch.length; i++) tail[here + i] = patch[i];
+    const tailRefs = [...doc.tailRefPositions].sort((a, b) => a - b);
+    const shifts = new Map<number, number>();
+    for (const pos of tailRefs) shifts.set(pos, totalTailShift);
+    if (sceneBlock !== null) {
+      for (const pos of doc.fontTailRefs) {
+        shifts.set(pos, (shifts.get(pos) ?? totalTailShift) + sceneBlock.slotsUsed);
       }
+      const scaffoldStyle = readU16(tail, doc.styleTailRefs[0]);
+      const scaffoldClass = readU16(tail, doc.styleTailRefs[1]) & 0x7fff;
+      shifts.set(doc.styleTailRefs[0], sceneBlock.styleSlot - scaffoldStyle);
+      shifts.set(doc.styleTailRefs[1], sceneBlock.styleClassSlot - scaffoldClass);
     }
-    out.push(tail);
+    let growth = 0;
+    let styleStart = doc.styleObjectTailRel;
+    let styleEnd = 0;
+    for (const pos of tailRefs) {
+      const here = pos + growth;
+      if (pos === doc.styleTailRefs[0]) styleEnd = here;
+      growth += shiftRef(tail, here, shifts.get(pos)!);
+      if (pos < doc.styleObjectTailRel) styleStart = doc.styleObjectTailRel + growth;
+    }
+    if (sceneBlock !== null) {
+      const countPos = doc.pageListTailRel + 4;
+      if (
+        !(
+          countPos + 6 <= styleStart &&
+          styleStart < styleEnd &&
+          tail[styleStart] === 0xff &&
+          tail[styleStart + 1] === 0xff
+        )
+      ) {
+        throw new SkpWriteError('scaffold style object not where expected');
+      }
+      for (let i = 0; i < 6; i++) {
+        if (tail[countPos + i] !== 0) {
+          throw new SkpWriteError('scaffold scene list is not empty where expected');
+        }
+      }
+      out.push(tail.slice(0, countPos));
+      out.push(u32Bytes(this.scenes.length));
+      out.push(sceneBlock.data);
+      out.push(backrefBytes(sceneBlock.firstSceneSlot));
+      out.push(tail.slice(countPos + 6, styleStart));
+      out.push(backrefBytes(sceneBlock.styleSlot));
+      out.push(tail.slice(styleEnd));
+    } else {
+      out.push(tail);
+    }
     let total = 0;
     for (const part of parts) total += part.length;
     const result = new Uint8Array(total);
@@ -3156,7 +4166,19 @@ export class SkpBuilder {
  * See this module's own docstring for the current scope and limitations
  * (no inline-declared nested groups; inches only).
  */
-export function create(): SkpBuilder {
+export function create(options?: CreateOptions): SkpBuilder {
+  if (options !== undefined) {
+    const resolved = attributeDictsFrom(
+      options.attributes,
+      options.attributeDictName ?? 'attributes',
+      options.attributeDicts
+    );
+    if (resolved.length > 0) {
+      const validator = new ArchiveWriter(1, {});
+      for (const [, entries] of resolved) validator.validateAttributeEntries(entries);
+      return new SkpBuilder(buildBlankV17({ modelAttributeDicts: encodeClassicAttrDicts(resolved) }));
+    }
+  }
   return new SkpBuilder();
 }
 

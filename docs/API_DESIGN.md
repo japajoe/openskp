@@ -3,15 +3,14 @@
 This page is a quick side-by-side reference. For the full explanation of
 *why* the API is shaped this way (the `parse()`/`buildScene()` split,
 memory behavior, observability, legacy format support, and the places
-where the five languages currently differ), see the
+where the six languages currently differ), see the
 [Developer Guide](DEVELOPER_GUIDE.md).
 
-All five published packages are available today (plus an unpublished Rust port
-in `packages/rust`) — Python and TypeScript landed first, followed by .NET,
-Dart, and C++, each implemented natively without shared bindings (see
+All six packages are available today — Python and TypeScript landed first,
+followed by .NET, Dart, C++ and Rust, each implemented natively without shared bindings (see
 [BINARY_FORMAT.md](BINARY_FORMAT.md) for the 2021+ VFF/TLV container and each
 port's `legacy.*` / `create.*` docstrings for the pre-2021 classic MFC
-container) and cross-validated against the other four ports on real files.
+container) and cross-validated against the other ports on real files.
 
 ## Python
 
@@ -202,19 +201,59 @@ builder->add_face({{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}}, face_opt
 builder->save("output.skp");
 ```
 
+## Rust
+
+```rust
+use openskp::{export_glb, GlbOptions, ParseOptions, SkpFile};
+
+let skp = SkpFile::open("model.skp")?;
+let options = ParseOptions::default();
+let model = skp.parse(&options)?;
+let scene = skp.build_scene(&options)?;
+export_glb(&scene, "model.glb", &GlbOptions::default())?;
+
+println!("{} {}", model.version, model.definitions.len());
+println!("{}", scene.glb_primitives.len());
+```
+
+**Writing:**
+
+```rust
+use openskp::{create, DefinitionOptions, FaceOptions, InstanceOptions};
+
+let mut builder = create();
+let red = builder.add_material("Red", [255, 0, 0], None)?;
+let mut chair = builder.add_component_definition("Chair", &DefinitionOptions::default())?;
+chair.add_face(
+    &[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+    &FaceOptions::default(),
+)?;
+let chair = chair.close()?;
+
+builder.add_instance(
+    chair,
+    &InstanceOptions { translation: [50.0, 0.0, 0.0], ..Default::default() },
+)?;
+builder.add_face(
+    &[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]],
+    &FaceOptions { material: Some(red), ..Default::default() },
+)?;
+builder.save("output.skp")?;
+```
+
 ## Common data model
 
-All five languages produce equivalent structured output for the same file:
+All six languages produce equivalent structured output for the same file:
 
 | Field | Type | Description |
 |---|---|---|
 | `version` | string | SketchUp file-format version, e.g. `"{25.0.575}"` |
 | `definitions` | map | Component/group definitions with geometry, keyed by ID |
-| `root` (all five languages - `model.root()` is a method in C++, a plain field/property elsewhere) | — | The implicit top-level definition — see the [Developer Guide](DEVELOPER_GUIDE.md#the-root-definition) |
+| `root` (all six languages - `model.root()` is a method in C++ and Rust, a plain field/property elsewhere) | — | The implicit top-level definition — see the [Developer Guide](DEVELOPER_GUIDE.md#the-root-definition) |
 | `layers` | list | Layer names + RGB colors |
 | `materials` | list | Material names, colors, transparency, optional embedded texture |
 | `styles` | list | Named front/back face colors for unpainted faces; C++ also exposes the style description and every raw style.xml item (see [Style items](#style-items)) |
-| `camera` (C++) | optional | The view the model was saved with (eye, target, up, field of view, parallel projection, visible height); SketchUp reopens the file at it whichever scene is selected. Scenes mark the one selected at save time (`Page::selected`) |
+| `camera` | optional | The view the model was saved with (eye, target, up, field of view, parallel projection, visible height), from VFF `FA01 > 34BC` and classic document-prefix `CCamera`; SketchUp reopens the file at it whichever scene is selected. Scenes mark the one selected at save time (`Page.selected` / `Page::selected`) |
 
 ### Style items
 
@@ -264,9 +303,15 @@ as a working copy `<folder>_1` that holds the settings the model displays (edits
 updated into the style included). model.dat's style catalog (record `0602 > 7869`) names
 them: `7969` lists the styles (`6C6B` entries with a `DC05 > DE05` id and a `6F6B` name equal
 to the style's folder), `7A69` holds the current style's id, `7B69` the working copy's
-entry, and `7C69` is 1 when the current style was edited without updating it. The C++
+entry, and `7C69` is 1 when the current style was edited without updating it. Every language's
 `Style` carries its `folder` and the flags `active` (the current style in the list),
-`working_copy`, and `modified` (on the active style).
+`working_copy` (`workingCopy` / `WorkingCopy`), and `modified` (on the active style).
+
+A classic (SketchUp 2020 and older) file keeps its styles as `CSkpStyle` objects in the file tail, with
+the same option ids, variant types and values. Every reader returns them the same way, spelling
+each value as a style.xml would: `folder` is empty, the working copy is the last style of the file,
+and `modified` is set when its items differ from the active style's. Watermarks (item 5001) are not
+read from classic files, and files from SketchUp 5 and older have no styles.
 
 Watermarks are item 5001, a nested `<wmlist>` of `<screenimage>` entries. The C++
 `Style::watermarks` lists them in file order, each with its name, every other attribute
@@ -291,17 +336,30 @@ photo shown flags.
 | `sceneHierarchy` | tree | World-space instance nesting with resolved transforms |
 | `meshIndex` | map | Metadata (name, layer, position, dynamic properties) per baked mesh |
 | `glbPrimitives` | list | Triangulated positions/normals/indices, grouped by resolved color |
-| `gltfMaterials` | list | glTF-format PBR material definitions referenced by primitive |
+| `gltfMaterials` | list | glTF-format PBR material definitions referenced by primitive. `baseColorFactor` is the SketchUp colour / 255 (sRGB), not glTF's linear values: see below |
+
+**Colours in a scene are sRGB.** `gltfMaterials` has glTF's shape and names, but its
+`baseColorFactor` (`GltfMaterial::base_color_factor` in C++ and Rust) holds the SketchUp colour
+divided by 255: sRGB, from 0 to 1. glTF itself wants linear values there. So:
+
+- to show a scene in a renderer that expects linear colours (three.js, Unreal, most PBR engines),
+  convert red, green and blue with the sRGB formula first; alpha stays as it is;
+- to write a colour somewhere that expects sRGB (CSS, a DXF true colour), multiply
+  by 255 and use it as it is;
+- a GLB file written by the exporters is already linear, as glTF requires. Do not convert colours
+  read from the file a second time.
+
+The same holds for `buildInstancedScene()`'s materials.
 
 ## Export formats
 
 | Format | Extension | Ships in |
 |---|---|---|
-| GLB (binary glTF 2.0) | `.glb` | All 5 languages (`glb.export` / `toGLB` / `GlbExport.ExportGlb` / `exportGlb` / `export_glb`) |
-| Wavefront OBJ | `.obj` | All 5 languages (`obj.export` / `toOBJ` / `ObjExport.ExportObj` / `exportObj` / `export_obj`) |
-| STL (3D Printing) | `.stl` | All 5 languages (`stl.export` / `toSTLAscii` / `StlExport.ExportStl` / `exportStl` / `export_stl`) |
-| PLY (Stanford Mesh) | `.ply` | All 5 languages (`ply.export` / `toPLYAscii` / `PlyExport.ExportPly` / `exportPly` / `export_ply`) |
-| DXF 3D (AutoCAD Polyface Mesh) | `.dxf` | All 5 languages (`dxf.export` / `toDXF` / `DxfExport.ExportDxf` / `exportDxf` / `export_dxf`) |
-| IFC4 (BIM ISO STEP) | `.ifc` | All 5 languages (`ifc.export` / `toIFC` / `IfcExport.ExportIfc` / `exportIfc` / `export_ifc`) |
-| Full metadata JSON | `.json` | All 5 languages (`json_export.export` / `toJSON` / `JsonExport.ToDict` / `toJson` / `export_json`) — TypeScript/.NET/Dart return the object/dict only; see [Export capabilities](DEVELOPER_GUIDE.md#export-capabilities) for the file-writing gap |
-| Raw scene data | — | All 5 languages via `buildScene()` — build custom serializers directly from `Scene` / `GlbPrimitive` |
+| GLB (binary glTF 2.0) | `.glb` | All 6 languages (`glb.export` / `toGLB` / `GlbExport.ExportGlb` / `exportGlb` / `export_glb`) |
+| Wavefront OBJ | `.obj` | All 6 languages (`obj.export` / `toOBJ` / `ObjExport.ExportObj` / `exportObj` / `export_obj`) |
+| STL (3D Printing) | `.stl` | All 6 languages (`stl.export` / `toSTLAscii` / `StlExport.ExportStl` / `exportStl` / `export_stl`) |
+| PLY (Stanford Mesh) | `.ply` | All 6 languages (`ply.export` / `toPLYAscii` / `PlyExport.ExportPly` / `exportPly` / `export_ply`) |
+| DXF 3D (AutoCAD Polyface Mesh) | `.dxf` | All 6 languages (`dxf.export` / `toDXF` / `DxfExport.ExportDxf` / `exportDxf` / `export_dxf`) |
+| IFC4 (BIM ISO STEP) | `.ifc` | All 6 languages (`ifc.export` / `toIFC` / `IfcExport.ExportIfc` / `exportIfc` / `export_ifc`) |
+| Full metadata JSON | `.json` | All 6 languages (`json_export.export` / `toJSON` / `JsonExport.ToDict` / `toJson` / `export_json`) — TypeScript/.NET/Dart return the object/dict only; see [Export capabilities](DEVELOPER_GUIDE.md#export-capabilities) for the file-writing gap |
+| Raw scene data | — | All 6 languages via `buildScene()` — build custom serializers directly from `Scene` / `GlbPrimitive` |

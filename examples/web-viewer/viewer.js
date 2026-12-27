@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   parseSkp,
   buildScene,
@@ -14,7 +15,17 @@ import {
   toDXF,
   toIFC,
   toJSON,
+  purge,
+  repair,
 } from './dist/index.mjs';
+import {
+  CHECK_CLEAN_MAX_BYTES,
+  analyzeSkpForClean,
+  formatBytes,
+  isVff2021Plus,
+  runClientPurge,
+  runClientRepair,
+} from './check-clean.js';
 
 // Application state variables
 let scene, camera, renderer, controls;
@@ -25,6 +36,9 @@ let selectedBoxHelper = null;
 let currentModel = null;
 let currentScene = null;
 let currentLoadedFilename = '';
+let currentRawBytes = null;
+let checkCleanBytes = null;
+let checkCleanFilename = '';
 let layerVisibility = {};
 
 // SketchUp-style edge lines drawn over every face. One shared material so the
@@ -51,6 +65,14 @@ const DEFAULT_FACE_SRGB = [236 / 255, 234 / 255, 228 / 255];
 const isEmbed = new URLSearchParams(window.location.search).get('embed') === '1';
 if (isEmbed) document.body.classList.add('embed');
 let axesHelper = null;
+let gridHelper = null;
+let mainLight = null;
+
+// The model shown before the visitor opens one: the villa from the OpenSKP
+// film. Its garden side faces the viewer, a little closer than a plain fit,
+// because the lawn around the house would otherwise make it look small.
+const SAMPLE = { url: 'samples/villa.skp', name: 'villa.skp', dir: [-0.62, 0.4, -0.95], closer: isEmbed ? 0.68 : 0.76 };
+if (isEmbed) edgeMaterial.opacity = 0.4; // small picture: thinner-looking outlines
 
 // Three.js Texture objects decoded from currentScene.textures, keyed by index
 // into that array - built lazily so a texture shared by several materials is
@@ -73,6 +95,19 @@ const sizeWarningMessage = document.getElementById('size-warning-message');
 const btnSizeCancel = document.getElementById('btn-size-cancel');
 const btnSizeProceed = document.getElementById('btn-size-proceed');
 const btnSizeWasm = document.getElementById('btn-size-wasm');
+const btnCheckClean = document.getElementById('btn-check-clean');
+const checkCleanOverlay = document.getElementById('check-clean-overlay');
+const ccModal = document.getElementById('cc-modal');
+const ccDropbar = document.getElementById('cc-dropbar');
+const ccFileLabel = document.getElementById('cc-file-label');
+const ccFileInput = document.getElementById('cc-file-input');
+const btnCcPick = document.getElementById('btn-cc-pick');
+const btnCcClose = document.getElementById('btn-cc-close');
+const btnCcDone = document.getElementById('btn-cc-done');
+const btnCcRepair = document.getElementById('btn-cc-repair');
+const btnCcPurge = document.getElementById('btn-cc-purge');
+const ccReport = document.getElementById('cc-report');
+const ccFeedback = document.getElementById('cc-feedback');
 
 // Lazily-initialized native (Emscripten/WASM) OpenSkp module, used only for
 // the large-file fast-preview path below - loading it eagerly would cost
@@ -161,35 +196,36 @@ function initViewport() {
   controls.dampingFactor = 0.05;
   controls.maxPolarAngle = Math.PI / 2 + 0.1; // allow looking slightly below ground
   if (isEmbed) {
-    controls.autoRotate = true;
+    controls.autoRotate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     controls.autoRotateSpeed = 0.8;
     // Stop for good the moment the visitor takes control.
     controls.addEventListener('start', () => { controls.autoRotate = false; });
   }
 
   // Lighting
-  const ambientLight = new THREE.AmbientLight(0xffffff, 0.35);
+  const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
   scene.add(ambientLight);
 
   // Sky/ground light: lifts faces turned away from the key light so unlit
   // sides read as a darker shade of the material, not as near-black.
-  const hemiLight = new THREE.HemisphereLight(0xdfe8ff, 0x3a3428, 0.75);
+  const hemiLight = new THREE.HemisphereLight(0xdfe8ff, 0x6b6250, 1.5);
   scene.add(hemiLight);
 
-  const mainLight = new THREE.DirectionalLight(0xffffff, 0.8);
+  mainLight = new THREE.DirectionalLight(0xfff1dc, 2.4);
   mainLight.position.set(20, 40, 20);
   mainLight.castShadow = true;
   mainLight.shadow.mapSize.width = 2048;
   mainLight.shadow.mapSize.height = 2048;
   mainLight.shadow.bias = -0.0001;
   scene.add(mainLight);
+  scene.add(mainLight.target);
 
   const fillLight = new THREE.DirectionalLight(0x90b0ff, 0.4);
   fillLight.position.set(-20, 20, -20);
   scene.add(fillLight);
 
   // Helpers (Grid & Axes)
-  const gridHelper = new THREE.GridHelper(50, 50, 0x3a3d46, 0x1b1c21);
+  gridHelper = new THREE.GridHelper(50, 50, 0x3a3d46, 0x1b1c21);
   gridHelper.position.y = -0.01; // slightly lower than ground
   scene.add(gridHelper);
 
@@ -208,8 +244,8 @@ function initViewport() {
   // Resize Handler
   window.addEventListener('resize', onWindowResize);
 
-  // Viewport Click Handler
-  renderer.domElement.addEventListener('pointerdown', onPointerDown);
+  // Viewport Click Handler. Embedded, there is no panel to show a selection in.
+  if (!isEmbed) renderer.domElement.addEventListener('pointerdown', onPointerDown);
 
   // Start animation loop
   animate();
@@ -217,8 +253,16 @@ function initViewport() {
 
 function animate() {
   requestAnimationFrame(animate);
+  if (document.hidden || !onScreen) return;
   controls.update();
   renderer.render(scene, camera);
+}
+
+// An embedded viewer stops drawing while it is scrolled out of view.
+let onScreen = true;
+if (isEmbed && 'IntersectionObserver' in window) {
+  new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; })
+    .observe(canvasContainer);
 }
 
 function onWindowResize() {
@@ -489,7 +533,8 @@ function toggleLayer(layerName, visible) {
 }
 
 // Fit camera view to bounding box of loaded model
-function zoomToFit() {
+function zoomToFit(view = currentLoadedFilename === SAMPLE.name ? SAMPLE : null) {
+  modelGroup.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(modelGroup);
   if (box.isEmpty()) return;
 
@@ -505,7 +550,7 @@ function zoomToFit() {
   const hfov = 2 * Math.atan(Math.tan(vfov / 2) * camera.aspect);
   let cameraZ = sphere.radius / Math.sin(Math.min(vfov, hfov) / 2);
 
-  cameraZ *= 1.05; // a little breathing room around the sphere
+  cameraZ *= view ? view.closer : 1.05; // a little breathing room around the sphere
 
   // The camera's near/far planes and OrbitControls' zoom-out limit were
   // fixed constants (near=0.1, far=1000, no maxDistance) sized for the
@@ -530,9 +575,26 @@ function zoomToFit() {
   if (scene.fog) scene.fog.density = 3 / camera.far;
 
   // Animate camera to look at the model center
-  const viewDir = new THREE.Vector3(0.7, 0.5, 0.7).normalize();
+  const viewDir = new THREE.Vector3(...(view ? view.dir : [0.7, 0.5, 0.7])).normalize();
   camera.position.copy(center).addScaledVector(viewDir, cameraZ);
   controls.target.copy(center);
+
+  // Keep the grid under models that reach below the ground, and give the sun a
+  // shadow area of the model's own size, on the side the model is seen from.
+  // Far enough below the model not to flicker through a flat lawn.
+  gridHelper.position.y = Math.min(0, box.min.y) - Math.max(0.01, box.max.distanceTo(box.min) * 0.004);
+  if (axesHelper) axesHelper.visible = !isEmbed && !view;
+  const sun = mainLight.shadow.camera;
+  mainLight.target.position.copy(center);
+  mainLight.position.copy(center).addScaledVector(
+    new THREE.Vector3(viewDir.x * 0.2 + viewDir.z * 0.8, 1.1, viewDir.z * 0.7 - viewDir.x * 0.5).normalize(), sphere.radius * 2);
+  sun.left = sun.bottom = -sphere.radius;
+  sun.right = sun.top = sphere.radius;
+  sun.near = sphere.radius * 0.5;
+  sun.far = sphere.radius * 3.5;
+  sun.updateProjectionMatrix();
+  mainLight.shadow.normalBias = sphere.radius / 1000;
+
   camera.lookAt(center);
   controls.update();
 }
@@ -559,6 +621,39 @@ function buildEdgeOverlay(geometry) {
   return edges;
 }
 
+// The embedded viewer has no layer or property panel, so parts that look the
+// same can be drawn as one. A house of 2,000 parts then takes a few dozen draw
+// calls instead of 4,000, which keeps it smooth on phones.
+function mergeForEmbed() {
+  const groups = new Map();
+  const lines = [];
+  modelGroup.updateMatrixWorld(true);
+  modelGroup.children.slice().forEach((mesh) => {
+    if (!mesh.isMesh || mesh.material.map || !mesh.visible) return;
+    const m = mesh.material;
+    const key = [m.color.getHex(), m.opacity, m.side].join();
+    const g = mesh.geometry.clone().applyMatrix4(mesh.matrixWorld);
+    g.deleteAttribute('uv');
+    if (!groups.has(key)) groups.set(key, { mesh, parts: [] });
+    groups.get(key).parts.push(g);
+    mesh.children.forEach((c) => { if (c.userData.isEdgeOverlay) lines.push(c.geometry.clone().applyMatrix4(mesh.matrixWorld)); });
+    modelGroup.remove(mesh);
+  });
+  groups.forEach(({ mesh, parts }) => {
+    const all = new THREE.Mesh(mergeGeometries(parts), mesh.material);
+    all.castShadow = mesh.castShadow;
+    all.receiveShadow = true;
+    all.userData = { isSkpMesh: true };
+    modelGroup.add(all);
+  });
+  if (lines.length) {
+    const edges = new THREE.LineSegments(mergeGeometries(lines), edgeMaterial);
+    edges.userData = { isEdgeOverlay: true };
+    edges.visible = showEdges;
+    modelGroup.add(edges);
+  }
+}
+
 function setEdgesVisible(visible) {
   showEdges = visible;
   modelGroup.traverse((child) => {
@@ -580,6 +675,9 @@ function loadSkpBuffer(arrayBuffer, filename) {
     try {
       clearScene();
       currentLoadedFilename = filename || 'model.skp';
+      currentRawBytes = arrayBuffer.byteLength <= CHECK_CLEAN_MAX_BYTES
+        ? new Uint8Array(arrayBuffer)
+        : null;
       
       const startTime = performance.now();
       // parseSkp() is the light, per-definition raw parse (version, layers,
@@ -621,6 +719,7 @@ function loadSkpBuffer(arrayBuffer, filename) {
         let colorFactor = [0.6, 0.6, 0.6, 1.0];
         let baseColorTextureIndex = null;
         let isColorized = false;
+        let doubleSided = true;
 
         if (currentScene.gltfMaterials && currentScene.gltfMaterials[matIdx]) {
           const gltfMat = currentScene.gltfMaterials[matIdx];
@@ -628,6 +727,7 @@ function loadSkpBuffer(arrayBuffer, filename) {
           colorFactor = pbr.baseColorFactor;
           if (pbr.baseColorTexture) baseColorTextureIndex = pbr.baseColorTexture.index;
           isColorized = Boolean(gltfMat.extras?.sketchup?.colorized);
+          doubleSided = Boolean(gltfMat.doubleSided);
         } else {
           // Attempt to find layer color
           const lay = currentModel.layers.find((l) => l.name === metadata.layer);
@@ -648,7 +748,7 @@ function loadSkpBuffer(arrayBuffer, filename) {
           color: new THREE.Color().setRGB(colorFactor[0], colorFactor[1], colorFactor[2], THREE.SRGBColorSpace),
           roughness: 0.6,
           metalness: 0.1,
-          side: THREE.DoubleSide
+          side: doubleSided ? THREE.DoubleSide : THREE.FrontSide
         };
 
         // A textured material may be a cutout (leaf clusters, chain-link,
@@ -681,10 +781,18 @@ function loadSkpBuffer(arrayBuffer, filename) {
           }
         }
 
+        // Glass and water: a plain see-through colour, without a texture.
+        if (baseColorTextureIndex === null && colorFactor[3] < 1) {
+          Object.assign(materialOptions, { transparent: true, opacity: colorFactor[3], depthWrite: false, roughness: 0.1 });
+        }
+
         const material = new THREE.MeshStandardMaterial(materialOptions);
 
         const mesh = new THREE.Mesh(geometry, material);
-        mesh.castShadow = true;
+        if (prim.origin && (prim.origin[0] !== 0 || prim.origin[1] !== 0 || prim.origin[2] !== 0)) {
+          mesh.position.set(prim.origin[0], prim.origin[1], prim.origin[2]);
+        }
+        mesh.castShadow = !material.transparent || Boolean(material.map);
         mesh.receiveShadow = true;
         mesh.add(buildEdgeOverlay(geometry));
 
@@ -705,6 +813,8 @@ function loadSkpBuffer(arrayBuffer, filename) {
         modelGroup.add(mesh);
       });
 
+      if (isEmbed) mergeForEmbed();
+
       // Fit Viewport
       zoomToFit();
 
@@ -715,12 +825,23 @@ function loadSkpBuffer(arrayBuffer, filename) {
       
       btnExport.disabled = false;
 
+      // Lets a page that embeds the viewer swap its still picture for the model.
+      if (isEmbed && window.parent !== window) window.parent.postMessage({ type: 'openskp-viewer-ready' }, '*');
+
     } catch (err) {
       console.error(err);
       statusText.textContent = `Error parsing ${filename}: ${err.message}`;
-      alert(`Failed to load file: ${err.message}`);
       btnExport.disabled = true;
       modelStats.style.visibility = 'hidden';
+      const rawBytes = new Uint8Array(arrayBuffer);
+      if (rawBytes.byteLength <= CHECK_CLEAN_MAX_BYTES && isVff2021Plus(rawBytes)) {
+        openCheckCleanWithBytes(rawBytes, filename || 'model.skp', {
+          banner: `Could not open "${filename}" directly (${err.message}). Inspecting for repair below.`,
+          isError: true,
+        });
+      } else {
+        alert(`Failed to load file: ${err.message}`);
+      }
     } finally {
       setLoader(false);
     }
@@ -1014,24 +1135,243 @@ const btnEdges = document.getElementById('btn-edges');
 if (btnFit) btnFit.addEventListener('click', () => zoomToFit());
 if (btnEdges) btnEdges.addEventListener('click', () => setEdgesVisible(!showEdges));
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && checkCleanOverlay && !checkCleanOverlay.classList.contains('hidden')) {
+    checkCleanOverlay.classList.add('hidden');
+    return;
+  }
   if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
   if (e.key === 'f' || e.key === 'F') zoomToFit();
   if (e.key === 'e' || e.key === 'E') setEdgesVisible(!showEdges);
 });
+
+// ── Check & Clean modal (100% in-browser, #828) ────────────────────────
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function setCcFeedback(message, isError = false) {
+  if (!ccFeedback) return;
+  if (!message) {
+    ccFeedback.classList.add('hidden');
+    ccFeedback.classList.remove('error');
+    ccFeedback.textContent = '';
+    return;
+  }
+  ccFeedback.textContent = message;
+  ccFeedback.classList.toggle('error', isError);
+  ccFeedback.classList.remove('hidden');
+}
+
+function renderCheckCleanReport(analysis) {
+  if (!ccReport) return;
+  if (btnCcRepair) btnCcRepair.disabled = !analysis || !analysis.canRepair;
+  if (btnCcPurge) btnCcPurge.disabled = !analysis || !analysis.canPurge;
+
+  if (!analysis) {
+    ccFileLabel.textContent = 'No file selected yet — drop a .skp here or choose a file.';
+    ccReport.innerHTML =
+      '<div class="cc-empty">Drop a SketchUp 2021+ (.skp) file to inspect archive health, repair damage, or purge unused definitions, materials, tags, folders, and styles.</div>';
+    return;
+  }
+
+  ccFileLabel.textContent = `${analysis.filename} (${formatBytes(analysis.inputBytes)})`;
+  const parts = [];
+  parts.push(
+    `<div class="cc-verdict-row">` +
+      `<span class="cc-pill ${escapeHtml(analysis.verdictKind)}">${escapeHtml(analysis.verdict)}</span>` +
+      `<span style="font-size:0.78rem;color:var(--text-2);font-family:var(--font-mono)">${escapeHtml(formatBytes(analysis.inputBytes))}</span>` +
+    `</div>`
+  );
+  parts.push(`<p class="cc-message">${escapeHtml(analysis.message)}</p>`);
+
+  if (analysis.cliHint) {
+    parts.push(`<div class="cc-cli-box">${escapeHtml(analysis.cliHint)}</div>`);
+  }
+
+  if (analysis.repairPreview) {
+    const rp = analysis.repairPreview;
+    const stats = [
+      ['Archive entries', `${rp.entriesRecovered} intact, ${rp.entriesLost} lost`],
+      ['Repair fixes', `${rp.fixes.length} fix(es), ${rp.unrepaired.length} unrepaired`],
+    ];
+    if (analysis.purgePreview) {
+      const pp = analysis.purgePreview;
+      stats.push(
+        ['Model data', `${formatBytes(pp.modelDataBytesBefore)} → ${formatBytes(pp.modelDataBytesAfter)}`],
+        ['Definitions', `${pp.definitionsBefore} total, ${pp.definitionsRemoved} unused (${formatBytes(pp.definitionBytesRemoved)})`],
+        ['Materials / Tags', `${pp.materialsRemoved}/${pp.materialsBefore} mats, ${pp.tagsRemoved}/${pp.tagsBefore} tags`],
+        ['Folders / Styles', `${pp.tagFoldersRemoved}/${pp.tagFoldersBefore} folders, ${pp.stylesRemoved}/${pp.stylesBefore} styles`]
+      );
+    }
+    parts.push(
+      '<div class="cc-grid">' +
+        stats
+          .map(
+            ([label, val]) =>
+              `<div class="cc-stat"><div class="cc-stat-label">${escapeHtml(label)}</div><div class="cc-stat-val">${escapeHtml(val)}</div></div>`
+          )
+          .join('') +
+      '</div>'
+    );
+
+    if (rp.fixes.length > 0) {
+      parts.push(
+        '<div class="cc-list-block"><h4>Repairs ready</h4><ul class="cc-list">' +
+          rp.fixes.map((f) => `<li class="fix">+ ${escapeHtml(f)}</li>`).join('') +
+        '</ul></div>'
+      );
+    }
+    if (rp.unrepaired.length > 0) {
+      parts.push(
+        '<div class="cc-list-block"><h4>Could not be repaired automatically</h4><ul class="cc-list">' +
+          rp.unrepaired.map((u) => `<li class="unrep">! ${escapeHtml(u)}</li>`).join('') +
+        '</ul></div>'
+      );
+    }
+    if (analysis.purgeError && !analysis.canRepair) {
+      parts.push(
+        `<div class="cc-list-block"><h4>Purge check skipped</h4><ul class="cc-list"><li class="note">${escapeHtml(analysis.purgeError)}</li></ul></div>`
+      );
+    }
+  }
+
+  ccReport.innerHTML = parts.join('');
+}
+
+function openCheckCleanWithBytes(bytes, filename, feedbackOpts = null) {
+  checkCleanBytes = bytes;
+  checkCleanFilename = filename || 'model.skp';
+  setCcFeedback(feedbackOpts ? feedbackOpts.banner : '', Boolean(feedbackOpts && feedbackOpts.isError));
+  if (checkCleanOverlay) checkCleanOverlay.classList.remove('hidden');
+  if (bytes) {
+    const analysis = analyzeSkpForClean(bytes, checkCleanFilename, { purge, repair });
+    renderCheckCleanReport(analysis);
+  } else {
+    renderCheckCleanReport(null);
+  }
+}
+
+function inspectFileInCheckClean(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.skp')) {
+    setCcFeedback('Please choose a .skp file.', true);
+    return;
+  }
+  if (file.size > CHECK_CLEAN_MAX_BYTES) {
+    checkCleanBytes = null;
+    checkCleanFilename = file.name;
+    setCcFeedback('', false);
+    renderCheckCleanReport({
+      filename: file.name,
+      inputBytes: file.size,
+      status: 'too-large',
+      verdict: 'Too large for browser',
+      verdictKind: 'warn',
+      message:
+        `This file is ${formatBytes(file.size)}, above the ${formatBytes(CHECK_CLEAN_MAX_BYTES)} browser limit. ` +
+        'For larger files (including models over 4 GiB), run openskp purge or openskp repair from the command line.',
+      cliHint: `openskp purge "${file.name}" "${file.name.replace(/\.skp$/i, '')}_purged.skp"`,
+      canRepair: false,
+      canPurge: false,
+      repairPreview: null,
+      purgePreview: null,
+      purgeError: null,
+    });
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    openCheckCleanWithBytes(new Uint8Array(ev.target.result), file.name);
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+if (btnCheckClean) {
+  btnCheckClean.addEventListener('click', () => {
+    openCheckCleanWithBytes(currentRawBytes, currentLoadedFilename);
+  });
+}
+if (btnCcClose) btnCcClose.addEventListener('click', () => checkCleanOverlay.classList.add('hidden'));
+if (btnCcDone) btnCcDone.addEventListener('click', () => checkCleanOverlay.classList.add('hidden'));
+if (checkCleanOverlay) {
+  checkCleanOverlay.addEventListener('click', (e) => {
+    if (e.target === checkCleanOverlay) checkCleanOverlay.classList.add('hidden');
+  });
+}
+if (btnCcPick && ccFileInput) {
+  btnCcPick.addEventListener('click', () => ccFileInput.click());
+  ccFileInput.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (file) inspectFileInCheckClean(file);
+    ccFileInput.value = '';
+  });
+}
+if (ccModal && ccDropbar) {
+  ['dragenter', 'dragover'].forEach((evName) => {
+    ccModal.addEventListener(evName, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      ccDropbar.classList.add('dragover');
+    });
+  });
+  ccModal.addEventListener('dragleave', () => ccDropbar.classList.remove('dragover'));
+  ccModal.addEventListener('drop', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    ccDropbar.classList.remove('dragover');
+    const file = e.dataTransfer && e.dataTransfer.files[0];
+    if (file) inspectFileInCheckClean(file);
+  });
+}
+if (btnCcRepair) {
+  btnCcRepair.addEventListener('click', () => {
+    if (!checkCleanBytes) return;
+    try {
+      const { data, downloadName, result } = runClientRepair(checkCleanBytes, checkCleanFilename, { repair });
+      downloadFile(downloadName, data, 'application/octet-stream');
+      openCheckCleanWithBytes(data, downloadName, {
+        banner: `Repaired (${result.fixes.length} fix(es)) and downloaded ${downloadName}. Loaded into the viewer.`,
+        isError: false,
+      });
+      loadSkpBuffer(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), downloadName);
+    } catch (err) {
+      setCcFeedback(`Repair failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  });
+}
+if (btnCcPurge) {
+  btnCcPurge.addEventListener('click', () => {
+    if (!checkCleanBytes) return;
+    try {
+      const { data, downloadName, result } = runClientPurge(checkCleanBytes, checkCleanFilename, { purge });
+      const saved = Math.max(0, result.inputBytes - (result.outputBytes || data.length));
+      downloadFile(downloadName, data, 'application/octet-stream');
+      openCheckCleanWithBytes(data, downloadName, {
+        banner: `Purged (${result.definitionsRemoved} def(s), ${result.materialsRemoved} mat(s), ${result.tagsRemoved} tag(s), saved ${formatBytes(saved)} on disk) and downloaded ${downloadName}.`,
+        isError: false,
+      });
+      loadSkpBuffer(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), downloadName);
+    } catch (err) {
+      setCcFeedback(`Purge failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    }
+  });
+}
 
 // Kickstart
 initViewport();
 initDragAndDrop();
 setLoader(false);
 
-// Load a real sample model by default so a first-time visitor sees something
-// rendered immediately instead of an empty drop zone: a small house written
-// by OpenSKP's own writer (samples/make_modern_house.py), so the first thing
-// on screen is a file this project both wrote and read back. Every face has
-// an explicit material, so it renders the same in SketchUp and here.
+// Load a real sample model by default, so a first-time visitor sees something
+// rendered immediately instead of an empty drop zone: the villa from the
+// OpenSKP film, an .skp written by OpenSKP itself and read back here.
 // Failure here (e.g. a deployment that doesn't bundle samples/) just falls
 // back to the normal empty "drop a file" state, silently.
-fetch('samples/modern_house.skp')
+fetch(SAMPLE.url)
   .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(res.status)))
-  .then((buffer) => loadSkpBuffer(buffer, 'modern_house.skp'))
+  .then((buffer) => loadSkpBuffer(buffer, SAMPLE.name))
   .catch((err) => console.warn('Default sample model did not load:', err));

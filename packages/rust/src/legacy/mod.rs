@@ -1,6 +1,13 @@
 //! Legacy (pre-2021 MFC `CArchive`) reader: SketchUp 3 through 2020
 //! (`legacy.cpp`).
 //!
+//! What: decodes classic MFC archive object graphs into the raw model
+//! structures shared with the VFF reader.
+//!
+//! Why: classic files are slot-graph based and often large; high-frequency
+//! values live inline in a compact enum, rare payloads are boxed, and
+//! references resolve in explicit passes so peak RAM stays low.
+//!
 //! A classic .skp is one MFC object graph: every object is written in full
 //! the first time anything points at it and back-referenced by its store-map
 //! slot afterwards. The walk starts at the material manager (or, with no
@@ -17,6 +24,7 @@
 mod archive;
 mod pages;
 mod reader;
+mod styles;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -24,13 +32,14 @@ use std::sync::Arc;
 
 use crate::errors::SkpParseError;
 use crate::internal::{
-    extract_version, read_u16, read_u32, transform_point, Error, GeometryBuilder, RawArcFrame,
-    RawDefinition, RawFace, RawInstance, RawMaterial, RawParsed, RawTexture, Result,
+    extract_version, read_f64, read_u16, read_u32, string_property, transform_point, Error,
+    GeometryBuilder, RawDefinition, RawFace, RawFaceAttrs, RawFaceUv, RawInstance, RawMaterial,
+    RawParsed, RawTexture, Result,
 };
 use crate::model::{
     stringify_attr_dict, stringify_attr_dictionaries, CoEdge, Color3, ConstructionLine,
-    ConstructionPoint, Dimension, EntityId, ParsedAttrDict, ParsedAttrDictionaries,
-    ParsedAttribute, SectionPlane, TextEntity, Vec3,
+    ConstructionPoint, EntityId, OrderedAttributeDict, OrderedAttributeDictList,
+    ParsedAttrDictionaries, SectionPlane, Vec3, ViewCamera,
 };
 use crate::observability::{emit_log, emit_progress, LogLevel, ParseOptions, ParseStage};
 
@@ -40,6 +49,8 @@ use self::archive::{
     bootstrap_two_materials, probe_layer_anchor_bases, walk_with_bases, Archive, WalkResult,
 };
 use self::reader::{header_major, R};
+#[cfg(test)]
+use crate::model::ParsedAttribute;
 
 // The trailing GUID looked plausible as a class-schema gate at first
 // (CComponentInstance schema >= 5, CGroup schema >= 1), but it doesn't
@@ -82,259 +93,11 @@ pub(crate) const FIRST_SINGLE_PREAMBLE_LINE_STYLE: i32 = 20;
 
 // ── decoded objects ──────────────────────────────────────────────────────
 
-/// Which entity a decoded [`LegacyValue`] is (C++ `V::k`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum LegacyKind {
-    /// An object this port reads only to stay aligned (camera, thumbnail,
-    /// font).
-    #[default]
-    None,
-    Vertex,
-    Edge,
-    Curve,
-    ArcCurve,
-    EdgeUse,
-    Loop,
-    Face,
-    Attrs,
-    Dict,
-    Layer,
-    Material,
-    Dib,
-    Ftc,
-    Image,
-    Relationship,
-    ConstructionLine,
-    ConstructionPoint,
-    SectionPlane,
-    Dimension,
-    Text,
-    Definition,
-    Instance,
-}
-
-/// One decoded entity of the MFC object graph (C++ `V`): material, layer,
-/// component, edge, face, ... - `k` says which, and only the fields that kind
-/// uses are filled.
-/// A legacy dimension's decoded geometry, and the raw refs of its connection
-/// points, resolved to vertex positions once the whole archive is read.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct LegacyDimension {
-    pub geometry: Dimension,
-    pub connect1: Option<u64>,
-    pub connect2: Option<u64>,
-}
-
-/// Raw face-UV anchor carried by a `conn_kind == 7` legacy `CText`, resolved
-/// once the whole archive is read.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct LegacyFaceAnchor {
-    pub face: u64,
-    pub path: Vec<u64>,
-    pub params: Vec3,
-}
-
-/// A legacy text annotation's decoded geometry and optional vertex/face ref.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct LegacyText {
-    pub geometry: TextEntity,
-    pub vertex: Option<u64>,
-    pub face_anchor: Option<LegacyFaceAnchor>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LegacyValue {
-    pub k: LegacyKind,
-    pub name: String,
-    pub label: String,
-    pub line_style: String,
-    pub text: String,
-    /// Dimension only (boxed, so mesh vertices do not carry it).
-    pub dimension: Option<Box<LegacyDimension>>,
-    pub annotation_text: Option<Box<LegacyText>>,
-    pub guid: String,
-    pub xyz: Vec3,
-    /// Construction line only: its normalized direction, and its bounded
-    /// segment's start/end (unset when unbounded in that direction).
-    pub direction: Vec3,
-    pub start: Option<Vec3>,
-    pub end: Option<Vec3>,
-    pub plane: Vec<f64>,
-    pub xf: Vec<f64>,
-    pub uvf: Vec<f64>,
-    pub uvb: Vec<f64>,
-    pub front_projected: bool,
-    pub back_projected: bool,
-    pub v1: u64,
-    pub v2: u64,
-    /// Edge only: the slot of its parent Curve, and the curve itself on the
-    /// edge that first points at it (a back-ref to a curve already read
-    /// carries none).
-    pub curve: Option<u64>,
-    pub curve_value: Option<Rc<LegacyValue>>,
-    /// Arc curve only.
-    pub arc: RawArcFrame,
-    pub edge: u64,
-    pub def: u64,
-    /// Slot of this entity's CAttributeContainer, or `None` when it has none
-    /// (slot 0 is a legitimate slot, so it cannot double as "absent").
-    pub attrs: Option<u64>,
-    /// Dictionary (CAttributeNamed) only: its own typed key/value pairs.
-    pub entries: ParsedAttrDict,
-    pub tex_dib: u64,
-    /// SketchUp 3-5: the texture image sits inline (bytes in `blob`), no
-    /// store slot.
-    pub inline_tex: bool,
-    pub sense: bool,
-    pub faces_camera: bool,
-    pub shadows_face_sun: bool,
-    pub no_scale_mask: u32,
-    pub is_group: bool,
-    pub colorized: bool,
-    pub colorize_type: i32,
-    pub mat: i32,
-    pub back_mat: i32,
-    pub layer: i32,
-    pub hidden: i32,
-    pub soft: i32,
-    pub smooth: i32,
-    pub r: i32,
-    pub g: i32,
-    pub b: i32,
-    pub a: i32,
-    pub opacity: f64,
-    pub tw: f64,
-    pub th: f64,
-    pub tex_file: String,
-    pub blob: Vec<u8>,
-    pub loops: Vec<Rc<LegacyValue>>,
-    pub uses: Vec<Rc<LegacyValue>>,
-    pub ents: Vec<LegacyObject>,
-}
-
-impl Default for LegacyValue {
-    fn default() -> Self {
-        Self {
-            k: LegacyKind::None,
-            name: String::new(),
-            label: String::new(),
-            line_style: String::new(),
-            text: String::new(),
-            dimension: None,
-            annotation_text: None,
-            guid: String::new(),
-            xyz: [0.0; 3],
-            direction: [0.0; 3],
-            start: None,
-            end: None,
-            plane: Vec::new(),
-            xf: Vec::new(),
-            uvf: Vec::new(),
-            uvb: Vec::new(),
-            front_projected: false,
-            back_projected: false,
-            v1: 0,
-            v2: 0,
-            curve: None,
-            curve_value: None,
-            arc: RawArcFrame::default(),
-            edge: 0,
-            def: 0,
-            attrs: None,
-            entries: ParsedAttrDict::new(),
-            tex_dib: 0,
-            inline_tex: false,
-            sense: false,
-            faces_camera: false,
-            shadows_face_sun: false,
-            no_scale_mask: 0,
-            is_group: false,
-            colorized: false,
-            colorize_type: 0,
-            mat: 0,
-            back_mat: 0,
-            layer: 0,
-            hidden: 0,
-            soft: 0,
-            smooth: 0,
-            r: 128,
-            g: 128,
-            b: 128,
-            a: 255,
-            opacity: 0.0,
-            tw: 0.0,
-            th: 0.0,
-            tex_file: String::new(),
-            blob: Vec::new(),
-            loops: Vec::new(),
-            uses: Vec::new(),
-            ents: Vec::new(),
-        }
-    }
-}
-
-/// One object read off the archive (C++ `tuple<slot, class name, V>`): a null
-/// reference has an empty `name`; a back-ref into the unwalked pre-model
-/// region is named `"premodel"`, one into a burned connection-point band
-/// `"reserved"`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LegacyObject {
-    pub slot: u64,
-    pub name: Rc<str>,
-    pub v: Option<Rc<LegacyValue>>,
-}
-
-impl LegacyObject {
-    pub(crate) fn null() -> Self {
-        LegacyObject {
-            slot: 0,
-            name: Rc::from(""),
-            v: None,
-        }
-    }
-}
-
-/// One legacy MFC archive slot-table entry: either a class declaration
-/// (`cls`, `name`/`schema` identify the class, `v` unused) or a read object
-/// (`v` holds its decoded value, possibly `None` for object kinds this port
-/// doesn't decode). Public so [`scan_pages_for_layers`] is unit-testable
-/// without the full archive type.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LegacySlotEntry {
-    pub cls: bool,
-    pub name: Rc<str>,
-    pub schema: i32,
-    pub v: Option<Rc<LegacyValue>>,
-}
-
-impl Default for LegacySlotEntry {
-    fn default() -> Self {
-        LegacySlotEntry {
-            cls: false,
-            name: Rc::from(""),
-            schema: 0,
-            v: None,
-        }
-    }
-}
-
-/// A minimal view into an archive's slot-table bookkeeping - the only pieces
-/// the page (scene) scanner needs. The real reader wraps its own archive's
-/// tables; a test can hand-build just the entries a case needs.
-pub struct LegacySlotTable<'a> {
-    pub slots: &'a mut HashMap<u64, LegacySlotEntry>,
-    pub class_slot: &'a mut HashMap<String, u64>,
-    pub next: &'a mut u64,
-}
-
-impl LegacySlotTable<'_> {
-    pub fn alloc(&mut self, e: LegacySlotEntry) -> u64 {
-        let s = *self.next;
-        *self.next += 1;
-        self.slots.insert(s, e);
-        s
-    }
-}
+mod value;
+pub use self::value::{
+    LegacyDimConnection, LegacyDimension, LegacyFaceAnchor, LegacyKind, LegacyObject,
+    LegacyPathEntry, LegacyRich, LegacySlotEntry, LegacySlotTable, LegacyText, LegacyValue,
+};
 
 // ── dimension connection paths ───────────────────────────────────────────
 
@@ -396,6 +159,7 @@ pub(crate) fn anchored_text_connection(d: &[u8], pos: usize) -> bool {
 /// A legacy definition's entity list, read by [`read_legacy_entity_list`]:
 /// each item's slot and class name, and the offset just past the list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg(test)]
 pub struct LegacyEntityListResult {
     pub items: Vec<(u64, String)>,
     pub next: usize,
@@ -406,6 +170,7 @@ pub struct LegacyEntityListResult {
 /// [`scan_pages_for_layers`], so the list's bookkeeping is unit-testable: an
 /// instance a text label's connection path writes in full is one of the
 /// list's items whether or not the list names it again.
+#[cfg(test)]
 pub fn read_legacy_entity_list(
     data: &[u8],
     pos: usize,
@@ -509,6 +274,7 @@ pub(crate) const MAX_V20_FILLER_PAD: usize = 29;
 /// Result of [`find_count_after_v20_filler`]: the recovered count and the
 /// offset just past it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub struct V20FillerHit {
     pub count: u32,
     pub next: usize,
@@ -534,6 +300,7 @@ pub struct V20FillerHit {
 /// and moving the cursor past it would corrupt the parse.
 ///
 /// Returns `None` when the bytes do not match the filler layout.
+#[cfg(test)]
 pub fn find_count_after_v20_filler(d: &[u8], count_pos: usize, limit: u32) -> Option<V20FillerHit> {
     let marker_at = find_v20_filler_marker(d, count_pos)?;
     // The count sits past a run of zero padding whose length varies per call
@@ -600,6 +367,7 @@ pub(crate) fn find_v20_filler_marker(d: &[u8], count_pos: usize) -> Option<usize
 
 /// Decodes one typed `CAttributeNamed` value of type `type_tag` starting at
 /// `pos`; returns the value and the offset just past it. Exposed for tests.
+#[cfg(test)]
 pub fn read_legacy_attribute_value(
     data: &[u8],
     pos: usize,
@@ -623,10 +391,10 @@ fn add_edge(
     if b.edges.contains_key(&id) {
         return Ok(());
     }
-    for vid in [e.v1, e.v2] {
+    for vid in [e.v1(), e.v2()] {
         match slots.get(&vid) {
-            Some(LegacySlotEntry { v: Some(v), .. }) if v.k == LegacyKind::Vertex => {
-                b.vertices.insert(vid as EntityId, v.xyz);
+            Some(LegacySlotEntry { v: Some(v), .. }) if v.kind() == LegacyKind::Vertex => {
+                b.vertices.insert(vid as EntityId, v.xyz());
             }
             other => {
                 let got = other.map(|ent| &*ent.name).unwrap_or("missing");
@@ -637,7 +405,7 @@ fn add_edge(
         }
     }
     b.edges
-        .insert(id, (Some(e.v1 as EntityId), Some(e.v2 as EntityId)));
+        .insert(id, (Some(e.v1() as EntityId), Some(e.v2() as EntityId)));
     if let Some(edge_pids) = b.edge_pids.as_mut() {
         if let Some(&pid) = pids.get(&s) {
             if pid != 0 {
@@ -645,26 +413,26 @@ fn add_edge(
             }
         }
     }
-    let f = (if e.soft != 0 { 8 } else { 0 })
-        | (if e.smooth != 0 { 16 } else { 0 })
-        | i32::from(e.hidden != 0);
-    if f != 0 {
-        b.edge_flags.insert(id, f);
-    }
+    let f = (if e.soft() != 0 { 8 } else { 0 })
+        | (if e.smooth() != 0 { 16 } else { 0 })
+        | (if e.casts_shadows() != 0 { 2 } else { 0 })
+        | (if e.receives_shadows() != 0 { 4 } else { 0 })
+        | i32::from(e.hidden() != 0);
+    b.edge_flags.insert(id, f);
     // The edge's own layer, from the same drawbase a face's layer comes from
     // (Python's `_add_edge`): only a non-default id is stored, so "no layered
     // edge in this file" stays distinguishable from "not read".
-    if e.layer != 0 {
-        b.edge_layers.insert(id, EntityId::from(e.layer));
+    if e.layer() != 0 {
+        b.edge_layers.insert(id, EntityId::from(e.layer()));
     }
     // The edge's parent Curve (the CCurve/CArcCurve slot) and, if that curve is
     // an analytic arc, its frame: it arrives on the edge that first references
     // the CArcCurve; every later edge on the arc back-refs it.
-    if let Some(curve) = e.curve {
+    if let Some(curve) = e.curve() {
         b.edge_curves.insert(id, curve as EntityId);
-        if let Some(cv) = &e.curve_value {
-            if cv.k == LegacyKind::ArcCurve {
-                b.arc_curves.insert(curve as EntityId, cv.arc);
+        if let Some(cv) = &e.curve_value() {
+            if cv.kind() == LegacyKind::ArcCurve {
+                b.arc_curves.insert(curve as EntityId, cv.spatial().arc);
             }
         }
     }
@@ -686,12 +454,37 @@ fn extract_legacy_attribute_dictionaries(
     else {
         return out;
     };
-    for ent in &container.ents {
+    for ent in container.ents() {
         let Some(ev) = &ent.v else { continue };
-        if ev.k != LegacyKind::Dict {
+        if ev.kind() != LegacyKind::Dict {
             continue;
         }
-        out.insert(ev.name.clone(), ev.entries.clone());
+        out.insert(ev.strings().name.clone(), ev.dict().entries.clone());
+    }
+    out
+}
+
+fn extract_legacy_typed_attribute_dictionaries(
+    attrs_slot: Option<u64>,
+    slots: &HashMap<u64, LegacySlotEntry>,
+) -> OrderedAttributeDictList {
+    let mut out = OrderedAttributeDictList::new();
+    let Some(slot) = attrs_slot else { return out };
+    let Some(LegacySlotEntry {
+        v: Some(container), ..
+    }) = slots.get(&slot)
+    else {
+        return out;
+    };
+    for ent in container.ents() {
+        let Some(ev) = &ent.v else { continue };
+        if ev.kind() != LegacyKind::Dict {
+            continue;
+        }
+        out.push(OrderedAttributeDict {
+            name: ev.strings().name.clone(),
+            entries: ev.dict().typed_entries.clone(),
+        });
     }
     out
 }
@@ -706,25 +499,28 @@ fn guide_layer(layer: i32) -> String {
     }
 }
 
-fn resolve_legacy_face_anchor(
-    anchor: &LegacyFaceAnchor,
+fn face_anchor_local_point(
+    fval: &LegacyValue,
+    params: Vec3,
     slots: &HashMap<u64, LegacySlotEntry>,
 ) -> Option<Vec3> {
-    let [c0, c1, c2] = anchor.params;
+    let [c0, c1, c2] = params;
     if !c0.is_finite() || !c1.is_finite() || !c2.is_finite() {
         return None;
     }
-    let LegacySlotEntry { v: Some(fval), .. } = slots.get(&anchor.face)? else {
-        return None;
-    };
-    if fval.k != LegacyKind::Face || fval.plane.len() < 3 || fval.loops.is_empty() {
+    if fval.kind() != LegacyKind::Face || fval.spatial().plane.len() < 3 || fval.loops().is_empty()
+    {
         return None;
     }
-    let outer = &fval.loops[0];
-    if outer.uses.len() < 3 {
+    let outer = &fval.loops()[0];
+    if outer.uses().len() < 3 {
         return None;
     }
-    let (nx, ny, nz) = (fval.plane[0], fval.plane[1], fval.plane[2]);
+    let (nx, ny, nz) = (
+        fval.spatial().plane[0],
+        fval.spatial().plane[1],
+        fval.spatial().plane[2],
+    );
     if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
         return None;
     }
@@ -733,22 +529,22 @@ fn resolve_legacy_face_anchor(
         return None;
     }
     let (nhx, nhy, nhz) = (nx / n_len, ny / n_len, nz / n_len);
-    let mut pts = Vec::with_capacity(outer.uses.len());
-    for u in &outer.uses {
-        let LegacySlotEntry { v: Some(eval), .. } = slots.get(&u.edge)? else {
+    let mut pts = Vec::with_capacity(outer.uses().len());
+    for u in outer.uses() {
+        let LegacySlotEntry { v: Some(eval), .. } = slots.get(&u.edge())? else {
             return None;
         };
-        if eval.k != LegacyKind::Edge {
+        if eval.kind() != LegacyKind::Edge {
             return None;
         }
-        let vs = if u.sense { eval.v2 } else { eval.v1 };
+        let vs = if u.sense() { eval.v2() } else { eval.v1() };
         let LegacySlotEntry { v: Some(vval), .. } = slots.get(&vs)? else {
             return None;
         };
-        if vval.k != LegacyKind::Vertex {
+        if vval.kind() != LegacyKind::Vertex {
             return None;
         }
-        let [px, py, pz] = vval.xyz;
+        let [px, py, pz] = vval.xyz();
         if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
             return None;
         }
@@ -792,7 +588,7 @@ fn resolve_legacy_face_anchor(
     }
     let su = c0 * (u_max - u_min);
     let sv = c1 * (v_max - v_min);
-    let mut pt = [
+    let pt = [
         p0x + su * uhx + sv * vhx + c2 * nhx,
         p0y + su * uhy + sv * vhy + c2 * nhy,
         p0z + su * uhz + sv * vhz + c2 * nhz,
@@ -800,14 +596,25 @@ fn resolve_legacy_face_anchor(
     if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
         return None;
     }
+    Some(pt)
+}
+
+fn resolve_legacy_face_anchor(
+    anchor: &LegacyFaceAnchor,
+    slots: &HashMap<u64, LegacySlotEntry>,
+) -> Option<Vec3> {
+    let LegacySlotEntry { v: Some(fval), .. } = slots.get(&anchor.face)? else {
+        return None;
+    };
+    let mut pt = face_anchor_local_point(fval, anchor.params, slots)?;
     for &inst_slot in anchor.path.iter().rev() {
         let LegacySlotEntry { v: Some(ival), .. } = slots.get(&inst_slot)? else {
             return None;
         };
-        if ival.k != LegacyKind::Instance || ival.xf.len() < 13 {
+        if ival.kind() != LegacyKind::Instance || ival.spatial().xf.len() < 13 {
             return None;
         }
-        pt = transform_point(&ival.xf, pt);
+        pt = transform_point(&ival.spatial().xf, pt);
         if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
             return None;
         }
@@ -815,44 +622,147 @@ fn resolve_legacy_face_anchor(
     Some(pt)
 }
 
-fn fill(
-    b: &mut GeometryBuilder,
-    ents: &[LegacyObject],
-    slots: &HashMap<u64, LegacySlotEntry>,
-    pids: &HashMap<u64, u64>,
-) -> Result<()> {
+fn resolve_dimension_endpoint(conn: &LegacyDimConnection, ar: &Archive) -> Option<Vec3> {
+    let find = |slot: Option<u64>, kind: LegacyKind| -> Option<&LegacyValue> {
+        let e = ar.slots.get(&slot?)?;
+        if e.cls {
+            return None;
+        }
+        let v = e.v.as_deref()?;
+        (v.kind() == kind).then_some(v)
+    };
+    let target_slot = if conn.target.walker {
+        Some(conn.target.slot)
+    } else {
+        ar.translate_ref(conn.target.slot)
+    };
+    let target_entry = ar.slots.get(&target_slot?)?;
+    if target_entry.cls {
+        return None;
+    }
+    let target = target_entry.v.as_deref()?;
+    let mut point = match conn.kind {
+        2 => (target.kind() == LegacyKind::Vertex).then_some(target.xyz())?,
+        3 => (target.kind() == LegacyKind::ConstructionPoint).then_some(target.xyz())?,
+        4 | 5 => {
+            if target.kind() != LegacyKind::Edge {
+                return None;
+            }
+            let v1 = find(Some(target.v1()), LegacyKind::Vertex)?;
+            let v2 = find(Some(target.v2()), LegacyKind::Vertex)?;
+            let t = if conn.kind == 4 { 0.5 } else { conn.params[0] };
+            if !t.is_finite() {
+                return None;
+            }
+            [
+                v1.xyz()[0] + t * (v2.xyz()[0] - v1.xyz()[0]),
+                v1.xyz()[1] + t * (v2.xyz()[1] - v1.xyz()[1]),
+                v1.xyz()[2] + t * (v2.xyz()[2] - v1.xyz()[2]),
+            ]
+        }
+        6 => {
+            if target.kind() != LegacyKind::ConstructionLine || !conn.params[0].is_finite() {
+                return None;
+            }
+            let t = conn.params[0];
+            [
+                target.xyz()[0] + t * target.spatial().direction[0],
+                target.xyz()[1] + t * target.spatial().direction[1],
+                target.xyz()[2] + t * target.spatial().direction[2],
+            ]
+        }
+        7 => face_anchor_local_point(target, conn.params, &ar.slots)?,
+        _ => return None,
+    };
+    if !point[0].is_finite() || !point[1].is_finite() || !point[2].is_finite() {
+        return None;
+    }
+    for entry in conn.path.iter().rev() {
+        let slot = if entry.walker {
+            Some(entry.slot)
+        } else {
+            ar.translate_ref(entry.slot)
+        };
+        let instance = find(slot, LegacyKind::Instance)?;
+        if instance.spatial().xf.len() < 12 {
+            return None;
+        }
+        point = transform_point(&instance.spatial().xf, point);
+        if !point[0].is_finite() || !point[1].is_finite() || !point[2].is_finite() {
+            return None;
+        }
+    }
+    Some(point)
+}
+
+/// The point of the vertex a classic text label is attached to, in the space of
+/// the entity list the label is in: the vertex's own point, taken out through
+/// the instances of the label's path. `None` when the label is attached to no
+/// vertex, or the path can't be followed.
+fn attached_text_point(text: &LegacyText, ar: &Archive) -> Option<Vec3> {
+    let find = |slot: Option<u64>, kind: LegacyKind| -> Option<&LegacyValue> {
+        let e = ar.slots.get(&slot?)?;
+        if e.cls {
+            return None;
+        }
+        let v = e.v.as_deref()?;
+        (v.kind() == kind).then_some(v)
+    };
+    let mut point = find(text.vertex, LegacyKind::Vertex)?.xyz();
+    for entry in text.vertex_path.iter().rev() {
+        let slot = if entry.walker {
+            Some(entry.slot)
+        } else {
+            ar.translate_ref(entry.slot)
+        };
+        let instance = find(slot, LegacyKind::Instance)?;
+        if instance.spatial().xf.len() < 12 {
+            return None;
+        }
+        point = transform_point(&instance.spatial().xf, point);
+    }
+    Some(point)
+}
+
+fn fill(b: &mut GeometryBuilder, ents: &[LegacyObject], ar: &Archive) -> Result<()> {
+    let slots = &ar.slots;
+    let pids = &ar.pids;
     for x in ents {
         let s = x.slot;
         let Some(v) = &x.v else { continue };
-        match v.k {
+        match v.kind() {
             LegacyKind::Edge => add_edge(b, s, v, slots, pids)?,
             LegacyKind::ArcCurve => {
-                b.arc_curves.insert(s as EntityId, v.arc);
+                b.arc_curves.insert(s as EntityId, v.spatial().arc);
             }
             LegacyKind::Face => {
                 let mut f = RawFace {
-                    normal: [v.plane[0], v.plane[1], v.plane[2]],
-                    material_id: (v.mat != 0).then_some(EntityId::from(v.mat)),
-                    back_material_id: (v.back_mat != 0).then_some(EntityId::from(v.back_mat)),
-                    hidden: v.hidden != 0,
+                    normal: [
+                        v.spatial().plane[0],
+                        v.spatial().plane[1],
+                        v.spatial().plane[2],
+                    ],
+                    material_id: (v.mat() != 0).then_some(EntityId::from(v.mat())),
+                    back_material_id: (v.back_mat() != 0).then_some(EntityId::from(v.back_mat())),
+                    hidden: v.hidden() != 0,
                     // The drawbase's own layer id (Python's `face['layer']`):
                     // always present in a classic record, 0 for the default.
-                    layer_id: Some(EntityId::from(v.layer)),
+                    layer_id: Some(EntityId::from(v.layer())),
                     persistent_id: pids.get(&s).copied().unwrap_or(0),
                     ..Default::default()
                 };
-                for lp in &v.loops {
+                for lp in v.loops() {
                     let mut co = Vec::new();
-                    for u in &lp.uses {
-                        if let Some(LegacySlotEntry { v: Some(ev), .. }) = slots.get(&u.edge) {
-                            add_edge(b, u.edge, ev, slots, pids)?;
+                    for u in lp.uses() {
+                        if let Some(LegacySlotEntry { v: Some(ev), .. }) = slots.get(&u.edge()) {
+                            add_edge(b, u.edge(), ev, slots, pids)?;
                             co.push(CoEdge {
-                                edge_id: u.edge as EntityId,
-                                orientation: if u.sense { -1 } else { 1 },
+                                edge_id: u.edge() as EntityId,
+                                orientation: if u.sense() { -1 } else { 1 },
                             });
                         }
                     }
-                    f.loops.push(co);
+                    f.loops.push_loop(co);
                 }
                 // A positioned/photo-fitted texture mapping
                 // (CFaceTextureCoords) lives as a child of this face's
@@ -860,45 +770,70 @@ fn fill(
                 // dictionaries.
                 if let Some(LegacySlotEntry {
                     v: Some(container), ..
-                }) = v.attrs.and_then(|a| slots.get(&a))
+                }) = v.attrs().and_then(|a| slots.get(&a))
                 {
-                    for ent in &container.ents {
+                    for ent in container.ents() {
                         let Some(ev) = &ent.v else { continue };
-                        if ev.k != LegacyKind::Ftc {
+                        if ev.kind() != LegacyKind::Ftc {
                             continue;
                         }
-                        if let Ok(m) = <[f64; 9]>::try_from(ev.uvf.as_slice()) {
-                            f.uv_transform = Some(m);
+                        let sp = ev.spatial();
+                        let mut face_uv = RawFaceUv {
+                            projected: sp.front_projected,
+                            projected_back: sp.back_projected,
+                            ..Default::default()
+                        };
+                        if let Ok(m) = <[f64; 9]>::try_from(sp.uvf.as_slice()) {
+                            face_uv.transform = Some(m);
                         }
-                        if let Ok(m) = <[f64; 9]>::try_from(ev.uvb.as_slice()) {
-                            f.uv_transform_back = Some(m);
+                        if let Ok(m) = <[f64; 9]>::try_from(sp.uvb.as_slice()) {
+                            face_uv.transform_back = Some(m);
                         }
-                        f.uv_projected = ev.front_projected;
-                        f.uv_projected_back = ev.back_projected;
+                        face_uv.projection = sp.front_projection;
+                        face_uv.projection_back = sp.back_projection;
+                        if !face_uv.is_empty() {
+                            f.uv = Some(Box::new(face_uv));
+                        }
+                        // SketchUp (and our 2021+ reader) uses the first
+                        // CFaceTextureCoords record when a face carries more than one.
+                        break;
                     }
                 }
-                b.faces.insert(s as EntityId, f);
+                let attrs = RawFaceAttrs {
+                    attribute_dicts: extract_legacy_attribute_dictionaries(v.attrs(), slots),
+                    typed_attribute_dicts: extract_legacy_typed_attribute_dictionaries(
+                        v.attrs(),
+                        slots,
+                    ),
+                };
+                if !attrs.is_empty() {
+                    f.attribute = Some(Box::new(attrs));
+                }
+                b.add_face(s as EntityId, f);
             }
             LegacyKind::Instance => {
-                let dicts = extract_legacy_attribute_dictionaries(v.attrs, slots);
+                let dicts = extract_legacy_attribute_dictionaries(v.attrs(), slots);
+                let typed_dicts = extract_legacy_typed_attribute_dictionaries(v.attrs(), slots);
                 let properties = dicts
                     .get("dynamic_attributes")
                     .map(stringify_attr_dict)
                     .unwrap_or_default();
                 b.instances.push(RawInstance {
                     id: pids.get(&s).map(|&p| p as EntityId),
-                    name: v.name.clone(),
-                    ref_idx: Some(v.def as EntityId),
-                    matrix: v.xf.clone(),
-                    material_id: (v.mat != 0).then_some(EntityId::from(v.mat)),
-                    layer: if v.layer != 0 {
-                        v.layer.to_string()
+                    name: v.strings().name.clone(),
+                    ref_idx: Some(v.def() as EntityId),
+                    matrix: v.spatial().xf.clone(),
+                    material_id: (v.mat() != 0).then_some(EntityId::from(v.mat())),
+                    layer: if v.layer() != 0 {
+                        v.layer().to_string()
                     } else {
                         String::new()
                     },
-                    hidden: v.hidden != 0,
+                    hidden: v.hidden() != 0,
+                    is_group: v.is_group(),
                     properties,
                     attribute_dicts: dicts,
+                    typed_attribute_dicts: typed_dicts,
                     ..Default::default()
                 });
             }
@@ -907,100 +842,110 @@ fn fill(
                 // definition it points at is flagged is_image.
                 b.instances.push(RawInstance {
                     id: pids.get(&s).map(|&p| p as EntityId),
-                    ref_idx: Some(v.def as EntityId),
-                    ref_guid: v.guid.clone(),
-                    matrix: v.xf.clone(),
-                    material_id: (v.mat != 0).then_some(EntityId::from(v.mat)),
-                    layer: if v.layer != 0 {
-                        v.layer.to_string()
+                    ref_idx: Some(v.def() as EntityId),
+                    ref_guid: v.strings().guid.clone(),
+                    matrix: v.spatial().xf.clone(),
+                    material_id: (v.mat() != 0).then_some(EntityId::from(v.mat())),
+                    layer: if v.layer() != 0 {
+                        v.layer().to_string()
                     } else {
                         String::new()
                     },
-                    hidden: v.hidden != 0,
+                    hidden: v.hidden() != 0,
                     ..Default::default()
                 });
             }
             LegacyKind::SectionPlane => {
                 let mut sp = SectionPlane::default();
-                if let Ok(p) = <[f64; 4]>::try_from(v.plane.as_slice()) {
+                if let Ok(p) = <[f64; 4]>::try_from(v.spatial().plane.as_slice()) {
                     sp.plane = p;
                 }
-                sp.name = v.name.clone();
-                sp.label = v.label.clone();
-                sp.hidden = v.hidden != 0;
+                sp.name = v.strings().name.clone();
+                sp.label = v.strings().label.clone();
+                if v.layer() != 0 {
+                    sp.layer = v.layer().to_string();
+                }
+                sp.hidden = v.hidden() != 0;
+                sp.id = pids.get(&s).map(|&p| p as EntityId);
                 b.section_planes.push(sp);
             }
             LegacyKind::Text => {
                 let mut te = v
-                    .annotation_text
-                    .as_ref()
+                    .annotation_text()
                     .map(|t| t.geometry.clone())
                     .unwrap_or_default();
                 if te.point.is_none() {
-                    if let Some(vid) = v.annotation_text.as_ref().and_then(|t| t.vertex) {
-                        if let Some(LegacySlotEntry { v: Some(pv), .. }) = slots.get(&vid) {
-                            if pv.k == LegacyKind::Vertex {
-                                te.point = Some(pv.xyz);
-                            }
-                        }
+                    if let Some(t) = v.annotation_text() {
+                        te.point = attached_text_point(t, ar);
                     }
                 }
                 if te.point.is_none() {
-                    if let Some(fa) = v
-                        .annotation_text
-                        .as_ref()
-                        .and_then(|t| t.face_anchor.as_ref())
-                    {
+                    if let Some(fa) = v.annotation_text().and_then(|t| t.face_anchor.as_ref()) {
                         te.point = resolve_legacy_face_anchor(fa, slots);
                     }
                 }
-                if v.layer != 0 {
-                    te.layer = v.layer.to_string();
+                if v.layer() != 0 {
+                    te.layer = v.layer().to_string();
                 }
-                te.text = v.text.clone();
-                te.hidden = v.hidden != 0;
+                if v.mat() != 0 {
+                    te.material_id = Some(EntityId::from(v.mat()));
+                }
+                te.text = v.strings().text.clone();
+                te.hidden = v.hidden() != 0;
                 b.texts.push(te);
             }
             LegacyKind::Dimension => {
-                let decoded = v.dimension.as_deref().cloned().unwrap_or_default();
+                let decoded = v.dimension().cloned().unwrap_or_default();
                 let mut dim = decoded.geometry;
-                // A connection point stored as a vertex ref (possibly forward)
+                // A connection point stored as a ref/path (possibly forward)
                 // resolves now that the whole archive is read.
-                let resolve = |point: &mut Option<Vec3>, r: Option<u64>| {
+                let resolve = |point: &mut Option<Vec3>,
+                               conn: Option<&LegacyDimConnection>,
+                               r: Option<u64>| {
                     if point.is_some() {
+                        return;
+                    }
+                    if let Some(c) = conn {
+                        *point = resolve_dimension_endpoint(c, ar);
                         return;
                     }
                     if let Some(LegacySlotEntry { v: Some(pv), .. }) = r.and_then(|r| slots.get(&r))
                     {
-                        if pv.k == LegacyKind::Vertex {
-                            *point = Some(pv.xyz);
+                        if pv.kind() == LegacyKind::Vertex {
+                            *point = Some(pv.xyz());
                         }
                     }
                 };
-                resolve(&mut dim.a, decoded.connect1);
-                resolve(&mut dim.b, decoded.connect2);
-                if v.layer != 0 {
-                    dim.layer = v.layer.to_string();
+                resolve(&mut dim.a, decoded.connection1.as_ref(), decoded.connect1);
+                resolve(&mut dim.b, decoded.connection2.as_ref(), decoded.connect2);
+                if v.layer() != 0 {
+                    dim.layer = v.layer().to_string();
                 }
-                dim.text = v.text.clone();
-                dim.hidden = v.hidden != 0;
+                if v.mat() != 0 {
+                    dim.material_id = Some(EntityId::from(v.mat()));
+                }
+                dim.text = v.strings().text.clone();
+                dim.hidden = v.hidden() != 0;
+                if dim.a.is_none() || dim.b.is_none() {
+                    b.unresolved_dimension_count += 1;
+                }
                 b.dimensions.push(dim);
             }
             LegacyKind::ConstructionLine => {
                 b.construction_lines.push(ConstructionLine {
-                    point: v.xyz,
-                    direction: v.direction,
-                    start: v.start,
-                    end: v.end,
-                    layer: guide_layer(v.layer),
-                    hidden: v.hidden != 0,
+                    point: v.xyz(),
+                    direction: v.spatial().direction,
+                    start: v.spatial().start,
+                    end: v.spatial().end,
+                    layer: guide_layer(v.layer()),
+                    hidden: v.hidden() != 0,
                 });
             }
             LegacyKind::ConstructionPoint => {
                 b.construction_points.push(ConstructionPoint {
-                    position: v.xyz,
-                    layer: guide_layer(v.layer),
-                    hidden: v.hidden != 0,
+                    position: v.xyz(),
+                    layer: guide_layer(v.layer()),
+                    hidden: v.hidden() != 0,
                 });
             }
             _ => {}
@@ -1011,34 +956,47 @@ fn fill(
 
 fn material(v: &LegacyValue, slots: &HashMap<u64, LegacySlotEntry>) -> RawMaterial {
     let mut x = RawMaterial {
-        name: v.name.clone(),
-        r: v.r,
-        g: v.g,
-        b: v.b,
-        a: v.a,
-        transparency: (1.0 - v.opacity).clamp(0.0, 1.0),
-        colorized: v.colorized,
-        colorize_type: v.colorize_type,
+        name: v.strings().name.clone(),
+        r: v.r(),
+        g: v.g(),
+        b: v.b(),
+        a: v.a(),
+        transparency: (1.0 - v.opacity()).clamp(0.0, 1.0),
+        colorized: v.colorized(),
+        colorize_type: v.colorize_type(),
         texture: None,
+        attribute_dicts: extract_legacy_attribute_dictionaries(v.attrs(), slots),
+        typed_attribute_dicts: extract_legacy_typed_attribute_dictionaries(v.attrs(), slots),
     };
-    if v.tex_dib != 0 || v.inline_tex {
+    if v.tex_dib() != 0 || v.inline_tex() {
         let mut t = RawTexture {
-            filename: v.tex_file.clone(),
-            x_scale: v.tw,
-            y_scale: v.th,
+            filename: v.strings().tex_file.clone(),
+            x_scale: v.tw(),
+            y_scale: v.th(),
             data: None,
+            avg_color: None,
         };
-        if v.inline_tex {
-            t.data = Some(v.blob.clone());
-        } else if let Some(LegacySlotEntry { v: Some(dib), .. }) = slots.get(&v.tex_dib) {
-            t.data = Some(dib.blob.clone());
+        if v.inline_tex() {
+            t.data = Some(v.blob_bytes().to_vec());
+        } else if let Some(LegacySlotEntry { v: Some(dib), .. }) = slots.get(&v.tex_dib()) {
+            t.data = Some(dib.blob_bytes().to_vec());
         }
         if t.filename.is_empty() {
             let png = t
                 .data
                 .as_ref()
                 .is_some_and(|d| d.len() >= 4 && d[0] == 0x89);
-            t.filename = format!("{}{}", v.name, if png { ".png" } else { ".jpg" });
+            let tiff = t.data.as_ref().is_some_and(|d| {
+                d.starts_with(&[0x49, 0x49, 0x2A, 0x00]) || d.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+            });
+            let ext = if png {
+                ".png"
+            } else if tiff {
+                ".tif"
+            } else {
+                ".jpg"
+            };
+            t.filename = format!("{}{}", v.strings().name, ext);
         }
         x.texture = Some(t);
     }
@@ -1134,7 +1092,6 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
 
     {
         let slots = &walked.ar.slots;
-        let pids = &walked.ar.pids;
         for (slot, v) in &walked.materials {
             // C++ dereferences the value unconditionally; a material slot read
             // as a back-ref (never seen in a real file) is skipped here.
@@ -1142,26 +1099,38 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
             let x = Arc::new(material(v, slots));
             out.material_id_to_name
                 .insert(*slot as EntityId, x.name.clone());
-            out.materials.insert(x.name.clone(), x);
+            out.add_material(x);
         }
         for (slot, l) in &walked.layers {
             out.layer_id_to_name
-                .insert(*slot as EntityId, l.name.clone());
-            if !out.layer_colors.contains_key(&l.name) {
-                out.layer_order.push(l.name.clone());
+                .insert(*slot as EntityId, l.strings().name.clone());
+            if !out.layer_colors.contains_key(&l.strings().name) {
+                out.layer_order.push(l.strings().name.clone());
             }
-            out.layer_colors
-                .insert(l.name.clone(), [l.r as u8, l.g as u8, l.b as u8]);
-            out.layer_hidden.insert(l.name.clone(), l.hidden != 0);
-            if !l.line_style.is_empty() {
+            out.layer_colors.insert(
+                l.strings().name.clone(),
+                [l.r() as u8, l.g() as u8, l.b() as u8],
+            );
+            out.layer_hidden
+                .insert(l.strings().name.clone(), l.hidden() != 0);
+            if !l.strings().line_style.is_empty() {
                 out.layer_line_styles
-                    .insert(l.name.clone(), l.line_style.clone());
+                    .insert(l.strings().name.clone(), l.strings().line_style.clone());
             }
-            let dicts = extract_legacy_attribute_dictionaries(l.attrs, slots);
+            let dicts = extract_legacy_attribute_dictionaries(l.attrs(), slots);
+            let typed_dicts = extract_legacy_typed_attribute_dictionaries(l.attrs(), slots);
             // Layer::attribute_dictionaries stays string-typed by design.
             if !dicts.is_empty() {
-                out.layer_attribute_dictionaries
-                    .insert(l.name.clone(), stringify_attr_dictionaries(&dicts));
+                out.layer_attribute_dictionaries.insert(
+                    l.strings().name.clone(),
+                    stringify_attr_dictionaries(&dicts),
+                );
+                out.layer_parsed_dictionaries
+                    .insert(l.strings().name.clone(), dicts);
+            }
+            if !typed_dicts.is_empty() {
+                out.layer_typed_dictionaries
+                    .insert(l.strings().name.clone(), typed_dicts);
             }
         }
         if !out.layer_colors.contains_key("Layer0") {
@@ -1175,7 +1144,7 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
         let image_def_ids: HashSet<u64> = slots
             .values()
             .filter(|s| !s.cls && &*s.name == "CImage")
-            .filter_map(|s| s.v.as_ref().map(|v| v.def))
+            .filter_map(|s| s.v.as_ref().map(|v| v.def()))
             .collect();
         for (&slot, s) in slots {
             if s.cls || &*s.name != "CComponentDefinition" {
@@ -1183,20 +1152,22 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
             }
             let Some(v) = &s.v else { continue };
             let mut d = RawDefinition {
-                name: v.name.clone(),
-                guid: v.guid.clone(),
-                always_faces_camera: v.faces_camera,
-                shadows_face_sun: v.shadows_face_sun,
-                no_scale_mask: v.no_scale_mask,
+                name: v.strings().name.clone(),
+                description: v.strings().description.clone(),
+                guid: v.strings().guid.clone(),
+                always_faces_camera: v.faces_camera(),
+                shadows_face_sun: v.shadows_face_sun(),
+                no_scale_mask: v.no_scale_mask(),
                 is_image: image_def_ids.contains(&slot),
-                is_group: v.is_group,
+                is_group: v.is_group(),
                 // the definition's own dictionaries (where SketchUp keeps a
                 // dynamic component's formulas and options)
-                parsed_dictionaries: extract_legacy_attribute_dictionaries(v.attrs, slots),
+                parsed_dictionaries: extract_legacy_attribute_dictionaries(v.attrs(), slots),
+                typed_dictionaries: extract_legacy_typed_attribute_dictionaries(v.attrs(), slots),
                 ..Default::default()
             };
             d.builder.edge_pids = Some(BTreeMap::new());
-            fill(&mut d.builder, &v.ents, slots, pids).map_err(|e| {
+            fill(&mut d.builder, v.ents(), &walked.ar).map_err(|e| {
                 SkpParseError::at_stage(
                     "Failed while building component definitions",
                     ParseStage::LegacyDefs,
@@ -1207,7 +1178,7 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
             out.definitions.insert(slot as EntityId, d);
         }
         out.root.builder.edge_pids = Some(BTreeMap::new());
-        fill(&mut out.root.builder, &walked.root, slots, pids).map_err(|e| {
+        fill(&mut out.root.builder, &walked.root, &walked.ar).map_err(|e| {
             SkpParseError::at_stage(
                 "Failed while building root entities",
                 ParseStage::LegacyDefs,
@@ -1215,15 +1186,27 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
             .with_cause(e)
         })?;
     }
+    out.camera = read_model_camera(data, walked.ar.walk_start);
     out.face_colors = model_face_colors(data, walked.ar.ver);
     out.color_by_tag = model_color_by_tag(data, walked.ar.ver);
     // The model's own dictionaries, which the root definition shares.
-    out.model_attribute_dicts = premodel_attribute_dictionaries(data, walked.ar.ver);
+    let (mut model_dicts, model_typed_dicts) = premodel_dictionaries(data, walked.ar.ver);
+    if let Some(properties) = model_dicts.remove(MODEL_PROPERTIES) {
+        out.model_name = string_property(&properties, "Name");
+        out.model_description = string_property(&properties, "Description");
+    }
+    if out.model_description.is_empty() {
+        out.model_description = header_model_description(data).unwrap_or_default();
+    }
+    out.model_attribute_dicts = model_dicts;
+    out.model_typed_attribute_dicts = model_typed_dicts.clone();
     out.root.no_scale_mask = root_no_scale_mask(data, walked.ar.ver);
     out.root.parsed_dictionaries = out.model_attribute_dicts.clone();
+    out.root.typed_dictionaries = model_typed_dicts;
 
     // whole scene records first; the narrow scan only when the full reader
     // gives up on one
+    let tail = walked.ar.r.p;
     out.pages = match pages::read_page_list(data, &walked.ar) {
         Some(pages) => pages,
         None => {
@@ -1236,6 +1219,7 @@ pub fn parse_legacy(data: &[u8], o: &ParseOptions) -> Result<RawParsed, SkpParse
             scan_pages_for_layers(data, ar.r.p, table).unwrap_or_default()
         }
     };
+    out.styles = styles::read_model_styles(data, tail);
 
     let n = out.definitions.len() as u64;
     emit_progress(o, ParseStage::LegacyDefs, n, n);
@@ -1289,6 +1273,72 @@ fn find_bytes(hay: &[u8], needle: &[u8], from: usize, to: usize) -> Option<usize
         .map(|i| from + i)
 }
 
+/// The view the model was saved on. The document prefix, ahead of the materials
+/// at `end`, holds the model's own camera, and it is the file's first
+/// `CCamera`, so it declares the class: the tag, the schema and the name, then
+/// the body scenes use (see `read_page_camera`). `None` when there is none or
+/// it is no usable view.
+fn read_model_camera(data: &[u8], end: usize) -> Option<ViewCamera> {
+    const CLASS: &[u8] = b"CCamera";
+    const BODY: usize = 105; // up to the orthographic height
+    let end = end.min(data.len());
+    let mut i = 0;
+    while i + 6 + CLASS.len() + BODY <= end {
+        if data[i] != 0xFF
+            || data[i + 1] != 0xFF
+            || data[i + 3] != 0
+            || data[i + 4] != 7
+            || data[i + 5] != 0
+            || &data[i + 6..i + 6 + CLASS.len()] != CLASS
+        {
+            i += 1;
+            continue;
+        }
+        let at = i + 6 + CLASS.len();
+        let vec = |offset: usize| -> Option<Vec3> {
+            Some([
+                read_f64(data, at + offset).ok()?,
+                read_f64(data, at + offset + 8).ok()?,
+                read_f64(data, at + offset + 16).ok()?,
+            ])
+        };
+        let eye = vec(0)?;
+        let target = vec(24)?;
+        let up = vec(48)?;
+        let parallel = data[at + 88] == 0;
+        let fov = read_f64(data, at + 89).ok()?;
+        let ortho_height = read_f64(data, at + 97).ok()?;
+        let mut sight = 0.0;
+        let mut up_sq = 0.0;
+        let mut finite = fov.is_finite() && ortho_height.is_finite();
+        for axis in 0..3 {
+            finite =
+                finite && eye[axis].is_finite() && target[axis].is_finite() && up[axis].is_finite();
+            let d = target[axis] - eye[axis];
+            sight += d * d;
+            up_sq += up[axis] * up[axis];
+        }
+        if !finite
+            || sight <= 0.0
+            || up_sq <= 0.0
+            || fov <= 0.0
+            || fov >= 180.0
+            || (parallel && ortho_height <= 0.0)
+        {
+            return None;
+        }
+        return Some(ViewCamera {
+            eye,
+            target,
+            up,
+            fov,
+            parallel,
+            ortho_height,
+        });
+    }
+    None
+}
+
 /// The MODEL's own attribute dictionaries of a classic file (Python's
 /// `_premodel_attribute_dictionaries`, #532).
 ///
@@ -1306,8 +1356,30 @@ fn find_bytes(hay: &[u8], needle: &[u8], from: usize, to: usize) -> Option<usize
 /// dictionary is a class-ref to b+2, which gives b. Later containers are the
 /// class-refs to b that read as one. Returns the dictionaries of every
 /// container found, empty when there is none or the bytes do not read.
-fn premodel_attribute_dictionaries(data: &[u8], ver: i32) -> ParsedAttrDictionaries {
+///
+/// `ModelProperties` (Name, Description, IsDynamic, ...) is SketchUp's own
+/// model-info record. It is stored in a container, but SketchUp's API does
+/// not list it among the model's attribute dictionaries, so it is not one
+/// here either.
+pub(crate) fn premodel_attribute_dictionaries_pair(
+    data: &[u8],
+    ver: i32,
+) -> (ParsedAttrDictionaries, OrderedAttributeDictList) {
+    let (mut dicts, typed) = premodel_dictionaries(data, ver);
+    dicts.remove(MODEL_PROPERTIES);
+    (dicts, typed)
+}
+
+const MODEL_PROPERTIES: &str = "ModelProperties";
+
+/// [`premodel_attribute_dictionaries_pair`] with the `ModelProperties` record
+/// still among the parsed dictionaries (never among the typed ones).
+fn premodel_dictionaries(
+    data: &[u8],
+    ver: i32,
+) -> (ParsedAttrDictionaries, OrderedAttributeDictList) {
     let mut out = ParsedAttrDictionaries::new();
+    let mut typed_out = OrderedAttributeDictList::new();
 
     // The region ends at the first record of the material manager, the
     // layers or the definitions, whichever comes first.
@@ -1333,7 +1405,9 @@ fn premodel_attribute_dictionaries(data: &[u8], ver: i32) -> ParsedAttrDictionar
         }
         cls = find_bytes(data, &[0xFF, 0xFF], c + 1, end);
     }
-    let Some(cls) = cls else { return out };
+    let Some(cls) = cls else {
+        return (out, typed_out);
+    };
 
     // A CAttributeNamed class-ref: <tag u16, high bit set> 00 00 [00 from
     // v17] <4 bytes> FF FE FF (the dictionary name's string marker). The most
@@ -1358,13 +1432,14 @@ fn premodel_attribute_dictionaries(data: &[u8], ver: i32) -> ParsedAttrDictionar
         i += 1;
     }
     // The first tag seen wins a tie, as Python's `max` over a dict does.
-    let named = counts
+    let named_opt = counts
         .iter()
         .fold(None::<(u16, usize)>, |best, &(t, n)| match best {
             Some((_, bn)) if bn >= n => best,
             _ => Some((t, n)),
         })
-        .map_or(3, |(t, _)| u64::from(t));
+        .map(|(t, _)| u64::from(t));
+    let named = named_opt.unwrap_or(3);
     let base = named.saturating_sub(2).max(1);
 
     let mut ar = Archive::new(data, ver);
@@ -1377,11 +1452,51 @@ fn premodel_attribute_dictionaries(data: &[u8], ver: i32) -> ParsedAttrDictionar
             containers.push(obj.slot)
         }
         Ok(_) => {}
-        Err(_) => return out,
+        Err(_) => return (out, typed_out),
     }
+
+    let first_has_children = containers
+        .first()
+        .and_then(|s| ar.slots.get(s))
+        .and_then(|e| e.v.as_ref())
+        .is_some_and(|v| !v.ents().is_empty());
+    if !first_has_children {
+        const NAMED_TAIL: &[u8] = b"\x0f\x00CAttributeNamed";
+        let mut from = ar.r.p;
+        while let Some(at) = find_bytes(data, NAMED_TAIL, from + 4, end) {
+            if data[at - 4] == 0xFF && data[at - 3] == 0xFF {
+                let nd_abs = at - 4;
+                let back = if ver >= 17 { 5 } else { 4 };
+                if nd_abs >= back {
+                    let cand_ref =
+                        u16::from_le_bytes([data[nd_abs - back], data[nd_abs - back + 1]]);
+                    if (cand_ref & 0x8000) != 0 && cand_ref != 0xFFFF {
+                        let recovered = u64::from(cand_ref & 0x7FFF);
+                        ar.class_slot
+                            .insert("CAttributeContainer".to_owned(), recovered);
+                        ar.slots.insert(
+                            recovered,
+                            LegacySlotEntry {
+                                cls: true,
+                                name: Rc::from("CAttributeContainer"),
+                                schema: 0,
+                                v: None,
+                            },
+                        );
+                        if named_opt.is_some() {
+                            ar.next = named.saturating_sub(1).max(recovered + 1);
+                        }
+                    }
+                }
+                break;
+            }
+            from = at - 3;
+        }
+    }
+
     if let Some(&cslot) = ar.class_slot.get("CAttributeContainer") {
         let Ok(tag) = u16::try_from(0x8000 | cslot) else {
-            return out;
+            return (out, typed_out);
         };
         let tag = tag.to_le_bytes();
         let mut pos = ar.r.p;
@@ -1402,17 +1517,63 @@ fn premodel_attribute_dictionaries(data: &[u8], ver: i32) -> ParsedAttrDictionar
             }
         }
     }
+    let mut pos_by_name: HashMap<String, usize> = HashMap::new();
     for slot in containers {
         for (name, entries) in extract_legacy_attribute_dictionaries(Some(slot), &ar.slots) {
             out.entry(name).or_default().extend(entries);
         }
+        for dict in extract_legacy_typed_attribute_dictionaries(Some(slot), &ar.slots) {
+            if dict.name == MODEL_PROPERTIES {
+                continue;
+            }
+            if let Some(&idx) = pos_by_name.get(&dict.name) {
+                let dst: &mut OrderedAttributeDict = &mut typed_out[idx];
+                for (k, v) in dict.entries {
+                    if let Some(existing) = dst.entries.iter_mut().find(|(ek, _)| *ek == k) {
+                        existing.1 = v;
+                    } else {
+                        dst.entries.push((k, v));
+                    }
+                }
+            } else {
+                let idx = typed_out.len();
+                pos_by_name.insert(dict.name.clone(), idx);
+                typed_out.push(dict);
+            }
+        }
     }
-    // `ModelProperties` (Name, Description, IsDynamic, ...) is SketchUp's own
-    // model-info record. It is stored in a container, but SketchUp's API does
-    // not list it among the model's attribute dictionaries, so it is not one
-    // here either.
-    out.remove("ModelProperties");
-    out
+    (out, typed_out)
+}
+
+/// The description in the model header, the string right before the options
+/// manager's first provider name. Files without a `ModelProperties` record
+/// keep it only there.
+fn header_model_description(data: &[u8]) -> Option<String> {
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    let marker = utf16("End-Of-Version-Map");
+    let start = find_bytes(data, &marker, 0, data.len().min(8192))? + marker.len();
+    for provider in ["NamedOptions", "UnitsOptions"] {
+        let end = data.len().min(start + 16384);
+        let Some(at) = find_bytes(data, &utf16(provider), start, end) else {
+            continue;
+        };
+        // 8 bytes and the provider name's own string marker come between.
+        let Some(header) = at.checked_sub(12).filter(|&h| h > start) else {
+            continue;
+        };
+        if data[at - 4..at - 1] != [0xFF, 0xFE, 0xFF] {
+            continue;
+        }
+        return (4..=(header - start).min(4100))
+            .step_by(2)
+            .map(|back| header - back)
+            .filter(|&at| data[at..].starts_with(&[0xFF, 0xFE, 0xFF]))
+            .find_map(|at| {
+                let mut r = R::new(data, at);
+                r.utf16().ok().filter(|_| r.p == header)
+            });
+    }
+    None
 }
 
 fn face_colors_distance_after_camera(ver: i32) -> Option<usize> {

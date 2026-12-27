@@ -14,8 +14,10 @@
 //! attribute dictionaries; true `CArcCurve` circles/arcs and `CCurve` polylines; Image entities;
 //! free linear dimensions, leader texts, construction lines/points and section planes.
 //!
-//! Coordinates are in **inches**, SketchUp's native internal unit. Every file opens to the
-//! standard "Iso" view (parallel projection, from the (1, -1, 1) octant).
+//! Coordinates are in **inches**, SketchUp's native internal unit. Every file opens to OpenSKP's
+//! default perspective three-quarter start view (`eye = (90, -120, 80)`, `target = (0, 0, 0)`,
+//! `fov = 35` degrees) and the `"OpenSKP Default"` style (plain white background, neutral
+//! front/back face shading, sky and ground disabled).
 //!
 //! **Empty-document construction.** `blank_document::build_blank_v17` synthesizes the entire
 //! classic v17 empty document field by field in Rust and returns both the serialized bytes and the
@@ -36,10 +38,10 @@
 
 mod archive;
 pub(crate) mod blank_document;
-mod geometry;
+pub(crate) mod geometry;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::fmt;
 use std::fs::{self, File};
@@ -49,13 +51,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use archive::{
-    archive_uuid, detect_image_subtype, shift_ref, write_u32_at, ArcCurveParams, ArchiveWriter,
-    AttributeDictList, EdgeFlags, FaceSpec, IdSource, Placement, PutLe, TextureSource, Topology,
+    archive_uuid, backref_bytes, detect_image_subtype, read_u16_at, shift_ref, write_u32_at,
+    ArcCurveParams, ArchiveWriter, AttributeDictList, EdgeFlags, FaceSpec, IdSource, Placement,
+    PutLe, StoredScene, TextureSource, Topology,
 };
-use blank_document::uuid_to_bytes_le;
+use blank_document::pack_skfont_body;
 #[doc(hidden)]
 pub use blank_document::{
-    build_blank_v17, pack_camera_body, BlankDocument, CameraBodyParams, SCAFFOLD_SHA256,
+    build_blank_v17, build_blank_v17_with_defaults, extract_classic_defaults, pack_camera_body,
+    BlankDocument, CameraBodyParams, ClassicAttrVal, ClassicDefaults, SCAFFOLD_SHA256,
     VERSION_MAP_V17,
 };
 use geometry::{
@@ -68,41 +72,6 @@ pub(super) fn blank_doc() -> &'static BlankDocument {
     DOC.get_or_init(build_blank_v17)
 }
 
-struct IsoOverrides {
-    camera_prefix_offset: usize,
-    camera_prefix_patch: Vec<u8>,
-    saved_style_guid: [u8; 16],
-    working_style_guid_prefix: [u8; 15],
-}
-
-fn iso_overrides() -> &'static IsoOverrides {
-    static ISO: OnceLock<IsoOverrides> = OnceLock::new();
-    ISO.get_or_init(|| {
-        let doc = blank_doc();
-        let body = pack_camera_body(&CameraBodyParams {
-            eye: [100.0, -100.0, 100.0],
-            target: [0.0, 0.0, 0.0],
-            up: [-0.4082482904638631, 0.4082482904638631, 0.8164965809277261],
-            clip_near: 1.0,
-            clip_far: 1000.0,
-            perspective: false,
-            fov: 30.0,
-            ortho_height: 92.82032302755093,
-            ..CameraBodyParams::default()
-        });
-        let saved = uuid_to_bytes_le("6169a8d0-443c-472d-99a4-667d1adfa836");
-        let working_full = uuid_to_bytes_le("44c8534e-0277-4692-bba9-5827bba7e261");
-        let mut working_prefix = [0u8; 15];
-        working_prefix.copy_from_slice(&working_full[..15]);
-        IsoOverrides {
-            camera_prefix_offset: doc.camera_body_offset + 6,
-            camera_prefix_patch: body[6..104].to_vec(),
-            saved_style_guid: saved,
-            working_style_guid_prefix: working_prefix,
-        }
-    })
-}
-
 /// A 3D point (x, y, z) in inches.
 pub type Point3 = [f64; 3];
 /// Row-major 3x3 rotation/scale matrix.
@@ -113,8 +82,10 @@ pub type Rotation = (Point3, f64);
 pub type UvPoint = (Point3, [f64; 2]);
 /// Exactly 3 [`UvPoint`]s - the minimum that fully determines an affine UV mapping.
 pub type UvCorrespondence = Vec<UvPoint>;
-/// The reader's own color types: RGB / RGBA, 0-255 per channel.
-pub use crate::model::{Color3, Color4};
+/// The reader's own color and typed-attribute types.
+pub use crate::model::{
+    AttributeValue, Color3, Color4, OrderedAttributeDict, OrderedAttributeDictList,
+};
 
 /// The C++ default for [`SkpBuilder::add_dimension`]'s `offset`, in inches.
 pub const DEFAULT_DIMENSION_OFFSET: f64 = 10.0;
@@ -147,51 +118,6 @@ impl fmt::Display for SkpWriteError {
 }
 
 impl std::error::Error for SkpWriteError {}
-
-/// A custom attribute value, one variant per SketchUp attribute type this format supports.
-#[derive(Clone, Debug, PartialEq)]
-pub enum AttributeValue {
-    /// A string (type 10).
-    String(String),
-    /// An int32 (type 4).
-    Int32(i32),
-    /// A plain double (type 6, "Float").
-    Double(f64),
-    /// A boolean (type 7).
-    Bool(bool),
-    /// A SketchUp `Length` in inches (type 12).
-    Length(f64),
-}
-
-impl From<&str> for AttributeValue {
-    fn from(v: &str) -> Self {
-        AttributeValue::String(v.to_owned())
-    }
-}
-
-impl From<String> for AttributeValue {
-    fn from(v: String) -> Self {
-        AttributeValue::String(v)
-    }
-}
-
-impl From<i32> for AttributeValue {
-    fn from(v: i32) -> Self {
-        AttributeValue::Int32(v)
-    }
-}
-
-impl From<f64> for AttributeValue {
-    fn from(v: f64) -> Self {
-        AttributeValue::Double(v)
-    }
-}
-
-impl From<bool> for AttributeValue {
-    fn from(v: bool) -> Self {
-        AttributeValue::Bool(v)
-    }
-}
 
 /// A named dictionary of custom key/value metadata - the same mechanism SketchUp's own "dynamic
 /// component" attributes use. Keys are written in sorted order.
@@ -325,11 +251,51 @@ pub struct GuideOptions {
 }
 
 /// Drawing properties for linear dimensions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DimensionOptions {
     /// Layer handle (from `add_layer`); `None` = Layer0.
     pub layer: Option<i32>,
     pub hidden: bool,
+    /// Text shown instead of the measured length (`Dimension#text`); empty = the auto-computed
+    /// measurement.
+    pub text: String,
+}
+
+/// Drawing properties for section planes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SectionPlaneOptions {
+    /// Layer handle (from `add_layer`); `None` = Layer0.
+    pub layer: Option<i32>,
+    pub hidden: bool,
+    pub locked: bool,
+}
+
+/// Camera and tag-visibility options for [`SkpBuilder::add_scene`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneOptions {
+    /// Camera up vector; `None` = world +Z made orthogonal to the view direction
+    /// (`+Y` when looking straight down).
+    pub up: Option<Point3>,
+    /// `false` for a parallel (orthographic) camera; `true` (default) for perspective.
+    pub perspective: bool,
+    /// Field of view in degrees for a perspective view (default `35.0`).
+    pub fov: f64,
+    /// Visible height in inches for a parallel view (default `200.0`).
+    pub ortho_height: f64,
+    /// Layer handles (from `add_layer`) hidden when this scene is active.
+    pub hidden_layers: Vec<i32>,
+}
+
+impl Default for SceneOptions {
+    fn default() -> Self {
+        Self {
+            up: None,
+            perspective: true,
+            fov: 35.0,
+            ortho_height: 200.0,
+            hidden_layers: Vec::new(),
+        }
+    }
 }
 
 /// Text placement and drawing properties; point/leader are in owner-local inches.
@@ -385,11 +351,14 @@ pub struct FaceOptions {
     /// Ordered sequence of `(dict_name, entries)` attribute dictionaries (mutually exclusive with
     /// `attributes`).
     pub attribute_dicts: Vec<(String, AttributeDict)>,
+    /// Ordered sequence of [`OrderedAttributeDict`]s preserving exact entry order and all 13 types.
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
     /// Fan-triangulate a non-coplanar polygon from `points[0]` into real triangles instead of
     /// failing. Already-planar input is still written as one face. Not compatible with
     /// `front_uv`/`back_uv`; ignored when `holes` is non-empty.
     pub auto_triangulate: bool,
-    /// Closed polygons cut out of the face, on the outer boundary's plane. Winding is irrelevant.
+    /// Closed polygons cut out of the face, on the outer boundary's plane. Pass a hole wound
+    /// either way: it is saved wound opposite to the outer boundary, as SketchUp saves it.
     pub holes: Vec<Vec<Point3>>,
 }
 
@@ -408,6 +377,7 @@ impl Default for FaceOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
             attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
             auto_triangulate: false,
             holes: Vec::new(),
         }
@@ -429,6 +399,7 @@ pub struct CircleOptions {
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
     pub attribute_dicts: Vec<(String, AttributeDict)>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
 }
 
 impl Default for CircleOptions {
@@ -444,6 +415,7 @@ impl Default for CircleOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
             attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
         }
     }
 }
@@ -474,6 +446,8 @@ impl Default for ArcOptions {
 pub struct PolylineOptions {
     /// Also connects the last point back to the first.
     pub closed: bool,
+    /// Layer handle (from `add_layer`) for every edge of the polyline; `None` = Layer0.
+    pub layer: Option<i32>,
     pub hidden_edges: bool,
     pub soft_edges: bool,
     pub smooth_edges: bool,
@@ -486,11 +460,15 @@ pub struct DefinitionOptions {
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
     pub attribute_dicts: Vec<(String, AttributeDict)>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
     /// Canonical UUID: 32 hex digits or 8-4-4-4-12, case-insensitive. Empty creates a new identity.
     pub guid: String,
     /// SketchUp's native scale-grip suppression mask: bits 0-6 hide the X, Y, Z, XZ, YZ, XY and
     /// XYZ scale handles of the definition's instances. Unknown bits are written as given.
     pub no_scale_mask: u32,
+    pub always_faces_camera: bool,
+    pub shadows_face_sun: bool,
+    pub is_group: bool,
 }
 
 impl Default for DefinitionOptions {
@@ -499,8 +477,12 @@ impl Default for DefinitionOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
             attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
             guid: String::new(),
             no_scale_mask: 0,
+            always_faces_camera: false,
+            shadows_face_sun: false,
+            is_group: false,
         }
     }
 }
@@ -514,6 +496,7 @@ pub struct LayerOptions {
     pub hidden: bool,
     /// Named attribute dictionaries written onto the layer; the writer reserves no names.
     pub extra_dictionaries: BTreeMap<String, AttributeDict>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
 }
 
 /// Options for `add_instance`.
@@ -533,6 +516,7 @@ pub struct InstanceOptions {
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
     pub attribute_dicts: Vec<(String, AttributeDict)>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
     /// Hides this placement; its contents still exist in the file.
     pub hidden: bool,
 }
@@ -549,6 +533,7 @@ impl Default for InstanceOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
             attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
             hidden: false,
         }
     }
@@ -569,6 +554,7 @@ pub struct GroupOptions {
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
     pub attribute_dicts: Vec<(String, AttributeDict)>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
     pub hidden: bool,
 }
 
@@ -584,6 +570,7 @@ impl Default for GroupOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
             attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
             hidden: false,
         }
     }
@@ -602,6 +589,7 @@ pub struct GroupInstanceOptions {
     pub attributes: AttributeDict,
     pub attribute_dict_name: String,
     pub attribute_dicts: Vec<(String, AttributeDict)>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
     pub hidden: bool,
 }
 
@@ -617,18 +605,43 @@ impl Default for GroupInstanceOptions {
             attributes: AttributeDict::new(),
             attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
             attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
             hidden: false,
         }
     }
 }
 
-/// Options for [`SkpBuilder::add_texture_material_with_options`].
+/// Options for [`SkpBuilder::add_material_with_options`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialOptions {
+    pub opacity: Option<f64>,
+    pub attributes: AttributeDict,
+    pub attribute_dict_name: String,
+    pub attribute_dicts: Vec<(String, AttributeDict)>,
+    pub ordered_attribute_dicts: OrderedAttributeDictList,
+}
+
+impl Default for MaterialOptions {
+    fn default() -> Self {
+        MaterialOptions {
+            opacity: None,
+            attributes: AttributeDict::new(),
+            attribute_dict_name: DEFAULT_ATTRIBUTE_DICT_NAME.to_owned(),
+            attribute_dicts: Vec::new(),
+            ordered_attribute_dicts: Vec::new(),
+        }
+    }
+}
+
+/// Options for [`SkpBuilder::add_texture_material_with_options`] and
+/// [`SkpBuilder::add_texture_material_bytes`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextureMaterialOptions {
     pub applied_height: Option<f64>,
     pub applied_width: Option<f64>,
     pub opacity: Option<f64>,
-    /// Stored `CTexture` path; `None` keeps `image_path`.
+    /// Stored `CTexture` path; `None` stores the file name of `image_path` without its folder (or
+    /// `name` + `.png`/`.jpg`/`.tif` for `add_texture_material_bytes`).
     pub filename: Option<String>,
 }
 
@@ -641,7 +654,7 @@ pub struct ImageOptions {
     pub rotation: Option<Rotation>,
     pub layer: Option<i32>,
     pub hidden: bool,
-    /// Stored `CTexture` path; `None` keeps `image_path`.
+    /// Stored `CTexture` path; `None` stores the file name of `image_path` without its folder.
     pub filename: Option<String>,
 }
 
@@ -670,6 +683,9 @@ struct DefinitionState {
     name: String,
     guid: Option<[u8; 16]>,
     no_scale_mask: u32,
+    always_faces_camera: bool,
+    shadows_face_sun: bool,
+    is_group: bool,
     count_patch_pos: usize,
     topology: Topology,
     new_entity_count: i32,
@@ -687,7 +703,7 @@ struct NestedPlacement<'a> {
     matrix3x3: Option<Matrix3x3>,
     material: Option<i32>,
     layer: Option<i32>,
-    attribute_dicts: &'a [(String, AttributeDict)],
+    attribute_dicts: &'a [OrderedAttributeDict],
     hidden: bool,
 }
 
@@ -701,6 +717,8 @@ static NEXT_BUILDER_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct SkpBuilder {
     id: u64,
+    doc: Cow<'static, BlankDocument>,
+    dim_font_payload: Vec<u8>,
     materials_by_name: BTreeMap<String, i32>,
     layers_by_name: BTreeMap<String, i32>,
     ids: IdSource,
@@ -714,6 +732,7 @@ pub struct SkpBuilder {
     layer_writer: Option<ArchiveWriter>,
     layer_writer_start: i32,
     layer_count: i32,
+    scenes: Vec<StoredScene>,
 
     definition_writer: Option<ArchiveWriter>,
     definition_writer_start: i32,
@@ -744,20 +763,103 @@ pub fn create() -> SkpBuilder {
     SkpBuilder::new()
 }
 
+/// Start building a new legacy-format (v17) `.skp` file carrying `ordered_attribute_dicts` on the
+/// model entity itself (`SUModelGetAttributeDictionaries`).
+pub fn create_with_model_attributes(
+    ordered_attribute_dicts: OrderedAttributeDictList,
+) -> Result<SkpBuilder, SkpWriteError> {
+    validate_ordered_attribute_dicts(&ordered_attribute_dicts)?;
+    if ordered_attribute_dicts.is_empty() {
+        return Ok(SkpBuilder::new());
+    }
+    let defaults = ClassicDefaults {
+        model_attribute_dicts: ordered_attribute_dicts,
+        ..ClassicDefaults::default()
+    };
+    let doc = build_blank_v17_with_defaults(&defaults);
+    Ok(SkpBuilder::with_blank_document(doc, None))
+}
+
+fn validate_attribute_value(value: &AttributeValue) -> Result<(), SkpWriteError> {
+    match value {
+        AttributeValue::Float(v) => {
+            if !v.is_finite() {
+                return Err(SkpWriteError::new(
+                    "attribute Float value must be finite (got NaN or Infinity)",
+                ));
+            }
+        }
+        AttributeValue::Double(v) | AttributeValue::Length(v) => {
+            if !v.is_finite() {
+                return Err(SkpWriteError::new(
+                    "attribute floating-point value must be finite (got NaN or Infinity)",
+                ));
+            }
+        }
+        AttributeValue::Point3d(p) | AttributeValue::Vector3d(p) => {
+            if p.iter().any(|c| !c.is_finite()) {
+                return Err(SkpWriteError::new(
+                    "attribute Point3d/Vector3d coordinates must be finite",
+                ));
+            }
+        }
+        AttributeValue::Array(items) => {
+            for item in items {
+                validate_attribute_value(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_ordered_attribute_dicts(dicts: &[OrderedAttributeDict]) -> Result<(), SkpWriteError> {
+    for d in dicts {
+        for (_, v) in &d.entries {
+            validate_attribute_value(v)?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_attribute_dicts(
     attributes: &AttributeDict,
     name: &str,
     attribute_dicts: &[(String, AttributeDict)],
+    ordered_attribute_dicts: &[OrderedAttributeDict],
 ) -> Result<AttributeDictList, SkpWriteError> {
-    if !attributes.is_empty() && !attribute_dicts.is_empty() {
+    let sources = usize::from(!attributes.is_empty())
+        + usize::from(!attribute_dicts.is_empty())
+        + usize::from(!ordered_attribute_dicts.is_empty());
+    if sources > 1 {
         return Err(SkpWriteError::new(
-            "pass either attributes/attribute_dict_name or attribute_dicts, not both",
+            "pass either attributes or attribute_dicts (or ordered_attribute_dicts), not both",
         ));
     }
-    if !attributes.is_empty() {
-        return Ok(vec![(name.to_owned(), attributes.clone())]);
-    }
-    Ok(attribute_dicts.to_vec())
+    let out = if !ordered_attribute_dicts.is_empty() {
+        ordered_attribute_dicts.to_vec()
+    } else if !attributes.is_empty() {
+        vec![OrderedAttributeDict {
+            name: name.to_owned(),
+            entries: attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }]
+    } else {
+        attribute_dicts
+            .iter()
+            .map(|(dname, dentries)| OrderedAttributeDict {
+                name: dname.clone(),
+                entries: dentries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            })
+            .collect()
+    };
+    validate_ordered_attribute_dicts(&out)?;
+    Ok(out)
 }
 
 fn check_segments(num_segments: u32) -> Result<(), SkpWriteError> {
@@ -868,6 +970,7 @@ fn add_face_to(
         &options.attributes,
         &options.attribute_dict_name,
         &options.attribute_dicts,
+        &options.ordered_attribute_dicts,
     )?;
     let front_uv = scale_pins(
         options.front_uv.as_deref(),
@@ -898,6 +1001,63 @@ fn add_face_to(
     write_face_or_triangulate(writer, points, topo, &spec, options.auto_triangulate)
 }
 
+fn check_positive_radius(radius: f64) -> Result<f64, SkpWriteError> {
+    if radius <= 0.0 {
+        return Err(SkpWriteError::new(format!(
+            "a curve radius must be positive, got {radius}"
+        )));
+    }
+    Ok(radius)
+}
+
+fn resolve_placement(
+    translation: Point3,
+    matrix3x3: Option<Matrix3x3>,
+    rotation: Option<Rotation>,
+) -> Result<Option<Matrix3x3>, SkpWriteError> {
+    if let Some((axis, angle)) = rotation {
+        if axis.iter().any(|c| !c.is_finite()) || !angle.is_finite() {
+            return Err(SkpWriteError::new(
+                "rotation axis and angle must contain only finite numbers",
+            ));
+        }
+    }
+    let resolved = resolve_matrix3x3(matrix3x3, rotation)?;
+    if let Some(m) = resolved {
+        if m.iter().any(|v| !v.is_finite()) {
+            return Err(SkpWriteError::new(
+                "matrix3x3 must contain only finite numbers",
+            ));
+        }
+    }
+    if translation.iter().any(|c| !c.is_finite()) {
+        return Err(SkpWriteError::new(
+            "translation must contain only finite numbers",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn check_finite_curve(
+    center: Point3,
+    normal: Point3,
+    radius: f64,
+    angles: &[f64],
+) -> Result<(), SkpWriteError> {
+    check_finite_point(center, "a curve centre")?;
+    check_finite_point(normal, "a curve normal")?;
+    check_positive_radius(radius)?;
+    if !radius.is_finite() {
+        return Err(SkpWriteError::new("a curve radius must be finite"));
+    }
+    if angles.iter().any(|a| !a.is_finite()) {
+        return Err(SkpWriteError::new(
+            "arc angles must contain only finite numbers",
+        ));
+    }
+    Ok(())
+}
+
 fn add_circle_to(
     writer: &mut ArchiveWriter,
     topo: &mut Topology,
@@ -907,12 +1067,8 @@ fn add_circle_to(
     radius: f64,
     options: &CircleOptions,
 ) -> Result<i32, SkpWriteError> {
-    check_finite_point(center, "circle center")?;
-    check_finite_point(normal, "circle normal")?;
-    if !radius.is_finite() {
-        return Err(SkpWriteError::new("circle radius must be finite"));
-    }
     check_segments(options.num_segments)?;
+    check_finite_curve(center, normal, radius, &[])?;
     let n = normalize3(normal)?;
     let (u, w) = circle_basis(n)?;
     let params = ArcCurveParams {
@@ -921,7 +1077,7 @@ fn add_circle_to(
         xaxis: [radius * u[0], radius * u[1], radius * u[2]],
         start_angle: 0.0,
         end_angle: 2.0 * PI,
-        radius,
+        yaxis: [radius * w[0], radius * w[1], radius * w[2]],
         num_segments: options.num_segments,
     };
     let points = circle_points(center, radius, options.num_segments, u, w);
@@ -929,6 +1085,7 @@ fn add_circle_to(
         &options.attributes,
         &options.attribute_dict_name,
         &options.attribute_dicts,
+        &options.ordered_attribute_dicts,
     )?;
     let front_uv = scale_pins(
         options.front_uv.as_deref(),
@@ -966,30 +1123,23 @@ fn add_arc_to(
     end_angle: f64,
     options: &ArcOptions,
 ) -> Result<i32, SkpWriteError> {
-    check_finite_point(center, "arc center")?;
-    check_finite_point(normal, "arc normal")?;
-    if !radius.is_finite() {
-        return Err(SkpWriteError::new("arc radius must be finite"));
-    }
-    if !start_angle.is_finite() || !end_angle.is_finite() {
-        return Err(SkpWriteError::new("arc angles must be finite"));
-    }
     check_segments(options.num_segments)?;
     if end_angle == start_angle {
         return Err(SkpWriteError::new(
             "start_angle and end_angle must differ - use add_circle for a full circle",
         ));
     }
+    check_finite_curve(center, normal, radius, &[start_angle, end_angle])?;
     let n = normalize3(normal)?;
     let basis = circle_basis(n)?;
-    let u = basis.0;
+    let (u, w) = basis;
     let params = ArcCurveParams {
         center,
         normal: n,
         xaxis: [radius * u[0], radius * u[1], radius * u[2]],
         start_angle,
         end_angle,
-        radius,
+        yaxis: [radius * w[0], radius * w[1], radius * w[2]],
         num_segments: options.num_segments,
     };
     let points = arc_points(
@@ -1023,30 +1173,57 @@ fn add_polyline_to(
         soft: options.soft_edges,
         smooth: options.smooth_edges,
     };
-    Ok(writer.write_polyline(points, topo, options.closed, flags))
+    Ok(writer.write_polyline(
+        points,
+        topo,
+        options.closed,
+        flags,
+        options.layer.unwrap_or(0),
+    ))
 }
 
 impl SkpBuilder {
     /// An empty builder. See also [`create`].
     pub fn new() -> Self {
-        let doc = blank_doc();
+        Self::from_cow_doc(Cow::Borrowed(blank_doc()), None)
+    }
+
+    pub(crate) fn with_blank_document(doc: BlankDocument, model_guid: Option<[u8; 16]>) -> Self {
+        Self::from_cow_doc(Cow::Owned(doc), model_guid)
+    }
+
+    fn from_cow_doc(doc: Cow<'static, BlankDocument>, model_guid: Option<[u8; 16]>) -> Self {
         let mut ids = IdSource::Random;
-        let model_guid = Some(archive_uuid("", &mut ids).expect("empty guid is valid"));
+        let resolved_guid =
+            model_guid.or_else(|| Some(archive_uuid("", &mut ids).expect("empty guid is valid")));
+        let dim_font_payload = pack_skfont_body(
+            &doc.dim_font_name,
+            doc.dim_font_point_size,
+            doc.dim_font_flags,
+            doc.dim_font_use_world_size,
+            doc.dim_font_world_size,
+        );
+        let material_writer = ArchiveWriter::with_doc(
+            doc.material_base_slot,
+            HashMap::new(),
+            doc.next_pid,
+            &doc,
+            dim_font_payload.clone(),
+        );
         SkpBuilder {
             id: NEXT_BUILDER_ID.fetch_add(1, Ordering::Relaxed),
+            doc,
+            dim_font_payload,
             materials_by_name: BTreeMap::new(),
             layers_by_name: BTreeMap::new(),
             ids,
-            material_writer: ArchiveWriter::new(
-                doc.material_base_slot,
-                HashMap::new(),
-                doc.next_pid,
-            ),
+            material_writer,
             material_count: 0,
             applied_sizes: HashMap::new(),
             layer_writer: None,
             layer_writer_start: 0,
             layer_count: 0,
+            scenes: Vec::new(),
             definition_writer: None,
             definition_writer_start: 0,
             definition_count: 0,
@@ -1058,7 +1235,7 @@ impl SkpBuilder {
             new_entity_count: 0,
             face_count: 0,
             document_options: None,
-            model_guid,
+            model_guid: resolved_guid,
         }
     }
 
@@ -1078,7 +1255,7 @@ impl SkpBuilder {
     #[doc(hidden)]
     pub fn use_deterministic_ids(&mut self, timestamp: u32) {
         self.ids = IdSource::Deterministic { next: 0, timestamp };
-        self.model_guid = None;
+        self.model_guid = Some(archive_uuid("", &mut self.ids).expect("empty guid is valid"));
     }
 
     /// Set the file/model UUID (also its identity when imported as a component). Accepts 32 hex
@@ -1159,12 +1336,12 @@ impl SkpBuilder {
     }
 
     fn material_shift(&self) -> i32 {
-        self.material_writer.next_slot - blank_doc().material_base_slot
+        self.material_writer.next_slot - self.doc.material_base_slot
     }
 
     fn material_shifted_class_slot(&self) -> HashMap<&'static str, i32> {
         let shift = self.material_shift();
-        blank_doc()
+        self.doc
             .scaffold_class_slot
             .iter()
             .map(|(&cls, &slot)| (cls, slot + shift))
@@ -1227,7 +1404,7 @@ impl SkpBuilder {
                 self.definitions[open].name
             )));
         }
-        let start = blank_doc().scaffold_next_slot
+        let start = self.doc.scaffold_next_slot
             + self.material_shift()
             + self.layer_shift()
             + self.definition_shift();
@@ -1238,9 +1415,16 @@ impl SkpBuilder {
             .as_ref()
             .or(self.layer_writer.as_ref())
             .map_or(self.material_writer.next_pid, |w| w.next_pid);
-        let writer = self
-            .geometry_writer
-            .insert(ArchiveWriter::new(start, class_slot, next_pid));
+        let writer = self.geometry_writer.insert(ArchiveWriter::with_doc(
+            start,
+            class_slot,
+            next_pid,
+            &self.doc,
+            self.dim_font_payload.clone(),
+        ));
+        if let Some(dw) = &self.definition_writer {
+            writer.dim_font_slot = dw.dim_font_slot;
+        }
         // Flush groups that closed earlier, in creation order - deferred until now so closing one
         // group doesn't lock in root slot numbering before a later add_group/
         // add_component_definition call has run.
@@ -1274,20 +1458,53 @@ impl SkpBuilder {
         color: impl MaterialColor,
         opacity: Option<f64>,
     ) -> Result<i32, SkpWriteError> {
+        self.add_material_with_options(
+            name,
+            color,
+            &MaterialOptions {
+                opacity,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Register a solid-color material with [`MaterialOptions`] (including optional custom
+    /// attribute dictionaries).
+    pub fn add_material_with_options(
+        &mut self,
+        name: &str,
+        color: impl MaterialColor,
+        options: &MaterialOptions,
+    ) -> Result<i32, SkpWriteError> {
         self.check_material_order("add_material")?;
+        let dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
+        )?;
         if let Some(&slot) = self.materials_by_name.get(name) {
             return Ok(slot);
         }
+        let mut rgba = color.to_rgba();
+        let mut opacity = options.opacity;
+        if rgba[3] < 255 {
+            if opacity.is_none() {
+                opacity = Some(f64::from(rgba[3]) / 255.0);
+            }
+            rgba[3] = 255;
+        }
         let slot = self
             .material_writer
-            .write_material(name, color.to_rgba(), opacity)?;
+            .write_material(name, rgba, opacity, &dicts)?;
         self.materials_by_name.insert(name.to_owned(), slot);
         self.material_count += 1;
         Ok(slot)
     }
 
-    /// Register an image-textured material from a PNG or JPEG file (detected from its magic
-    /// bytes) and return its handle. Same ordering rules as [`add_material`](Self::add_material).
+    /// Register an image-textured material from a PNG, JPEG, or TIFF file (detected from its
+    /// magic bytes) and return its handle. Same ordering rules as
+    /// [`add_material`](Self::add_material).
     ///
     /// `applied_height`/`applied_width` (default 1.0) are the inches of model space one tile of
     /// the image covers. A face textured without positioning carries no UV record, so this pair
@@ -1320,6 +1537,28 @@ impl SkpBuilder {
         image_path: impl AsRef<Path>,
         options: &TextureMaterialOptions,
     ) -> Result<i32, SkpWriteError> {
+        self.add_texture_material_with_attributes_opt(name, image_path, options, None)
+    }
+
+    /// Register an image-textured material with [`TextureMaterialOptions`] and [`MaterialOptions`]
+    /// attribute dictionaries.
+    pub fn add_texture_material_with_attributes(
+        &mut self,
+        name: &str,
+        image_path: impl AsRef<Path>,
+        options: &TextureMaterialOptions,
+        attributes: &MaterialOptions,
+    ) -> Result<i32, SkpWriteError> {
+        self.add_texture_material_with_attributes_opt(name, image_path, options, Some(attributes))
+    }
+
+    fn add_texture_material_with_attributes_opt(
+        &mut self,
+        name: &str,
+        image_path: impl AsRef<Path>,
+        options: &TextureMaterialOptions,
+        attributes: Option<&MaterialOptions>,
+    ) -> Result<i32, SkpWriteError> {
         self.check_material_order("add_texture_material")?;
         if let Some(&slot) = self.materials_by_name.get(name) {
             return Ok(slot);
@@ -1329,11 +1568,102 @@ impl SkpBuilder {
         let bytes = fs::read(path).map_err(|e| {
             SkpWriteError::new(format!("cannot open texture image file: {path_str}: {e}"))
         })?;
-        let stored_path = options.filename.as_deref().unwrap_or(&path_str);
+        let mut resolved = options.clone();
+        if resolved.filename.is_none() {
+            // Never the folder: it would put the author's own folders into every shared file.
+            resolved.filename = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+        }
+        self.add_texture_material_bytes_opt(
+            name,
+            &bytes,
+            &resolved,
+            attributes,
+            "add_texture_material",
+        )
+    }
+
+    /// Register an image-textured material directly from raw PNG, JPEG, or TIFF `image_bytes`.
+    /// When `options.filename` is `None`, stores `name` plus `.png`, `.jpg`, or `.tif` from the
+    /// image's own magic bytes.
+    pub fn add_texture_material_bytes(
+        &mut self,
+        name: &str,
+        image_bytes: &[u8],
+        options: &TextureMaterialOptions,
+    ) -> Result<i32, SkpWriteError> {
+        self.add_texture_material_bytes_opt(
+            name,
+            image_bytes,
+            options,
+            None,
+            "add_texture_material_bytes",
+        )
+    }
+
+    /// Register an image-textured material from raw PNG, JPEG, or TIFF `image_bytes` with
+    /// [`MaterialOptions`] attribute dictionaries.
+    pub fn add_texture_material_bytes_with_attributes(
+        &mut self,
+        name: &str,
+        image_bytes: &[u8],
+        options: &TextureMaterialOptions,
+        attributes: &MaterialOptions,
+    ) -> Result<i32, SkpWriteError> {
+        self.add_texture_material_bytes_opt(
+            name,
+            image_bytes,
+            options,
+            Some(attributes),
+            "add_texture_material_bytes",
+        )
+    }
+
+    fn add_texture_material_bytes_opt(
+        &mut self,
+        name: &str,
+        image_bytes: &[u8],
+        options: &TextureMaterialOptions,
+        attributes: Option<&MaterialOptions>,
+        caller: &str,
+    ) -> Result<i32, SkpWriteError> {
+        self.check_material_order(caller)?;
+        let dicts = match attributes {
+            Some(a) => resolve_attribute_dicts(
+                &a.attributes,
+                &a.attribute_dict_name,
+                &a.attribute_dicts,
+                &a.ordered_attribute_dicts,
+            )?,
+            None => Vec::new(),
+        };
+        if let Some(&slot) = self.materials_by_name.get(name) {
+            return Ok(slot);
+        }
+        if image_bytes.is_empty() {
+            return Err(SkpWriteError::new(format!(
+                "empty texture image bytes for material: {name}"
+            )));
+        }
+        let subtype = detect_image_subtype(image_bytes)?;
+        let default_path;
+        let stored_path = match &options.filename {
+            Some(f) => f.as_str(),
+            None => {
+                let ext = match subtype {
+                    1 => ".jpg",
+                    3 => ".tif",
+                    _ => ".png",
+                };
+                default_path = format!("{name}{ext}");
+                &default_path
+            }
+        };
         let image = TextureSource {
-            bytes: &bytes,
+            bytes: image_bytes,
             path: stored_path,
-            subtype: detect_image_subtype(&bytes)?,
+            subtype,
         };
         let slot = self.material_writer.write_textured_material(
             name,
@@ -1341,6 +1671,7 @@ impl SkpBuilder {
             options.applied_height,
             options.applied_width,
             options.opacity,
+            &dicts,
         )?;
         self.materials_by_name.insert(name.to_owned(), slot);
         self.applied_sizes.insert(
@@ -1351,6 +1682,35 @@ impl SkpBuilder {
             ),
         );
         self.material_count += 1;
+        Ok(slot)
+    }
+
+    /// Bind the built-in `Layer0` slot from the blank document (shifted by `material_shift`) into
+    /// `layers_by_name` without writing a second `Layer0` record. Must be called after materials.
+    pub fn register_builtin_layer0(&mut self) -> Result<i32, SkpWriteError> {
+        if self.geometry_writer.is_some() {
+            return Err(SkpWriteError::new(
+                "register_builtin_layer0 must be called before any add_face calls",
+            ));
+        }
+        if self.definition_writer.is_some() {
+            return Err(SkpWriteError::new(
+                "register_builtin_layer0 must be called before any add_component_definition calls",
+            ));
+        }
+        if let Some(&slot) = self.layers_by_name.get("Layer0") {
+            return Ok(slot);
+        }
+        let pos = self.doc.active_layer_ref_pos;
+        let data = &self.doc.data;
+        let raw = archive::read_u16_at(data, pos);
+        let base_slot = if raw == 0x7FFF && pos + 6 <= data.len() {
+            (read_u32_le(data, pos + 2) & 0x7FFF_FFFF) as i32
+        } else {
+            i32::from(raw & 0x7FFF)
+        };
+        let slot = base_slot + self.material_shift();
+        self.layers_by_name.insert("Layer0".to_owned(), slot);
         Ok(slot)
     }
 
@@ -1367,22 +1727,37 @@ impl SkpBuilder {
                 "add_layer must be called before any add_component_definition calls",
             ));
         }
+        if !options.extra_dictionaries.is_empty() && !options.ordered_attribute_dicts.is_empty() {
+            return Err(SkpWriteError::new(
+                "pass either extra_dictionaries or ordered_attribute_dicts on LayerOptions, not both",
+            ));
+        }
+        let dicts: AttributeDictList = if !options.ordered_attribute_dicts.is_empty() {
+            options.ordered_attribute_dicts.clone()
+        } else {
+            options
+                .extra_dictionaries
+                .iter()
+                .map(|(k, v)| OrderedAttributeDict {
+                    name: k.clone(),
+                    entries: v.iter().map(|(ek, ev)| (ek.clone(), ev.clone())).collect(),
+                })
+                .collect()
+        };
+        validate_ordered_attribute_dicts(&dicts)?;
         if let Some(&slot) = self.layers_by_name.get(name) {
             return Ok(slot);
         }
         if self.layer_writer.is_none() {
-            self.layer_writer_start = blank_doc().layer_writer_base_slot + self.material_shift();
-            self.layer_writer = Some(ArchiveWriter::new(
+            self.layer_writer_start = self.doc.layer_writer_base_slot + self.material_shift();
+            self.layer_writer = Some(ArchiveWriter::with_doc(
                 self.layer_writer_start,
                 self.material_shifted_class_slot(),
                 self.material_writer.next_pid,
+                &self.doc,
+                self.dim_font_payload.clone(),
             ));
         }
-        let dicts: AttributeDictList = options
-            .extra_dictionaries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let writer = self.layer_writer.as_mut().expect("created above");
         let slot = writer.write_layer(name, true, options.hidden, options.color, &dicts)?;
         self.layers_by_name.insert(name.to_owned(), slot);
@@ -1393,7 +1768,7 @@ impl SkpBuilder {
     fn begin_definition_header(
         &mut self,
         caller: &str,
-        attribute_dicts: &[(String, AttributeDict)],
+        attribute_dicts: &[OrderedAttributeDict],
     ) -> Result<(i32, usize), SkpWriteError> {
         if self.geometry_writer.is_some() {
             return Err(SkpWriteError::new(format!(
@@ -1408,15 +1783,17 @@ impl SkpBuilder {
         }
         if self.definition_writer.is_none() {
             self.definition_writer_start =
-                blank_doc().scaffold_next_slot + self.material_shift() + self.layer_shift();
+                self.doc.scaffold_next_slot + self.material_shift() + self.layer_shift();
             let next_pid = self
                 .layer_writer
                 .as_ref()
                 .map_or(self.material_writer.next_pid, |w| w.next_pid);
-            self.definition_writer = Some(ArchiveWriter::new(
+            self.definition_writer = Some(ArchiveWriter::with_doc(
                 self.definition_writer_start,
                 self.post_layer_class_slot(),
                 next_pid,
+                &self.doc,
+                self.dim_font_payload.clone(),
             ));
         }
         let writer = self.definition_writer.as_mut().expect("created above");
@@ -1425,12 +1802,16 @@ impl SkpBuilder {
         Ok(header)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_definition(
         &mut self,
         (slot, count_patch_pos): (i32, usize),
         name: String,
         guid: Option<[u8; 16]>,
         no_scale_mask: u32,
+        always_faces_camera: bool,
+        shadows_face_sun: bool,
+        is_group: bool,
         group_placement: Option<GroupPlacement>,
     ) -> ComponentDefinitionBuilder<'_> {
         self.definitions.push(DefinitionState {
@@ -1438,6 +1819,9 @@ impl SkpBuilder {
             name,
             guid,
             no_scale_mask,
+            always_faces_camera,
+            shadows_face_sun,
+            is_group,
             count_patch_pos,
             topology: Topology::default(),
             new_entity_count: 0,
@@ -1458,18 +1842,25 @@ impl SkpBuilder {
         name: &str,
         options: &DefinitionOptions,
     ) -> Result<ComponentDefinitionBuilder<'_>, SkpWriteError> {
-        let guid = if !options.guid.is_empty() || matches!(self.ids, IdSource::Random) {
-            Some(archive_uuid(&options.guid, &mut self.ids)?)
-        } else {
-            None
-        };
+        let parsed = archive_uuid(&options.guid, &mut self.ids)?;
+        let guid = (!options.guid.is_empty()).then_some(parsed);
         let dicts = resolve_attribute_dicts(
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
         let header = self.begin_definition_header("add_component_definition", &dicts)?;
-        Ok(self.push_definition(header, name.to_owned(), guid, options.no_scale_mask, None))
+        Ok(self.push_definition(
+            header,
+            name.to_owned(),
+            guid,
+            options.no_scale_mask,
+            options.always_faces_camera,
+            options.shadows_face_sun,
+            options.is_group,
+            None,
+        ))
     }
 
     /// Start a group: add its geometry through the returned builder; `close()` places it at
@@ -1481,11 +1872,13 @@ impl SkpBuilder {
     ) -> Result<ComponentDefinitionBuilder<'_>, SkpWriteError> {
         self.check_material_handle(options.material, "material")?;
         self.check_layer_handle(options.layer)?;
-        let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
+        let matrix3x3 =
+            resolve_placement(options.translation, options.matrix3x3, options.rotation)?;
         let attribute_dicts = resolve_attribute_dicts(
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
         let header = self.begin_definition_header("add_group", &[])?;
         let placement = GroupPlacement {
@@ -1497,7 +1890,7 @@ impl SkpBuilder {
             hidden: options.hidden,
         };
         let name = options.name.clone().unwrap_or_else(|| "Group".to_owned());
-        Ok(self.push_definition(header, name, None, 0, Some(placement)))
+        Ok(self.push_definition(header, name, None, 0, false, false, true, Some(placement)))
     }
 
     /// Reopen the builder of one of this builder's definitions (e.g. to `close()` it later).
@@ -1524,11 +1917,13 @@ impl SkpBuilder {
                 self.definitions[index].name
             )));
         }
-        let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
+        let matrix3x3 =
+            resolve_placement(options.translation, options.matrix3x3, options.rotation)?;
         let dicts = resolve_attribute_dicts(
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
         self.ensure_geometry_writer()?;
         let def = &self.definitions[index];
@@ -1544,6 +1939,55 @@ impl SkpBuilder {
         };
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         writer.write_instance(&placement, &mut self.ids)?;
+        self.new_entity_count += 1;
+        self.face_count += 1;
+        Ok(())
+    }
+
+    /// Place a closed definition at the root level as a *group* (`CGroup`), flagging its
+    /// definition as a group definition.
+    pub fn add_group_instance(
+        &mut self,
+        definition: DefinitionHandle,
+        options: &GroupInstanceOptions,
+    ) -> Result<(), SkpWriteError> {
+        self.check_material_handle(options.material, "material")?;
+        self.check_layer_handle(options.layer)?;
+        let index = self.resolve(definition)?;
+        if !self.definitions[index].closed {
+            return Err(SkpWriteError::new(format!(
+                "component definition '{}' is still open - call close() on it before calling add_group_instance",
+                self.definitions[index].name
+            )));
+        }
+        let matrix3x3 =
+            resolve_placement(options.translation, options.matrix3x3, options.rotation)?;
+        let dicts = resolve_attribute_dicts(
+            &options.attributes,
+            &options.attribute_dict_name,
+            &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
+        )?;
+        self.ensure_geometry_writer()?;
+        if let (Some(pos), Some(def_writer)) = (
+            self.definitions[index].group_flag_pos,
+            self.definition_writer.as_mut(),
+        ) {
+            write_u32_at(&mut def_writer.buf, pos, 1);
+        }
+        let def = &self.definitions[index];
+        let placement = Placement {
+            definition_slot: def.slot,
+            name: options.name.as_deref().unwrap_or(&def.name),
+            translation: options.translation,
+            matrix3x3,
+            material: options.material.unwrap_or(0),
+            layer: options.layer.unwrap_or(0),
+            attribute_dicts: &dicts,
+            hidden: options.hidden,
+        };
+        let writer = self.geometry_writer.as_mut().expect("ensured above");
+        writer.write_group(&placement, &mut self.ids)?;
         self.new_entity_count += 1;
         self.face_count += 1;
         Ok(())
@@ -1567,6 +2011,8 @@ impl SkpBuilder {
         options: &ImageOptions,
     ) -> Result<(), SkpWriteError> {
         self.check_layer_handle(options.layer)?;
+        let matrix3x3 =
+            resolve_placement(options.translation, options.matrix3x3, options.rotation)?;
         let material_name = format!("__openskp_image_{}", self.material_count);
         let mat = self.add_texture_material_with_options(
             &material_name,
@@ -1602,7 +2048,6 @@ impl SkpBuilder {
             )?;
             def.close()?
         };
-        let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
         self.ensure_geometry_writer()?;
         let slot = self.definitions[image_def.index].slot;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
@@ -1629,13 +2074,18 @@ impl SkpBuilder {
         self.check_material_handle(options.material, "material")?;
         self.check_material_handle(options.back_material, "back_material")?;
         self.check_layer_handle(options.layer)?;
+        check_finite_points(points, "face")?;
         if points.len() < 3 {
             return Err(SkpWriteError::new("a face needs at least 3 points"));
+        }
+        for hole in &options.holes {
+            check_finite_points(hole, "hole")?;
         }
         resolve_attribute_dicts(
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
@@ -1666,7 +2116,10 @@ impl SkpBuilder {
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
+        check_segments(options.num_segments)?;
+        check_finite_curve(center, normal, radius, &[])?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         self.new_entity_count += add_circle_to(
@@ -1694,6 +2147,13 @@ impl SkpBuilder {
         end_angle: f64,
         options: &ArcOptions,
     ) -> Result<(), SkpWriteError> {
+        check_segments(options.num_segments)?;
+        if end_angle == start_angle {
+            return Err(SkpWriteError::new(
+                "start_angle and end_angle must differ - use add_circle for a full circle",
+            ));
+        }
+        check_finite_curve(center, normal, radius, &[start_angle, end_angle])?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         self.new_entity_count += add_arc_to(
@@ -1717,6 +2177,11 @@ impl SkpBuilder {
         points: &[Point3],
         options: &PolylineOptions,
     ) -> Result<(), SkpWriteError> {
+        self.check_layer_handle(options.layer)?;
+        check_finite_points(points, "polyline")?;
+        if points.len() < 2 {
+            return Err(SkpWriteError::new("a polyline needs at least 2 points"));
+        }
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         self.new_entity_count += add_polyline_to(writer, &mut self.root_topology, points, options)?;
@@ -1733,7 +2198,7 @@ impl SkpBuilder {
         p2: Point3,
         offset: f64,
     ) -> Result<(), SkpWriteError> {
-        ArchiveWriter::prepare_dimension(p1, p2, offset, None)?;
+        ArchiveWriter::prepare_dimension(p1, p2, offset, None, "")?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         writer.write_dimension(p1, p2, offset, None, &DimensionOptions::default())?;
@@ -1755,7 +2220,8 @@ impl SkpBuilder {
         self.add_dimension_with_options(p1, p2, offset_vector, &DimensionOptions::default())
     }
 
-    /// Add a linear dimension placed by an offset vector, with optional tag and hidden state.
+    /// Add a linear dimension placed by an offset vector, with optional tag, hidden state, and
+    /// custom label text.
     pub fn add_dimension_with_options(
         &mut self,
         p1: Point3,
@@ -1764,7 +2230,7 @@ impl SkpBuilder {
         options: &DimensionOptions,
     ) -> Result<(), SkpWriteError> {
         self.check_layer_handle(options.layer)?;
-        ArchiveWriter::prepare_dimension(p1, p2, 0.0, Some(offset_vector))?;
+        ArchiveWriter::prepare_dimension(p1, p2, 0.0, Some(offset_vector), &options.text)?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
         writer.write_dimension(p1, p2, 0.0, Some(offset_vector), options)?;
@@ -1853,13 +2319,123 @@ impl SkpBuilder {
         point: Point3,
         normal: Point3,
     ) -> Result<(), SkpWriteError> {
+        self.add_section_plane_with_options(point, normal, &SectionPlaneOptions::default())
+    }
+
+    /// Add a section plane through `point` with `normal` (any length) and optional tag, hidden,
+    /// and locked flags.
+    pub fn add_section_plane_with_options(
+        &mut self,
+        point: Point3,
+        normal: Point3,
+        options: &SectionPlaneOptions,
+    ) -> Result<(), SkpWriteError> {
         check_finite_point(point, "section plane point")?;
         check_finite_point(normal, "section plane normal")?;
+        self.check_layer_handle(options.layer)?;
+        ArchiveWriter::prepare_section_plane(point, normal)?;
         self.ensure_geometry_writer()?;
         let writer = self.geometry_writer.as_mut().expect("ensured above");
-        writer.write_section_plane(point, normal)?;
+        writer.write_section_plane(point, normal, options)?;
         self.new_entity_count += 1;
         self.face_count += 1;
+        Ok(())
+    }
+
+    /// Add a scene (SketchUp's Scenes tabs; a "page" in the SDK): a named camera plus the layers
+    /// (tags) it hides. Captures everything (flags `0x7F`), keeps insertion order, and selects the
+    /// first scene without changing the model start camera.
+    pub fn add_scene(
+        &mut self,
+        name: &str,
+        eye: Point3,
+        target: Point3,
+        options: &SceneOptions,
+    ) -> Result<(), SkpWriteError> {
+        if name.is_empty() {
+            return Err(SkpWriteError::new("a scene needs a name"));
+        }
+        if name.encode_utf16().count() >= 0xFF {
+            return Err(SkpWriteError::new(
+                "scene name too long to encode (255 char limit)",
+            ));
+        }
+        if self.scenes.iter().any(|s| s.name == name) {
+            return Err(SkpWriteError::new(format!(
+                "a scene named {name:?} already exists"
+            )));
+        }
+        let known: BTreeSet<i32> = self.layers_by_name.values().copied().collect();
+        let mut hidden = Vec::new();
+        for &h in &options.hidden_layers {
+            if !known.contains(&h) {
+                return Err(SkpWriteError::new(format!(
+                    "hidden_layers has handles add_layer never returned: [{h}]"
+                )));
+            }
+            if !hidden.contains(&h) {
+                hidden.push(h);
+            }
+        }
+        let finite_up = options.up.is_none_or(|u| u.iter().all(|v| v.is_finite()));
+        if !eye.iter().all(|v| v.is_finite())
+            || !target.iter().all(|v| v.is_finite())
+            || !options.fov.is_finite()
+            || !options.ortho_height.is_finite()
+            || !finite_up
+        {
+            return Err(SkpWriteError::new(
+                "scene camera values must be finite numbers",
+            ));
+        }
+        let dx = target[0] - eye[0];
+        let dy = target[1] - eye[1];
+        let dz = target[2] - eye[2];
+        let dlen = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !dlen.is_finite() || dlen <= 0.0 {
+            return Err(SkpWriteError::new("scene camera eye and target coincide"));
+        }
+        let up = match options.up {
+            Some(u) => u,
+            None => {
+                let (nx, ny, nz) = (dx / dlen, dy / dlen, dz / dlen);
+                let (ux, uy, uz) = (-nz * nx, -nz * ny, 1.0 - nz * nz);
+                let ulen = (ux * ux + uy * uy + uz * uz).sqrt();
+                if ulen < 1e-9 {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [ux / ulen, uy / ulen, uz / ulen]
+                }
+            }
+        };
+        let ulen = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+        let cx = dy * up[2] - dz * up[1];
+        let cy = dz * up[0] - dx * up[2];
+        let cz = dx * up[1] - dy * up[0];
+        let clen = (cx * cx + cy * cy + cz * cz).sqrt();
+        if clen <= 1e-9 * dlen * ulen.max(1e-300) {
+            return Err(SkpWriteError::new(
+                "scene up vector is zero or parallel to the view direction",
+            ));
+        }
+        if !(options.fov > 0.0 && options.fov < 180.0) {
+            return Err(SkpWriteError::new(
+                "scene field of view must be between 0 and 180 degrees",
+            ));
+        }
+        if options.ortho_height <= 0.0 {
+            return Err(SkpWriteError::new("scene ortho_height must be positive"));
+        }
+        self.scenes.push(StoredScene {
+            name: name.to_owned(),
+            eye,
+            target,
+            up,
+            perspective: options.perspective,
+            fov: options.fov,
+            ortho_height: options.ortho_height,
+            hidden_layers: hidden,
+        });
         Ok(())
     }
 
@@ -1877,29 +2453,100 @@ impl SkpBuilder {
         }
         let geometry = self.geometry_writer.as_ref().expect("root geometry exists");
 
-        let doc = blank_doc();
-        let iso_cfg = iso_overrides();
+        let doc: &BlankDocument = &self.doc;
         let mshift = self.material_shift();
         let lshift = self.layer_shift();
         let dshift = self.definition_shift();
         let geometry_shift =
             geometry.next_slot - (doc.scaffold_next_slot + mshift + lshift + dshift);
+        let total_tail_shift = mshift + lshift + dshift + geometry_shift;
         let data: &[u8] = &doc.data;
+
+        let mut prefix = data[..doc.material_count_pos].to_vec();
+        if let Some(guid) = &self.model_guid {
+            prefix[doc.model_guid_offset..doc.model_guid_offset + 16].copy_from_slice(guid);
+        }
+        if let Some(options) = &self.document_options {
+            patch_document_prefix(&mut prefix, doc, options);
+        }
+
+        let mut tail = data[doc.tail_pos..].to_vec();
+        if let Some(options) = &self.document_options {
+            patch_style_items(
+                &mut tail,
+                doc.saved_style_items_tail_rel,
+                doc.style_item_count,
+                options,
+            );
+            patch_style_items(
+                &mut tail,
+                doc.working_style_items_tail_rel,
+                doc.style_item_count,
+                options,
+            );
+        }
+
+        struct SceneBlock {
+            data: Vec<u8>,
+            slots_used: i32,
+            first_scene_slot: i32,
+            style_slot: i32,
+            style_class_slot: i32,
+            next_pid: u64,
+        }
+
+        let scene_block = if !self.scenes.is_empty() {
+            const STYLE_DECL_PREFIX: &[u8] = b"\xFF\xFF\x02\x00\x09\x00CSkpStyle";
+            let ro_off = doc.rendering_options_offset;
+            let ro_len = doc.rendering_options_len;
+            let sh_off = doc.shadow_info_tail_rel;
+            let sh_len = doc.shadow_info_len;
+            let st_start = doc.style_object_tail_rel;
+            let st_end = doc.style_tail_refs[0];
+            if ro_off + ro_len > prefix.len()
+                || sh_off + sh_len > tail.len()
+                || st_end < st_start
+                || !tail[st_start..st_end].starts_with(STYLE_DECL_PREFIX)
+            {
+                return Err(SkpWriteError::new(
+                    "scaffold layout not as expected for scenes",
+                ));
+            }
+            let first_slot = doc.scaffold_next_slot + total_tail_shift;
+            let mut sw = ArchiveWriter::with_doc(
+                first_slot,
+                HashMap::new(),
+                geometry.next_pid,
+                doc,
+                self.dim_font_payload.clone(),
+            );
+            let (first_scene_slot, style_slot, style_class_slot) = sw.write_scenes(
+                &self.scenes,
+                &prefix[ro_off..ro_off + ro_len],
+                &tail[sh_off..sh_off + sh_len],
+                &tail[st_start..st_end],
+            )?;
+            Some(SceneBlock {
+                slots_used: sw.next_slot - first_slot,
+                data: sw.buf,
+                first_scene_slot,
+                style_slot,
+                style_class_slot,
+                next_pid: sw.next_pid,
+            })
+        } else {
+            None
+        };
+
+        let pid_at = doc.pid_counter_offset;
+        let final_next_pid = scene_block
+            .as_ref()
+            .map_or(geometry.next_pid, |sb| sb.next_pid);
+        prefix[pid_at..pid_at + 8].copy_from_slice(&final_next_pid.to_le_bytes());
 
         let mut out =
             Vec::with_capacity(data.len() + self.material_writer.buf.len() + geometry.buf.len());
-        out.extend_from_slice(&data[..doc.material_count_pos]);
-        if let Some(guid) = &self.model_guid {
-            out[doc.model_guid_offset..doc.model_guid_offset + 16].copy_from_slice(guid);
-        }
-        if let Some(options) = &self.document_options {
-            patch_document_prefix(&mut out, doc, options);
-        }
-        let pid_at = doc.pid_counter_offset;
-        out[pid_at..pid_at + 8].copy_from_slice(&geometry.next_pid.to_le_bytes());
-        let iso = iso_cfg.camera_prefix_offset;
-        out[iso..iso + iso_cfg.camera_prefix_patch.len()]
-            .copy_from_slice(&iso_cfg.camera_prefix_patch);
+        out.extend_from_slice(&prefix);
         out.put_u32(self.material_count as u32);
         out.extend_from_slice(&self.material_writer.buf);
 
@@ -1934,52 +2581,63 @@ impl SkpBuilder {
         out.extend_from_slice(&data[doc.root_count_pos + 4..doc.tail_pos]);
         out.extend_from_slice(&geometry.buf);
 
-        // The tail-ref shifts and iso-camera patches both index this tail. A shift that widens
-        // to the 6-byte escape form grows it, pushing every later position forward, so all are
-        // applied in ascending original offset while tracking that growth.
-        let mut tail = data[doc.tail_pos..].to_vec();
-        if let Some(options) = &self.document_options {
-            patch_style_items(
-                &mut tail,
-                doc.saved_style_items_tail_rel,
-                doc.style_item_count,
-                options,
-            );
-            patch_style_items(
-                &mut tail,
-                doc.working_style_items_tail_rel,
-                doc.style_item_count,
-                options,
-            );
+        // A shift that widens to the 6-byte escape form grows the tail buffer, pushing every
+        // later position forward, so all are applied in ascending original offset while tracking
+        // that growth.
+        let mut actions: Vec<usize> = doc.tail_ref_positions.clone();
+        actions.sort_unstable();
+        let mut shifts: HashMap<usize, i32> =
+            actions.iter().map(|&pos| (pos, total_tail_shift)).collect();
+        if let Some(sb) = &scene_block {
+            for &pos in &doc.font_tail_refs {
+                *shifts.entry(pos).or_insert(total_tail_shift) += sb.slots_used;
+            }
+            let s0 = doc.style_tail_refs[0];
+            let s1 = doc.style_tail_refs[1];
+            let scaffold_style = i32::from(read_u16_at(data, doc.tail_pos + s0));
+            let scaffold_class = i32::from(read_u16_at(data, doc.tail_pos + s1) & 0x7FFF);
+            shifts.insert(s0, sb.style_slot - scaffold_style);
+            shifts.insert(s1, sb.style_class_slot - scaffold_class);
         }
-        let total_tail_shift = mshift + lshift + dshift + geometry_shift;
-        let iso_tail_patches: [(usize, &[u8]); 2] = [
-            (doc.saved_style_guid_tail_rel, &iso_cfg.saved_style_guid),
-            (
-                doc.working_style_guid_tail_rel,
-                &iso_cfg.working_style_guid_prefix,
-            ),
-        ];
-        let mut actions: Vec<(usize, Option<&[u8]>)> = doc
-            .tail_ref_positions
-            .iter()
-            .map(|&pos| (pos, None))
-            .chain(
-                iso_tail_patches
-                    .iter()
-                    .map(|&(pos, bytes)| (pos, Some(bytes))),
-            )
-            .collect();
-        actions.sort_by_key(|&(pos, _)| pos);
         let mut growth = 0;
-        for (pos, patch) in actions {
+        let mut style_start = doc.style_object_tail_rel;
+        let mut style_end = 0;
+        for pos in actions {
             let here = pos + growth;
-            match patch {
-                None => growth += shift_ref(&mut tail, here, total_tail_shift),
-                Some(bytes) => tail[here..here + bytes.len()].copy_from_slice(bytes),
+            if pos == doc.style_tail_refs[0] {
+                style_end = here;
+            }
+            growth += shift_ref(&mut tail, here, shifts[&pos]);
+            if pos < doc.style_object_tail_rel {
+                style_start = doc.style_object_tail_rel + growth;
             }
         }
-        out.extend_from_slice(&tail);
+        if let Some(sb) = scene_block {
+            let count_pos = doc.page_list_tail_rel + 4;
+            if !(count_pos + 6 <= style_start
+                && style_start < style_end
+                && tail[style_start] == 0xFF
+                && tail[style_start + 1] == 0xFF)
+            {
+                return Err(SkpWriteError::new(
+                    "scaffold style object not where expected",
+                ));
+            }
+            if tail[count_pos..count_pos + 6] != [0u8; 6] {
+                return Err(SkpWriteError::new(
+                    "scaffold scene list is not empty where expected",
+                ));
+            }
+            out.extend_from_slice(&tail[..count_pos]);
+            out.put_u32(self.scenes.len() as u32);
+            out.extend_from_slice(&sb.data);
+            out.extend_from_slice(&backref_bytes(sb.first_scene_slot));
+            out.extend_from_slice(&tail[count_pos + 6..style_start]);
+            out.extend_from_slice(&backref_bytes(sb.style_slot));
+            out.extend_from_slice(&tail[style_end..]);
+        } else {
+            out.extend_from_slice(&tail);
+        }
         Ok(out)
     }
 
@@ -2163,6 +2821,7 @@ impl ComponentDefinitionBuilder<'_> {
         options: &PolylineOptions,
     ) -> Result<(), SkpWriteError> {
         self.check_writable("polylines")?;
+        self.skp.check_layer_handle(options.layer)?;
         let (writer, def) = self.parts();
         def.new_entity_count += add_polyline_to(writer, &mut def.topology, points, options)?;
         Ok(())
@@ -2271,6 +2930,34 @@ impl ComponentDefinitionBuilder<'_> {
         Ok(())
     }
 
+    /// Add a section plane inside this component definition.
+    pub fn add_section_plane(
+        &mut self,
+        point: Point3,
+        normal: Point3,
+    ) -> Result<(), SkpWriteError> {
+        self.add_section_plane_with_options(point, normal, &SectionPlaneOptions::default())
+    }
+
+    /// Add a section plane inside this component definition with optional tag, hidden, and locked
+    /// flags.
+    pub fn add_section_plane_with_options(
+        &mut self,
+        point: Point3,
+        normal: Point3,
+        options: &SectionPlaneOptions,
+    ) -> Result<(), SkpWriteError> {
+        check_finite_point(point, "section plane point")?;
+        check_finite_point(normal, "section plane normal")?;
+        self.check_writable("section planes")?;
+        self.skp.check_layer_handle(options.layer)?;
+        ArchiveWriter::prepare_section_plane(point, normal)?;
+        let (writer, def) = self.parts();
+        writer.write_section_plane(point, normal, options)?;
+        def.new_entity_count += 1;
+        Ok(())
+    }
+
     /// The index of `definition` for nesting inside this one: same builder, not this one.
     /// (Definitions are strictly ordered, and only one is open at a time, so any other
     /// definition of this builder is already closed - which also rules out cycles.)
@@ -2336,11 +3023,13 @@ impl ComponentDefinitionBuilder<'_> {
             .check_material_handle(options.material, "material")?;
         self.skp.check_layer_handle(options.layer)?;
         let target = self.nested_target(definition, "an instance")?;
-        let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
+        let matrix3x3 =
+            resolve_placement(options.translation, options.matrix3x3, options.rotation)?;
         let dicts = resolve_attribute_dicts(
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
         let nested = NestedPlacement {
             name: options.name.as_deref(),
@@ -2368,11 +3057,13 @@ impl ComponentDefinitionBuilder<'_> {
             .check_material_handle(options.material, "material")?;
         self.skp.check_layer_handle(options.layer)?;
         let target = self.nested_target(definition, "a group instance")?;
-        let matrix3x3 = resolve_matrix3x3(options.matrix3x3, options.rotation)?;
+        let matrix3x3 =
+            resolve_placement(options.translation, options.matrix3x3, options.rotation)?;
         let dicts = resolve_attribute_dicts(
             &options.attributes,
             &options.attribute_dict_name,
             &options.attribute_dicts,
+            &options.ordered_attribute_dicts,
         )?;
         let nested = NestedPlacement {
             name: options.name.as_deref(),
@@ -2416,16 +3107,15 @@ impl ComponentDefinitionBuilder<'_> {
         );
         let guid = match def.guid {
             Some(g) => g,
-            None => match skp.ids {
-                IdSource::Random => archive_uuid("", &mut skp.ids)?,
-                IdSource::Deterministic { .. } => skp.ids.guid(),
-            },
+            None => archive_uuid("", &mut skp.ids)?,
         };
-        let is_group = def.group_placement.is_some();
+        let is_group = def.is_group || def.group_placement.is_some();
         let flag_pos = writer.write_definition_tail(
             &def.name,
             &guid,
             def.no_scale_mask,
+            def.always_faces_camera,
+            def.shadows_face_sun,
             is_group,
             &mut skp.ids,
         )?;

@@ -4,7 +4,7 @@
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Docs · OpenSKP</title>
-<meta name="description" content="Complete developer documentation for OpenSKP — the open-source SketchUp (.skp) file parser, writer, and converter for Python, TypeScript, .NET, Dart, and C++."/>
+<meta name="description" content="Complete developer documentation for OpenSKP — the open-source SketchUp (.skp) file parser, writer, and converter for Python, TypeScript, .NET, Dart, C++, and Rust."/>
 <link rel="icon" type="image/png" href="../assets/favicon.png"/>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
@@ -311,11 +311,11 @@ code[class*="language-"]{font-family:var(--font-code)!important;font-size:12.5px
 <!-- Hero -->
 <div id="hero">
   <div class="hero-title">OpenSKP Documentation</div>
-  <div class="hero-sub">The open-source SketchUp (.skp) file toolkit — parse, write, and convert .skp files, natively in Python, TypeScript, .NET, Dart, and C++. Convert SketchUp models to glTF (GLB), OBJ, STL, PLY, DXF, IFC4, and JSON with no SketchUp SDK, no license, both the modern VFF (2021+) and classic MFC (2013–2020) formats supported. This page is the detailed, verified developer reference; the full write-ups live in <a href="https://github.com/iamahsanmehmood/openskp/tree/main/docs" target="_blank" rel="noopener">docs/</a> on GitHub.</div>
+  <div class="hero-sub">The open-source SketchUp (.skp) file toolkit — parse, write, and convert .skp files, natively in Python, TypeScript, .NET, Dart, C++ and Rust. Convert SketchUp models to glTF (GLB), OBJ, STL, PLY, DXF, IFC4, COLLADA, KMZ, and JSON with no SketchUp SDK, no license, both the modern VFF format (2021+) and the classic MFC format (SketchUp 3 to 2020) supported. This page is the detailed, verified developer reference; the full write-ups live in <a href="https://github.com/iamahsanmehmood/openskp/tree/main/docs" target="_blank" rel="noopener">docs/</a> on GitHub.</div>
   <div class="hero-stats">
-    <div><div class="hero-stat-n">5</div><div class="hero-stat-l">Languages</div></div>
-    <div><div class="hero-stat-n">7</div><div class="hero-stat-l">Convert-to formats</div></div>
-    <div><div class="hero-stat-n">1,306</div><div class="hero-stat-l">Tests passing</div></div>
+    <div><div class="hero-stat-n">6</div><div class="hero-stat-l">Languages</div></div>
+    <div><div class="hero-stat-n">9</div><div class="hero-stat-l">Convert-to formats</div></div>
+    <div><div class="hero-stat-n">3–2025</div><div class="hero-stat-l">SketchUp versions read</div></div>
     <div><div class="hero-stat-n">620MB</div><div class="hero-stat-l">Largest file verified (.NET)</div></div>
     <div><div class="hero-stat-n">2</div><div class="hero-stat-l">Container formats (VFF + legacy MFC)</div></div>
   </div>
@@ -327,7 +327,7 @@ code[class*="language-"]{font-family:var(--font-code)!important;font-size:12.5px
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.73z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg></div>
     <div>
       <div class="sec-title">Installation</div>
-      <div class="sec-sub">Pick your language — the API is equivalent across all five</div>
+      <div class="sec-sub">Pick your language — the API is equivalent across all six</div>
     </div>
   </div>
 
@@ -337,6 +337,7 @@ code[class*="language-"]{font-family:var(--font-code)!important;font-size:12.5px
     <button class="tab-btn" onclick="showTab('net')">.NET / C#</button>
     <button class="tab-btn" onclick="showTab('dart')">Dart / Flutter</button>
     <button class="tab-btn" onclick="showTab('cpp')">C++17</button>
+    <button class="tab-btn" onclick="showTab('rust')">Rust</button>
   </div>
 
   <div id="tab-py" class="tab-pane active">
@@ -432,6 +433,31 @@ std::cout &lt;&lt; scene.glb_primitives.size() &lt;&lt; " mesh primitives\n";</c
     </div>
     <div class="callout callout-info">No package registry today - build/install from source (or download a release tarball) via CMake, then <code>find_package(OpenSkp CONFIG REQUIRED)</code>. See <a href="https://github.com/iamahsanmehmood/openskp/releases?q=cpp-" target="_blank" rel="noopener">GitHub Releases</a> for tagged source packages.</div>
   </div>
+
+  <div id="tab-rust" class="tab-pane">
+    <div class="code-wrap">
+      <div class="code-hdr"><span class="code-lang">bash</span><button class="copy-btn" onclick="copy(this)">⎘ Copy</button></div>
+<pre class="language-bash"><code class="language-bash">cargo add openskp</code></pre>
+    </div>
+    <div class="code-wrap" style="margin-top:12px">
+      <div class="code-hdr"><span class="code-lang">rust</span><button class="copy-btn" onclick="copy(this)">⎘ Copy</button></div>
+<pre class="language-rust"><code class="language-rust">use openskp::{export_glb, GlbOptions, ParseOptions, SkpFile};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let skp = SkpFile::open("my_model.skp")?;
+    let options = ParseOptions::default();
+
+    let model = skp.parse(&amp;options)?;
+    println!("{} - {} layers", model.version, model.layers.len());
+
+    let scene = skp.build_scene(&amp;options)?;
+    export_glb(&amp;scene, "my_model.glb", &amp;GlbOptions::default())?;
+    println!("{} mesh primitives", scene.glb_primitives.len());
+    Ok(())
+}</code></pre>
+    </div>
+    <div class="callout callout-info">On <a href="https://crates.io/crates/openskp" target="_blank" rel="noopener">crates.io</a> since 1.11.0, for Rust 1.88 or newer. It uses only the standard library: no other crate is pulled in.</div>
+  </div>
 </section>
 
 <!-- Core Concepts -->
@@ -458,7 +484,7 @@ std::cout &lt;&lt; scene.glb_primitives.size() &lt;&lt; " mesh primitives\n";</c
       <div><div class="fn-name">buildScene()</div><span class="fn-badge" style="background:rgba(245,158,11,.15);color:var(--amber)">Opt-in, heavier</span></div>
     </div>
     <div class="fn-body">
-      <div class="fn-desc">Walks the <strong>entire placed scene graph</strong>: every instance of every component, nested arbitrarily deep, each with its transform resolved to world space, each face triangulated (a ported <a href="https://github.com/mapbox/earcut" target="_blank" rel="noopener">earcut</a> — the same algorithm in all five languages) and grouped by resolved color into GLB-ready mesh primitives. For a file that reuses a handful of definitions across many thousands of placements, this can produce <strong>far more data</strong> than the file's raw geometry — that's why it's a separate, opt-in call.</div>
+      <div class="fn-desc">Walks the <strong>entire placed scene graph</strong>: every instance of every component, nested arbitrarily deep, each with its transform resolved to world space, each face triangulated (a ported <a href="https://github.com/mapbox/earcut" target="_blank" rel="noopener">earcut</a> — the same algorithm in all six languages) and grouped by resolved color into GLB-ready mesh primitives. For a file that reuses a handful of definitions across many thousands of placements, this can produce <strong>far more data</strong> than the file's raw geometry — that's why it's a separate, opt-in call.</div>
       <div class="callout callout-info">Calling both <code>parse()</code> and <code>buildScene()</code> re-parses the raw TLV data <strong>twice</strong> — a deliberate trade of extra CPU time for guaranteeing <code>parse()</code> alone never pays for scene-baking's cost. They're independent, not layered.</div>
     </div>
   </div>
@@ -470,15 +496,15 @@ std::cout &lt;&lt; scene.glb_primitives.size() &lt;&lt; " mesh primitives\n";</c
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg></div>
     <div>
       <div class="sec-title">Creating Files</div>
-      <div class="sec-sub"><code>create()</code> — build a new .skp file from nothing, all five languages</div>
+      <div class="sec-sub"><code>create()</code> — build a new .skp file from nothing, all six languages</div>
     </div>
   </div>
 
   <div class="fn-block">
     <div class="fn-body">
-      <div class="fn-desc">OpenSKP can also go the other direction: <code>create()</code> returns an <code>SkpBuilder</code> that assembles a genuine legacy MFC <code>CArchive</code>-format <code>.skp</code> file (SketchUp 2013–2020) from nothing — geometry, materials, layers, component definitions, and groups — with <strong>no SketchUp SDK</strong> involved at import, build, or save time. It works by inverting this project's own reader logic against a small bundled blank-document scaffold.</div>
+      <div class="fn-desc">OpenSKP can also go the other direction: <code>create()</code> returns an <code>SkpBuilder</code> that assembles a genuine legacy MFC <code>CArchive</code>-format <code>.skp</code> file (saved as SketchUp 2017, which every later SketchUp opens) from nothing — geometry, materials, layers, component definitions, and groups — with <strong>no SketchUp SDK</strong> involved at import, build, or save time. It works by inverting this project's own reader logic, starting from an empty document that is built in code: no file made by SketchUp is bundled.</div>
       <div class="fn-desc">Every feature on this page has been validated feature-by-feature against the <strong>real SketchUp SDK</strong> (<code>SketchUpAPI.dll</code>), not just against this project's own reader — and it holds up rebuilding complex, real architectural models, not only synthetic test fixtures.</div>
-      <div class="callout callout-info">Landed in Python first, then ported to TypeScript, .NET, Dart, and C++ — the identical feature set is now available in all five languages (<a href="https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md#110--2026-08-20" target="_blank" rel="noopener">1.1.0</a>). Combined with the export formats below, this makes OpenSKP a genuine <strong>SketchUp file converter</strong> in both directions this project targets: build a <code>.skp</code> from nothing, or convert an existing one to glTF/OBJ/STL/PLY/DXF/IFC4/JSON.</div>
+      <div class="callout callout-info">Landed in Python first, then ported to TypeScript, .NET, Dart, C++, and Rust — the same feature set is now available in all six languages (<a href="https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md#110--2026-08-20" target="_blank" rel="noopener">1.1.0</a>). Combined with the export formats below, this makes OpenSKP a genuine <strong>SketchUp file converter</strong> in both directions this project targets: build a <code>.skp</code> from nothing, or convert an existing one to glTF/OBJ/STL/PLY/DXF/IFC4/JSON.</div>
     </div>
   </div>
 
@@ -601,8 +627,9 @@ with builder.add_component_definition("Chair", attributes={"sku": "CH-100", "pri
           <tr><td>Faces with holes &amp; auto-triangulation</td><td><span class="yes">✓</span></td></tr>
           <tr><td>Explicit per-side texture positioning</td><td><span class="yes">✓</span></td></tr>
           <tr><td>Custom attributes on definitions/instances/faces</td><td><span class="yes">✓</span></td></tr>
-          <tr><td>Attributes on groups</td><td><span class="no">✗ not yet</span></td></tr>
-          <tr><td>Modern VFF (2021+) output</td><td><span class="no">✗ legacy format only</span></td></tr>
+          <tr><td>Attributes on groups</td><td><span class="yes">✓</span></td></tr>
+          <tr><td>Texts, dimensions, section planes, construction lines and points</td><td><span class="yes">✓</span></td></tr>
+          <tr><td>SketchUp 2021+ format output</td><td><span class="yes">✓</span> <code>create_vff()</code> in Python and Rust, <code>createVff()</code> in TypeScript, <code>SkpCreate.NewVffFile()</code> in .NET; Dart's <code>createVff()</code> has the core of it; <code>create()</code> writes the classic format in every language</td></tr>
         </tbody>
       </table>
       </div>
@@ -623,7 +650,7 @@ with builder.add_component_definition("Chair", attributes={"sku": "CH-100", "pri
 
   <div class="fn-block">
     <div class="fn-body">
-      <div class="fn-desc"><code>openskp.create()</code> only ever starts from its own blank scaffold. Real SketchUp never patches a file in place either — it fully re-serializes the whole document on every save — so there's no stable byte region to append to for an arbitrary existing file. <code>open_existing()</code> takes the same approach real SketchUp effectively does: <strong>parse → replay → extend → save</strong>. It fully parses the source file with this project's own reader, then replays everything it understood — materials, layers, every component definition, all root-level geometry and instances — back through the writer's own public API, producing a brand-new file with equivalent content that more geometry can still be added to.</div>
+      <div class="fn-desc"><code>openskp.create()</code> only ever starts from its own empty document. Real SketchUp never patches a file in place either — it fully re-serializes the whole document on every save — so there's no stable byte region to append to for an arbitrary existing file. <code>open_existing()</code> takes the same approach real SketchUp effectively does: <strong>parse → replay → extend → save</strong>. It fully parses the source file with this project's own reader, then replays everything it understood — materials, layers, every component definition, all root-level geometry and instances — back through the writer's own public API, producing a brand-new file with equivalent content that more geometry can still be added to.</div>
       <div class="code-wrap">
         <div class="code-hdr"><span class="code-lang">python</span><button class="copy-btn" onclick="copy(this)">⎘ Copy</button></div>
 <pre class="language-python"><code class="language-python">from openskp import open_existing
@@ -654,7 +681,7 @@ builder.save("building_edited.skp")</code></pre>
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">Known fidelity gaps</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc">The returned <code>warnings</code> list is the honest, per-file account of what couldn't be faithfully reproduced. Only a legacy-format (2013–2020) source is accepted, for the same reason the writer only ever produces that format. Round-trip-validated against real, non-writer-authored architectural models, not just files this project's own writer produced.</div>
+      <div class="fn-desc">The returned <code>warnings</code> list is the honest, per-file account of what couldn't be faithfully reproduced. Only a classic-format source (SketchUp 3 to 2020) is accepted, because <code>open_existing()</code> saves in the classic format. Round-trip-validated against real, non-writer-authored architectural models, not just files this project's own writer produced.</div>
       <div class="tblwrap">
       <table class="doc-table">
         <thead><tr><th>Gap</th><th>Detail</th></tr></thead>
@@ -664,7 +691,7 @@ builder.save("building_edited.skp")</code></pre>
           <tr><td>Colorized tint</td><td>a colorized (tinted) material replays as its plain source texture, losing the tint — its real-world texture tile size <em>is</em> preserved, via an explicit UV pin on every replayed textured face</td></tr>
           <tr><td>Per-face layer painting</td><td>only a face's front/back material is replayed — the reader doesn't expose a per-face layer assignment</td></tr>
           <tr><td>Group vs. instance</td><td>every placed thing replays as a plain component instance — visually identical, but no longer shows as a "Group" in SketchUp's Outliner</td></tr>
-          <tr><td>Section planes, text, dimensions</td><td>not carried over at all — the writer has no support for these entity types</td></tr>
+          <tr><td>Section planes, text, dimensions</td><td>not carried over on replay — the writer can create new ones, but does not copy the ones in the source file</td></tr>
           <tr><td>Curve grouping</td><td>a circle/arc/polyline's original curve grouping is lost — the reader doesn't preserve it, so it round-trips as a plain straight-edged face</td></tr>
           <tr><td>Definition/face attributes</td><td>not reproduced — the reader's public model doesn't expose either (only an instance's own properties are)</td></tr>
         </tbody>
@@ -775,22 +802,22 @@ def build():
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg></div>
     <div>
       <div class="sec-title">Data Model</div>
-      <div class="sec-sub">Structurally equivalent output across all five languages</div>
+      <div class="sec-sub">Structurally equivalent output across all six languages</div>
     </div>
   </div>
 
   <div class="fn-block">
     <div class="fn-body">
-      <div class="fn-desc">All five languages produce the same shape for the same file — cross-validated directly against each other on real fixtures, not just against each language's own idea of what the format means. Coordinates are <strong>inches, Z-up</strong> (SketchUp's native units) in <code>parse()</code>'s result; <code>buildScene()</code>'s output converts to <strong>meters, Y-up</strong> (glTF convention).</div>
+      <div class="fn-desc">All six languages produce the same shape for the same file — cross-validated directly against each other on real fixtures, not just against each language's own idea of what the format means. Coordinates are <strong>inches, Z-up</strong> (SketchUp's native units) in <code>parse()</code>'s result; <code>buildScene()</code>'s output converts to <strong>meters, Y-up</strong> (glTF convention).</div>
       <div class="tblwrap">
       <table class="doc-table">
-        <thead><tr><th>Concept</th><th>Python</th><th>TypeScript</th><th>.NET</th><th>Dart</th><th>C++</th></tr></thead>
+        <thead><tr><th>Concept</th><th>Python</th><th>TypeScript</th><th>.NET</th><th>Dart</th><th>C++</th><th>Rust</th></tr></thead>
         <tbody>
-          <tr><td>definitions</td><td>dict[int, Definition]</td><td>Map&lt;number, Definition&gt;</td><td>Dictionary&lt;long, Definition&gt;</td><td>Map&lt;int, Definition&gt;</td><td>std::map&lt;EntityId, Definition&gt;</td></tr>
-          <tr><td>Vertex</td><td>id, x, y, z</td><td>{id, x, y, z}</td><td>Id, X, Y, Z</td><td>id, x, y, z</td><td>id, x, y, z</td></tr>
-          <tr><td>Edge</td><td>id, v1_id, v2_id, soft, smooth, hidden</td><td>camelCase</td><td>PascalCase</td><td>camelCase</td><td>snake_case (matches Python)</td></tr>
-          <tr><td>Face</td><td>id, loops, normal, material_id, back_material_id, uv_transform</td><td>camelCase</td><td>PascalCase</td><td>camelCase</td><td>snake_case (matches Python)</td></tr>
-          <tr><td>Layer</td><td>name, color_r, color_g, color_b</td><td>name, color:{r,g,b}</td><td>Name, ColorR/G/B</td><td>name, colorR/G/B</td><td>name, color (std::array&lt;uint8_t,3&gt;)</td></tr>
+          <tr><td>definitions</td><td>dict[int, Definition]</td><td>Map&lt;number, Definition&gt;</td><td>Dictionary&lt;long, Definition&gt;</td><td>Map&lt;int, Definition&gt;</td><td>std::map&lt;EntityId, Definition&gt;</td><td>BTreeMap&lt;EntityId, Definition&gt;</td></tr>
+          <tr><td>Vertex</td><td>id, x, y, z</td><td>{id, x, y, z}</td><td>Id, X, Y, Z</td><td>id, x, y, z</td><td>id, x, y, z</td><td>id, x, y, z</td></tr>
+          <tr><td>Edge</td><td>id, v1_id, v2_id, soft, smooth, hidden</td><td>camelCase</td><td>PascalCase</td><td>camelCase</td><td>snake_case (matches Python)</td><td>snake_case (matches Python)</td></tr>
+          <tr><td>Face</td><td>id, loops, normal, material_id, back_material_id, uv_transform</td><td>camelCase</td><td>PascalCase</td><td>camelCase</td><td>snake_case (matches Python)</td><td>snake_case (matches Python)</td></tr>
+          <tr><td>Layer</td><td>name, color_r, color_g, color_b</td><td>name, color:{r,g,b}</td><td>Name, ColorR/G/B</td><td>name, colorR/G/B</td><td>name, color (std::array&lt;uint8_t,3&gt;)</td><td>name, color ([u8; 3])</td></tr>
         </tbody>
       </table>
       </div>
@@ -800,7 +827,7 @@ def build():
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">The root definition</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc">Every <code>.skp</code> file has an <em>implicit</em> top-level definition — geometry drawn directly in the model (not inside any component/group) and the top-level placed instances. How each language exposes it is <strong>not currently uniform</strong> — see <a href="#differences">Known Differences</a> before assuming one language's shape applies to another's.</div>
+      <div class="fn-desc">Every <code>.skp</code> file has an <em>implicit</em> top-level definition — geometry drawn directly in the model (not inside any component/group) and the top-level placed instances. Every language keeps it apart from the numbered definitions, as <code>model.root</code> (<code>model.Root</code> in .NET, <code>model.root()</code> in C++ and Rust).</div>
     </div>
   </div>
 </section>
@@ -811,7 +838,7 @@ def build():
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"></polyline><rect x="1" y="3" width="22" height="5"></rect><line x1="10" y1="12" x2="14" y2="12"></line></svg></div>
     <div>
       <div class="sec-title">Legacy Format Support</div>
-      <div class="sec-sub">SketchUp 2013–2020, classic MFC container</div>
+      <div class="sec-sub">SketchUp 3 to 2020, classic MFC container</div>
     </div>
   </div>
 
@@ -838,7 +865,7 @@ def build():
     <div class="fn-head"><div><div class="fn-name">The memory architecture</div></div></div>
     <div class="fn-body">
       <div class="fn-desc">Real production <code>.skp</code> files can have well over 100,000 separate component definitions. The naive approach — parse the entire file into one in-memory tree, then walk it — means peak memory scales with the <em>whole file's</em> node count, which is what made large files crash outright before this was fixed.</div>
-      <div class="fn-desc">All five languages now parse <strong>one top-level record at a time</strong>: a cheap flat header scan (O(sibling count), not O(total node count)) finds each top-level definition/layer-manager/material-manager/root block, fully builds <em>only that one record's</em> subtree, hands it to the caller, and lets it be garbage-collected before the next one is built. Peak memory during the walk is bounded by the size of the <strong>single largest</strong> top-level record, not the file's total size. The per-tag extraction logic was untouched — only the orchestration loop changed.</div>
+      <div class="fn-desc">All six languages parse <strong>one top-level record at a time</strong>: a cheap flat header scan (O(sibling count), not O(total node count)) finds each top-level definition/layer-manager/material-manager/root block, fully builds <em>only that one record's</em> subtree, hands it to the caller, and lets it be garbage-collected before the next one is built. Peak memory during the walk is bounded by the size of the <strong>single largest</strong> top-level record, not the file's total size. The per-tag extraction logic was untouched — only the orchestration loop changed.</div>
       <div class="callout callout-warn"><strong>.NET's additional fix:</strong> the CLR's array and <code>MemoryStream</code> types have a hard ~2.1GB ceiling regardless of GC settings, and a decompressed <code>model.dat</code> can exceed that (SketchUp's format commonly compresses at ~10x). This needed a genuine architecture addition: <code>ChunkedBuffer</code> (a multi-segment byte buffer) plus widening every TLV offset from <code>int</code> to <code>long</code>. As a result, .NET has no practical file-size ceiling today — verified against a 620MB real file (153,586 definitions) with zero special configuration.</div>
     </div>
   </div>
@@ -905,7 +932,7 @@ node --max-old-space-size=8192 your-script.js</code></pre>
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">Per-language mechanism</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc">Python uses the standard <code>logging</code> module (<code>logging.getLogger("openskp")</code>) — progress is reported as DEBUG-level log records rather than a second parallel mechanism, matching Python's ecosystem convention. TypeScript/.NET/Dart don't have an equivalent stdlib-blessed logging façade, so they use an explicit options object with <code>onProgress</code>/<code>onLog</code> callbacks (<code>IProgress&lt;T&gt;</code>-based in .NET).</div>
+      <div class="fn-desc">Python uses the standard <code>logging</code> module (<code>logging.getLogger("openskp")</code>) — progress is reported as DEBUG-level log records rather than a second parallel mechanism, matching Python's ecosystem convention. TypeScript, .NET, Dart, C++ and Rust don't have an equivalent stdlib-blessed logging façade, so they use an explicit options object with <code>onProgress</code>/<code>onLog</code> callbacks (<code>IProgress&lt;T&gt;</code>-based in .NET, <code>progress</code>/<code>log</code> in C++ and Rust).</div>
       <div class="code-wrap">
         <div class="code-hdr"><span class="code-lang">python</span><button class="copy-btn" onclick="copy(this)">⎘ Copy</button></div>
 <pre class="language-python"><code class="language-python">import logging
@@ -935,6 +962,17 @@ var model = SkpFile.Open("model.skp", options);</code></pre>
   onLog: (level, message) =&gt; print('[$level] $message'),
 ));</code></pre>
       </div>
+    <div class="code-wrap" style="margin-top:12px">
+      <div class="code-hdr"><span class="code-lang">rust</span><button class="copy-btn" onclick="copy(this)">⎘ Copy</button></div>
+<pre class="language-rust"><code class="language-rust">use std::sync::Arc;
+
+let options = openskp::ParseOptions {
+    progress: Some(Arc::new(|p| println!("{}: {}/{}", p.stage, p.current, p.total))),
+    log: Some(Arc::new(|level, message| println!("[{level:?}] {message}"))),
+    ..Default::default()
+};
+let model = openskp::SkpFile::open("model.skp")?.parse(&amp;options)?;</code></pre>
+      </div>
       <div class="callout callout-info">Progress fires every <strong>500</strong> units (records/definitions/instances), plus once more at the very last unit — coarse enough to cost nothing on 100,000+ definition files, frequent enough to catch a stuck pipeline well before a human gives up waiting. See the full <a href="https://github.com/iamahsanmehmood/openskp/blob/main/docs/OBSERVABILITY.md" target="_blank" rel="noopener">Observability guide</a> on GitHub for the complete field reference and design rationale.</div>
     </div>
   </div>
@@ -955,7 +993,7 @@ var model = SkpFile.Open("model.skp", options);</code></pre>
       <div><div class="fn-name">SkpParseError / SkpParseException</div></div>
     </div>
     <div class="fn-body">
-      <div class="fn-desc">Every failure anywhere in the parse or scene-build path raises/throws this structured type. The original error is always preserved — Python's <code>__cause__</code> (via <code>raise ... from exc</code>), TypeScript's <code>.cause</code>, .NET's <code>.InnerException</code>, Dart's <code>.cause</code> — so adding location context never means losing the stack trace that actually explains the bug.</div>
+      <div class="fn-desc">Every failure anywhere in the parse or scene-build path raises, throws or (in Rust) returns this structured type. The original error is always preserved — Python's <code>__cause__</code> (via <code>raise ... from exc</code>), TypeScript's <code>.cause</code>, .NET's <code>.InnerException</code>, Dart's <code>.cause</code>, C++'s <code>.cause()</code>, Rust's <code>.source()</code> — so adding location context never means losing the stack trace that actually explains the bug.</div>
       <div class="tblwrap">
       <table class="doc-table">
         <thead><tr><th>Field</th><th>Set for</th><th>Meaning</th></tr></thead>
@@ -987,7 +1025,7 @@ except SkpParseError as e:
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg></div>
     <div>
       <div class="sec-title">Convert &amp; Export Capabilities</div>
-      <div class="sec-sub">Convert a .skp file to 7 formats, natively, in all five languages</div>
+      <div class="sec-sub">Convert a .skp file to 9 formats, natively, in all six languages</div>
     </div>
   </div>
 
@@ -998,13 +1036,16 @@ except SkpParseError as e:
       <table class="doc-table">
         <thead><tr><th>Format</th><th>Extension</th><th>Ships in</th></tr></thead>
         <tbody>
-          <tr><td>glTF (binary GLB)</td><td><code>.glb</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
-          <tr><td>Wavefront OBJ + MTL</td><td><code>.obj</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
-          <tr><td>STL (3D printing)</td><td><code>.stl</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
-          <tr><td>PLY (Stanford Triangle Format)</td><td><code>.ply</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
-          <tr><td>DXF 3D (AutoCAD Polyface Mesh / 3DFACE)</td><td><code>.dxf</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
-          <tr><td>IFC4 (BIM / ISO 10303-21 STEP)</td><td><code>.ifc</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
-          <tr><td>Full metadata JSON</td><td><code>.json</code></td><td><span class="yes">✓ all 5 languages</span></td></tr>
+          <tr><td>glTF (binary GLB)</td><td><code>.glb</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>Wavefront OBJ + MTL</td><td><code>.obj</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>STL (3D printing)</td><td><code>.stl</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>PLY (Stanford Triangle Format)</td><td><code>.ply</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>DXF 3D (AutoCAD Polyface Mesh / 3DFACE)</td><td><code>.dxf</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>IFC4 (BIM / ISO 10303-21 STEP)</td><td><code>.ifc</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>Full metadata JSON</td><td><code>.json</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>COLLADA 1.4.1</td><td><code>.dae</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>Google Earth KMZ (placed from the model's geo-location)</td><td><code>.kmz</code></td><td><span class="yes">✓ all 6 languages</span></td></tr>
+          <tr><td>OpenUSD (components as shared prototypes)</td><td><code>.usda</code></td><td><span class="yes">✓ Python</span>, and Rust after 1.11.0</td></tr>
         </tbody>
       </table>
       </div>
@@ -1023,7 +1064,7 @@ ply.export(scene, "output.ply")
 dxf.export(scene, "output.dxf")
 ifc.export(scene, "output.ifc")
 json_export.export(model, "output.json", scene=scene)</code></pre>
-      <div class="fn-desc"><strong>TypeScript:</strong> <code>toGLB</code>/<code>toOBJ</code>/<code>toSTLAscii</code>/<code>toSTLBinary</code>/<code>toPLYAscii</code>/<code>toPLYBinary</code>/<code>toDXF</code>/<code>toIFC</code>/<code>toJSON</code>, plus Node-only <code>exportOBJ</code>/<code>exportSTL</code>/<code>exportPLY</code>/<code>exportDXF</code>/<code>exportIFC</code> file writers. <strong>.NET:</strong> <code>GlbExport</code>/<code>ObjExport</code>/<code>StlExport</code>/<code>PlyExport</code>/<code>DxfExport</code>/<code>IfcExport</code>, each with a <code>.Export*</code> file-writing method, plus <code>JsonExport.ToDict</code> (in-memory only — no file-writing method). <strong>Dart:</strong> <code>toGlb</code>/<code>exportGlb</code>/<code>toObj</code>/<code>exportObj</code>/<code>toStlAscii</code>/<code>toStlBinary</code>/<code>exportStl</code>/<code>toPlyAscii</code>/<code>toPlyBinary</code>/<code>exportPly</code>/<code>toDxf</code>/<code>exportDxf</code>/<code>toIfc</code>/<code>exportIfc</code>/<code>toJson</code>. <strong>C++:</strong> <code>to_glb</code>/<code>export_glb</code>/<code>to_obj</code>/<code>export_obj</code>/<code>to_stl_ascii</code>/<code>to_stl_binary</code>/<code>export_stl</code>/<code>to_ply_ascii</code>/<code>to_ply_binary</code>/<code>export_ply</code>/<code>to_dxf</code>/<code>export_dxf</code>/<code>to_ifc</code>/<code>export_ifc</code>/<code>to_json</code>/<code>export_json</code>. TinyGLTF and miniz are private to OpenSKP's C++ package, not consumer dependencies.</div>
+      <div class="fn-desc"><strong>TypeScript:</strong> <code>toGLB</code>/<code>toOBJ</code>/<code>toSTLAscii</code>/<code>toSTLBinary</code>/<code>toPLYAscii</code>/<code>toPLYBinary</code>/<code>toDXF</code>/<code>toIFC</code>/<code>toJSON</code>, plus Node-only <code>exportOBJ</code>/<code>exportSTL</code>/<code>exportPLY</code>/<code>exportDXF</code>/<code>exportIFC</code> file writers. <strong>.NET:</strong> <code>GlbExport</code>/<code>ObjExport</code>/<code>StlExport</code>/<code>PlyExport</code>/<code>DxfExport</code>/<code>IfcExport</code>, each with a <code>.Export*</code> file-writing method, plus <code>JsonExport.ToDict</code> (in-memory only — no file-writing method). <strong>Dart:</strong> <code>toGlb</code>/<code>exportGlb</code>/<code>toObj</code>/<code>exportObj</code>/<code>toStlAscii</code>/<code>toStlBinary</code>/<code>exportStl</code>/<code>toPlyAscii</code>/<code>toPlyBinary</code>/<code>exportPly</code>/<code>toDxf</code>/<code>exportDxf</code>/<code>toIfc</code>/<code>exportIfc</code>/<code>toJson</code>. <strong>C++ and Rust:</strong> <code>to_glb</code>/<code>export_glb</code>/<code>to_obj</code>/<code>export_obj</code>/<code>to_stl_ascii</code>/<code>to_stl_binary</code>/<code>export_stl</code>/<code>to_ply_ascii</code>/<code>to_ply_binary</code>/<code>export_ply</code>/<code>to_dxf</code>/<code>export_dxf</code>/<code>to_ifc</code>/<code>export_ifc</code>/<code>to_json</code>/<code>export_json</code>. TinyGLTF and miniz are private to OpenSKP's C++ package, not consumer dependencies.</div>
       <div class="callout callout-info">The DXF converter specifically is verified against real desktop AutoCAD, not just lenient DXF readers — see the <a href="https://github.com/iamahsanmehmood/openskp/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a> for the exact compatibility issues that surfaced and were fixed.</div>
     </div>
   </div>
@@ -1052,7 +1093,7 @@ ifc.export(scene, "output.ifc", classifier=my_classifier)
 # 2. Or widen the built-in classifier's search instead of replacing it
 ifc.export(scene, "output.ifc", classify_using_full_path=True)</code></pre>
       <div class="fn-desc"><code>classify_using_full_path</code> is off by default on purpose: it matches keywords against a part's full ancestor hierarchy path (e.g. a "Stud 12" under a "Wall Frame" component would match on "Wall Frame"), which is broader and noisier than matching the part's own name/layer — good for a file where individual parts are never named or tagged usefully, but can mistype an element based on its container rather than itself. Try without it first.</div>
-      <div class="fn-desc" style="margin-top:14px"><strong>Automatic, no flag needed</strong> — two things carry through from the source file without any option to set: every attribute dictionary an instance carries (not just SketchUp's own Dynamic Component attributes) becomes its own <code>Pset_&lt;dictionary-name&gt;</code> in the IFC output, useful for third-party plugin data (steel-detailing tools, structural framing plugins) that would otherwise have no path into the exported model at all; and per-layer visibility carries through as <code>IfcPresentationLayerWithStyle.LayerOn</code>, from <code>Scene.layer_hidden</code> — currently correct for legacy (2013–2020) source files, while VFF (2021+) source files always report visible in this specific export path today, a known gap tracked on the <a href="https://github.com/iamahsanmehmood/openskp/blob/main/ROADMAP.md" target="_blank" rel="noopener">roadmap</a>.</div>
+      <div class="fn-desc" style="margin-top:14px"><strong>Automatic, no flag needed</strong> — two things carry through from the source file without any option to set: every attribute dictionary an instance carries (not just SketchUp's own Dynamic Component attributes) becomes its own <code>Pset_&lt;dictionary-name&gt;</code> in the IFC output, useful for third-party plugin data (steel-detailing tools, structural framing plugins) that would otherwise have no path into the exported model at all; and per-layer visibility carries through as <code>IfcPresentationLayerWithStyle.LayerOn</code>, from <code>Scene.layer_hidden</code>, for classic and 2021+ source files alike.</div>
     </div>
   </div>
 </section>
@@ -1062,15 +1103,12 @@ ifc.export(scene, "output.ifc", classify_using_full_path=True)</code></pre>
   <div class="sec-head">
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path><polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline><line x1="12" y1="22.08" x2="12" y2="12"></line></svg></div>
     <div>
-      <div class="sec-title">Fragments (.frag) Export <span style="display:inline-flex;vertical-align:middle;margin-left:8px;font-family:var(--font-code);font-size:11px;font-weight:700;padding:3px 9px;border-radius:20px;background:rgba(62,207,142,0.12);color:var(--green)">NEW — Python + C++</span></div>
+      <div class="sec-title">Fragments (.frag) Export <span style="display:inline-flex;vertical-align:middle;margin-left:8px;font-family:var(--font-code);font-size:11px;font-weight:700;padding:3px 9px;border-radius:20px;background:rgba(62,207,142,0.12);color:var(--green)">All six languages</span></div>
       <div class="sec-sub">Direct SketchUp → ThatOpen Fragments export for BIM web viewers, no IFC intermediate</div>
     </div>
   </div>
 
-  <div class="callout callout-warn">Python and C++, neither <strong>published to a package registry yet</strong> — real, fully tested, tagged GitHub releases (<a href="https://github.com/iamahsanmehmood/openskp/releases/tag/preview-python-v1.3.2" target="_blank" rel="noopener">Python</a>, <a href="https://github.com/iamahsanmehmood/openskp/releases/tag/preview-cpp-v1.3.1" target="_blank" rel="noopener">C++</a>). C++ measured roughly 5-9x faster end to end than the Python pipeline on the same real files. Install Python with:
-  <pre class="language-bash" style="margin-top:8px"><code class="language-bash">pip install "openskp[fragments] @ git+https://github.com/iamahsanmehmood/openskp.git@preview-python-v1.3.2#subdirectory=packages/python"</code></pre>
-  Build C++ by checking out the <code>preview-cpp-v1.3.1</code> tag directly and following <a href="https://github.com/iamahsanmehmood/openskp/blob/main/README.md" target="_blank" rel="noopener">README.md</a>'s C++17/CMake Quick Start (<code>find_package(OpenSkp CONFIG REQUIRED)</code>).
-  </div>
+  <div class="callout callout-info">Python: <code>pip install "openskp[fragments]"</code>. TypeScript, C++ and Rust: included in <code>openskp</code>. .NET: <code>dotnet add package OpenSkp.Fragments</code>. Dart: <code>packages/dart_fragments</code> in the repository, not on pub.dev.</div>
 
   <div class="fn-block">
     <div class="fn-body">
@@ -1092,6 +1130,12 @@ auto scene = skp.build_instanced_scene();
 openskp::export_fragments(scene, "output.frag");        // write the file directly
 auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatbuffer bytes</code></pre>
       <div class="fn-desc">No extra CMake dependency needed — FlatBuffers is already one of the three <code>FetchContent</code>-fetched dependencies (alongside miniz and TinyGLTF) the C++ package pulls in for every build. Same <code>raw</code> semantics as Python's <code>to_fragments()</code>.</div>
+      <pre class="language-rust"><code class="language-rust">use openskp::{export_fragments, to_fragments, ParseOptions, SkpFile};
+
+let scene = SkpFile::open("model.skp")?.build_instanced_scene(&amp;ParseOptions::default())?;
+
+export_fragments(&amp;scene, "output.frag", false)?; // write the file directly
+let data = to_fragments(&amp;scene, true);           // or get the raw flatbuffer bytes</code></pre>
     </div>
   </div>
 
@@ -1111,7 +1155,7 @@ auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatb
     <div class="fn-body">
       <div class="fn-desc">The Fragments schema has no native visibility field anywhere. Any consumer needs to know to read <code>Model.metadata</code>'s JSON for per-layer hidden state — a convention this project defined for this purpose, not a public part of the format.</div>
       <div class="fn-desc"><code>Model.guid</code> (the single model-level identifier, distinct from each item's own per-instance guid above) is still an unpopulated placeholder.</div>
-      <div class="fn-desc">Python and C++ have this today (both GitHub-only preview tags — <a href="https://github.com/iamahsanmehmood/openskp/releases/tag/preview-python-v1.3.2" target="_blank" rel="noopener">Python</a>, <a href="https://github.com/iamahsanmehmood/openskp/releases/tag/preview-cpp-v1.3.1" target="_blank" rel="noopener">C++</a>); C++ measured roughly 5-9x faster end to end than the Python pipeline on the same real files. A community TypeScript port is open (<a href="https://github.com/iamahsanmehmood/openskp/pull/276" target="_blank" rel="noopener">PR #276</a>) but its required CI check is currently failing, so it isn't usable yet. .NET and Dart have no work started.</div>
+      <div class="fn-desc">Fragments export and import are in all six languages. In .NET they are the separate <code>OpenSkp.Fragments</code> package, in Python the <code>openskp[fragments]</code> extra, and in Dart the <code>openskp_fragments</code> package, which is in the repository and not on pub.dev.</div>
       <div class="fn-desc" style="margin-top:14px">Full reference: <a href="https://github.com/iamahsanmehmood/openskp/blob/main/docs/DEVELOPER_GUIDE.md#fragments-export" target="_blank" rel="noopener">DEVELOPER_GUIDE.md § Fragments export</a>. Cross-language status: <a href="https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md" target="_blank" rel="noopener">LANGUAGE_PARITY.md</a>. What's next: <a href="https://github.com/iamahsanmehmood/openskp/blob/main/ROADMAP.md" target="_blank" rel="noopener">ROADMAP.md</a>.</div>
     </div>
   </div>
@@ -1123,7 +1167,7 @@ auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatb
     <div class="sec-icon"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg></div>
     <div>
       <div class="sec-title">Language &amp; Version Support</div>
-      <div class="sec-sub">Every feature, which of the 5 languages has it, what's unreleased, and which real SketchUp file versions actually parse</div>
+      <div class="sec-sub">The main features, which of the six languages has each, and which SketchUp file versions are read</div>
     </div>
   </div>
 
@@ -1132,50 +1176,56 @@ auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatb
     <div class="fn-body">
       <div class="tblwrap">
       <table class="doc-table">
-        <thead><tr><th>Language</th><th>Released version</th><th>Unreleased on <code>main</code>?</th></tr></thead>
+        <thead><tr><th>Language</th><th>Registry</th><th>Version</th></tr></thead>
         <tbody>
-          <tr><td>🐍 Python</td><td><a href="https://pypi.org/project/openskp/" target="_blank" rel="noopener">PyPI</a></td><td><strong>Yes</strong> — <a href="https://github.com/iamahsanmehmood/openskp/releases/tag/preview-python-v1.3.2" target="_blank" rel="noopener"><code>preview-python-v1.3.2</code></a>, GitHub-only, not on PyPI yet</td></tr>
-          <tr><td>📘 TypeScript</td><td><a href="https://www.npmjs.com/package/openskp" target="_blank" rel="noopener">npm</a></td><td><strong>Yes</strong> — writer memory fix (<code>GrowableBytes</code>)</td></tr>
-          <tr><td>🚀 .NET</td><td><a href="https://www.nuget.org/packages/OpenSkp" target="_blank" rel="noopener">NuGet</a></td><td>No</td></tr>
-          <tr><td>🎯 Dart</td><td><a href="https://pub.dev/packages/openskp" target="_blank" rel="noopener">pub.dev</a></td><td>No</td></tr>
-          <tr><td>⚙️ C++</td><td><a href="https://github.com/iamahsanmehmood/openskp/releases?q=cpp-" target="_blank" rel="noopener">GitHub Releases</a></td><td><strong>Yes</strong> — <a href="https://github.com/iamahsanmehmood/openskp/releases/tag/preview-cpp-v1.3.1" target="_blank" rel="noopener"><code>preview-cpp-v1.3.1</code></a>, GitHub-only preview</td></tr>
+          <tr><td>🐍 Python</td><td><a href="https://pypi.org/project/openskp/" target="_blank" rel="noopener">PyPI</a></td><td>1.11.0</td></tr>
+          <tr><td>📘 TypeScript</td><td><a href="https://www.npmjs.com/package/openskp" target="_blank" rel="noopener">npm</a></td><td>1.11.0</td></tr>
+          <tr><td>🚀 .NET</td><td><a href="https://www.nuget.org/packages/OpenSkp" target="_blank" rel="noopener">NuGet</a></td><td>1.11.0</td></tr>
+          <tr><td>🎯 Dart</td><td><a href="https://pub.dev/packages/openskp" target="_blank" rel="noopener">pub.dev</a></td><td>1.11.0</td></tr>
+          <tr><td>⚙️ C++</td><td><a href="https://github.com/iamahsanmehmood/openskp/releases?q=cpp-" target="_blank" rel="noopener">GitHub Releases</a></td><td>1.11.0</td></tr>
+          <tr><td>🦀 Rust</td><td><a href="https://crates.io/crates/openskp" target="_blank" rel="noopener">crates.io</a> <code>openskp</code></td><td>1.11.0</td></tr>
         </tbody>
       </table>
       </div>
-      <div class="fn-desc" style="margin-top:10px">Each language releases independently — version numbers can legitimately diverge rather than always moving in lockstep. See <a href="https://github.com/iamahsanmehmood/openskp/blob/main/CONTRIBUTING.md#releasing-maintainers" target="_blank" rel="noopener">CONTRIBUTING.md</a> for why.</div>
+      <div class="fn-desc" style="margin-top:10px">All languages are released together under one version number. What each one has is in the <a href="https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md" target="_blank" rel="noopener">language parity document</a>, which is always current.</div>
     </div>
   </div>
 
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">Full feature matrix</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc">✅ shipped &amp; released &middot; 🔶 shipped on <code>main</code>, not released yet &middot; ❌ not yet ported.</div>
+      <div class="fn-desc">✅ in 1.11.0 &middot; 🔶 partial, see the cell &middot; ❌ not yet ported.</div>
       <div class="tblwrap">
       <table class="doc-table">
-        <thead><tr><th>Feature</th><th>Python</th><th>TypeScript</th><th>.NET</th><th>Dart</th><th>C++</th></tr></thead>
+        <thead><tr><th>Feature</th><th>Python</th><th>TypeScript</th><th>.NET</th><th>Dart</th><th>C++</th><th>Rust</th></tr></thead>
         <tbody>
-          <tr><td>Parse VFF (2021+) &amp; legacy MFC (2013–2020)</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>Geometry, layers, materials/textures, styles, Dynamic Components</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>Single attribute dictionary per entity</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>Attribute dicts: multiple dictionaries per entity</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>✅ 🔶 GitHub-only</td></tr>
-          <tr><td>Attribute dicts: full 9-value-type support (<code>Point3d</code>/<code>Length</code>/nested lists)</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌ str only</td></tr>
-          <tr><td>Attribute dicts surfaced in GLB/JSON metadata export (not just IFC Psets)</td><td>🔶 GitHub-only</td><td>n/a</td><td>n/a</td><td>n/a</td><td>🔶 GitHub-only</td></tr>
-          <tr><td>VFF pages/scenes + dimension parsing</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>Legacy (pre-2021) pages/scenes reading</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>🔶 GitHub-only</td></tr>
-          <tr><td>Construction lines/points reading</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>🔶 legacy only, GitHub-only</td></tr>
-          <tr><td>VFF per-layer-hidden flag reading</td><td>🔶</td><td>❌</td><td>❌</td><td>❌</td><td>🔶 GitHub-only</td></tr>
-          <tr><td><code>mesh_index[...].properties</code> populated</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td><code>model.layers</code> in file order (not alphabetical)</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>Scene baking, instancing-preserving scene output</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>earcut triangulation (perf + correctness fix)</td><td>🔶</td><td>n/a</td><td>n/a</td><td>n/a</td><td>n/a</td></tr>
-          <tr><td>Large-file streaming fix (<a href="https://github.com/iamahsanmehmood/openskp/issues/264" target="_blank" rel="noopener">#264</a>)</td><td>🔶</td><td>not checked</td><td>not checked</td><td>not checked</td><td>not checked</td></tr>
-          <tr><td>Writer: materials/layers/definitions/groups/faces/curves/images</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>Writer: dimensions, section planes, construction geometry</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td></tr>
-          <tr><td>Editor (<code>open_existing()</code>), code generator</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>codegen round-trips <code>applied_width</code>/opacity</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>❌ — gap in all 5</td></tr>
-          <tr><td>Export: GLB / OBJ / STL / PLY / DXF / IFC4 / JSON</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-          <tr><td>IFC export correctness fixes (units, layer visibility, Psets, classification)</td><td>🔶</td><td>not checked</td><td>not checked</td><td>not checked</td><td>🔶 GitHub-only</td></tr>
-          <tr><td><strong>Fragments (.frag) export</strong></td><td>🔶 GitHub-only</td><td>🔶 <a href="https://github.com/iamahsanmehmood/openskp/pull/276" target="_blank" rel="noopener">PR #276</a> open, CI failing</td><td>❌ not started</td><td>❌ not started</td><td>🔶 GitHub-only</td></tr>
+          <tr><td>Read SketchUp 2021+ files (VFF) and classic files from SketchUp 3 to 2020</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Geometry, tags, materials and textures, components and groups</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Styles, model face colours (<code>face_front_color</code>/<code>face_back_color</code>, used in scenes), and <code>color_by_tag</code></td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Attribute dictionaries on instances, faces, definitions and the model (Dynamic Components), every value type</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Attribute dictionaries in the JSON export (Python also in a GLB sidecar)</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Scenes, texts, dimensions, construction lines and points</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Section planes of 2021+ files</td><td>✅</td><td>✅</td><td>✅</td><td>❌</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Which section plane cuts, for the model and for each scene (2021+ files)</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>✅</td></tr>
+          <tr><td>Scene baking, instancing-preserving scenes, recoloured textures tinted</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Loose-edge curves (structural framing)</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Writer (<code>create()</code>): materials, tags, definitions, groups, faces, curves, images</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Writer: texts, dimensions, section planes, construction geometry</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Writer for 2021+ files (<code>create_vff()</code> / <code>createVff()</code> / <code>NewVffFile()</code>), scenes included</td><td>✅</td><td>✅</td><td>✅</td><td>🔶 faces, solid materials, tags, components, groups</td><td>❌</td><td>✅</td></tr>
+          <tr><td>Writer: scenes in classic files (<code>add_scene</code>: camera + hidden tags)</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Editor (<code>open_existing()</code>), code generator</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Export: GLB / OBJ / STL / PLY / DXF / IFC4 / JSON</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>IFC: units, tag visibility, property sets, classification; curves and arcs as annotations</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Export: COLLADA (<code>.dae</code>) and Google Earth KMZ</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Export: OpenUSD (<code>.usda</code>)</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>🔶 on <code>main</code>, next release</td></tr>
+          <tr><td><strong>Fragments (<code>.frag</code>) export and import</strong></td><td>✅</td><td>✅</td><td>✅</td><td>🔶 on <code>main</code>, not on pub.dev</td><td>✅</td><td>✅</td></tr>
+          <tr><td>Command line (<code>openskp info</code> / <code>openskp convert</code>)</td><td>✅</td><td>✅ <code>npx openskp</code></td><td>❌</td><td>❌</td><td>❌</td><td>🔶 on <code>main</code>, next release</td></tr>
+          <tr><td>Health report (<code>openskp info --health</code>), <code>openskp diff</code> and <code>openskp quantities</code></td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td></tr>
+          <tr><td>Dataset builder, provenance report and <code>openskp scrub</code></td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td></tr>
+          <tr><td>Face graphs, labelled point clouds and <code>openskp evaluate</code></td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td></tr>
+          <tr><td>Purge unused definitions, materials, tags, tag folders, styles and thumbnails (<code>purge</code> / <code>openskp purge</code>)</td><td>✅</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td></tr>
+          <tr><td>Repair damaged 2021+ files (<code>repair</code> / <code>openskp repair</code>)</td><td>✅</td><td>✅</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td></tr>
+          <tr><td>Component scale-grip mask (<code>Definition.no_scale_mask</code>)</td><td>❌</td><td>❌</td><td>❌</td><td>❌</td><td>✅</td><td>✅</td></tr>
         </tbody>
       </table>
       </div>
@@ -1186,21 +1236,20 @@ auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatb
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">Real SketchUp file version support</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc"><strong>Not every real old-format file parses today — stated plainly.</strong> A 14-file real-world version sweep (versions 3 through 2025, same project across its save history) found 8 parse, build, and export cleanly; 6 fail with 5 distinct error signatures.</div>
+      <div class="fn-desc">Every SketchUp 2021+ file, and classic files from SketchUp 3 to 2020, are read in all six languages. One of the checks behind this is a real project saved in every version from SketchUp 3 to 2025: its usable saves give the same vertices, edges, faces and placements in Python, TypeScript, .NET, Dart and C++.</div>
       <div class="tblwrap">
       <table class="doc-table">
-        <thead><tr><th>SketchUp version</th><th>Result</th><th>Error / notes</th></tr></thead>
+        <thead><tr><th>SketchUp version</th><th>Format</th><th>Result</th></tr></thead>
         <tbody>
-          <tr><td>2014, 2015, 2016, 2017, 2018, 2020, 2021, 2025</td><td><span class="yes">✓ Clean</span></td><td>Parse, build, and export cleanly — consistent output across all 8</td></tr>
-          <tr><td>V3</td><td>❌ Fails</td><td><code>expected a string record</code></td></tr>
-          <tr><td>V4</td><td>❌ Fails</td><td><code>texture object is not a dib</code></td></tr>
-          <tr><td>V6</td><td>❌ Fails</td><td><code>definition list misaligned</code></td></tr>
-          <tr><td>V7, V8, 2013</td><td>❌ Fails</td><td><code>class-ref to non-class slot N (CAttributeNamed)</code> — root cause narrowed, not yet found</td></tr>
-          <tr><td>2019</td><td>❌ Fails</td><td><code>implausible def entity count</code></td></tr>
+          <tr><td>2021 and later</td><td>VFF</td><td><span class="yes">✓ Read</span> in all six</td></tr>
+          <tr><td>2013 to 2020</td><td>Classic</td><td><span class="yes">✓ Read</span> in all six</td></tr>
+          <tr><td>6, 7 and 8</td><td>Classic</td><td><span class="yes">✓ Read</span> in all six</td></tr>
+          <tr><td>5</td><td>Classic</td><td><span class="yes">✓ Read</span> on files saved through SketchUp's library; one file from the wild fails in TypeScript (<a href="https://github.com/iamahsanmehmood/openskp/issues/284" target="_blank" rel="noopener">#284</a>)</td></tr>
+          <tr><td>3 and 4</td><td>Classic</td><td><span class="yes">✓ Read</span> in all six (SketchUp 3 since 1.8.0)</td></tr>
         </tbody>
       </table>
       </div>
-      <div class="callout callout-warn">Only investigated against the <strong>Python</strong> legacy MFC reader — each of the other 4 languages has its own independently-implemented parser, so this isn't assumed fixed or broken the same way there. Tracked in <a href="https://github.com/iamahsanmehmood/openskp/issues/284" target="_blank" rel="noopener">issue #284</a> — a real repro <code>.skp</code> file for any of these speeds up narrowing it down further.</div>
+      <div class="callout callout-info">Writing: <code>create()</code> and <code>open_existing()</code> save a SketchUp 2017 file, which SketchUp 2017 and every later version opens. <code>create_vff()</code> in Python and Rust, <code>createVff()</code> in TypeScript and <code>SkpCreate.NewVffFile()</code> in .NET save the 2021+ format; Dart's <code>createVff()</code> does so for faces, solid materials, tags, components and groups. The per-version table with the test files behind it is in <a href="https://github.com/iamahsanmehmood/openskp/blob/main/docs/LANGUAGE_PARITY.md#4-real-sketchup-file-version-support" target="_blank" rel="noopener">LANGUAGE_PARITY.md</a>. If a file of yours does not open, please <a href="https://github.com/iamahsanmehmood/openskp/issues" target="_blank" rel="noopener">report it</a>.</div>
     </div>
   </div>
 </section>
@@ -1236,14 +1285,14 @@ auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatb
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">Root-level definition access</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc">This was resolved - all five languages now agree. <code>model.definitions</code> is strictly numeric-keyed in every language; root is a separate value with the same <code>Definition</code> shape: a plain field in Python/Dart (<code>model.root</code>), a property in TypeScript/.NET (<code>model.root</code>/<code>model.Root</code>), and an accessor method in C++ (<code>model.root()</code>).</div>
+      <div class="fn-desc">This was resolved - all six languages now agree. <code>model.definitions</code> is strictly numeric-keyed in every language; root is a separate value with the same <code>Definition</code> shape: a plain field in Python/Dart (<code>model.root</code>), a property in TypeScript/.NET (<code>model.root</code>/<code>model.Root</code>), and an accessor method in C++ and Rust (<code>model.root()</code>).</div>
     </div>
   </div>
 
   <div class="fn-block">
     <div class="fn-head"><div><div class="fn-name">TypeScript memory scaling</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc">See <a href="#performance">Performance &amp; Memory</a> above — TypeScript needs significantly more heap than the other four languages for the same file, with no config-based workaround for files above roughly 250MB today.</div>
+      <div class="fn-desc">See <a href="#performance">Performance &amp; Memory</a> above — TypeScript needs significantly more heap than the other five languages for the same file, with no config-based workaround for files above roughly 250MB today.</div>
     </div>
   </div>
 
@@ -1255,9 +1304,9 @@ auto data = openskp::to_fragments(scene, /*raw=*/true);  // or get the raw flatb
   </div>
 
   <div class="fn-block">
-    <div class="fn-head"><div><div class="fn-name">C++ <code>materials_by_id()</code> helper</div></div></div>
+    <div class="fn-head"><div><div class="fn-name"><code>materials_by_id()</code> in C++ and Rust</div></div></div>
     <div class="fn-body">
-      <div class="fn-desc"><code>SkpModel::materials_by_id()</code> returns a <code>std::map&lt;EntityId, Material*&gt;</code> (a method, not a plain field) — matching the enumerable dictionary/map the other four languages expose as <code>materials_by_id</code>/<code>materialsById</code>/<code>MaterialsById</code>.</div>
+      <div class="fn-desc"><code>SkpModel::materials_by_id()</code> returns a <code>std::map&lt;EntityId, Material*&gt;</code> (a method, not a plain field), and Rust's a <code>BTreeMap&lt;EntityId, &amp;Material&gt;</code> — matching the enumerable dictionary/map the other languages expose as <code>materials_by_id</code>/<code>materialsById</code>/<code>MaterialsById</code>.</div>
     </div>
   </div>
 </section>
@@ -1317,7 +1366,10 @@ cd packages/dart && dart pub get && dart test
 
 # C++
 cmake -S packages/cpp -B build/cpp -DOPENSKP_BUILD_TESTS=ON
-cmake --build build/cpp && ctest --test-dir build/cpp --output-on-failure</code></pre>
+cmake --build build/cpp && ctest --test-dir build/cpp --output-on-failure
+
+# Rust
+cd packages/rust &amp;&amp; cargo test</code></pre>
   </div>
 </section>
 
@@ -1330,6 +1382,10 @@ cmake --build build/cpp && ctest --test-dir build/cpp --output-on-failure</code>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-csharp.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-python.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-dart.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-c.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-cpp.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-cmake.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-rust.min.js"></script>
 <script>
 function copy(btn) {
   const pre = btn.closest('.code-wrap').querySelector('code')

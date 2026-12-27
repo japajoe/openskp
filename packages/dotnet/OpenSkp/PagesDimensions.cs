@@ -19,6 +19,7 @@ namespace OpenSkp
         public double OrthoHeight;
         public List<long> HiddenLayerIds = new List<long>();
         public List<long> HiddenEntityIds = new List<long>();
+        public bool Selected;
         public uint? CaptureFlags;
     }
 
@@ -31,6 +32,7 @@ namespace OpenSkp
         public (double X, double Y, double Z)? Normal;
         public (double X, double Y, double Z)? OffsetVector;
         public string Layer = "";
+        public long? MaterialId;
         public bool Hidden;
         public string Text = "";
     }
@@ -364,6 +366,14 @@ namespace OpenSkp
             return hasFirst && hasSecond;
         }
 
+        private static long? DrawingMaterial(List<FlatTlvItem>? props)
+        {
+            var matB = TlvFindInt(props, 0x07D1);
+            if (matB == null || matB.Length == 0 || matB.Length > 8) return null;
+            long id = Tlv.ParseVarInt(matB, 0, matB.Length);
+            return id != 0 ? id : (long?)null;
+        }
+
         private static RawDimension? ParseOne5Bcc(
             ChunkedBuffer modelDat,
             long j,
@@ -391,14 +401,23 @@ namespace OpenSkp
             if (a == null || b == null) return null;
 
             string layer = "";
+            long? materialId = null;
             bool hidden = false;
+            string textStr = "";
             var baseB = TlvFindInt(body, 0x59D8);
             if (baseB != null)
             {
-                var drawB = TlvFindInt(TlvItemsInt(baseB), 0x07D0);
+                var baseItems = TlvItemsInt(baseB);
+                var textB = TlvFindInt(baseItems, 0x59D9);
+                if (textB != null && textB.Length > 0)
+                {
+                    textStr = System.Text.Encoding.UTF8.GetString(textB);
+                }
+                var drawB = TlvFindInt(baseItems, 0x07D0);
                 if (drawB != null)
                 {
                     var props = TlvItemsInt(drawB);
+                    materialId = DrawingMaterial(props);
                     var layerB = TlvFindInt(props, 0x07D2);
                     if (layerB != null && layerB.Length > 0)
                     {
@@ -455,7 +474,9 @@ namespace OpenSkp
                 Offset = offset,
                 OffsetVector = offsetVector,
                 Layer = layer,
+                MaterialId = materialId,
                 Hidden = hidden,
+                Text = textStr,
             };
         }
 
@@ -490,11 +511,13 @@ namespace OpenSkp
             var dlB = TlvFindInt(fields, 0x55FC);
             bool displayLeader = (dlB != null && dlB.Length == 1) ? dlB[0] != 0 : true;
             string layer = "";
+            long? materialId = null;
             bool hidden = false;
             var drawB = TlvFindInt(fields, 0x07D0);
             if (drawB != null)
             {
                 var props = TlvItemsInt(drawB);
+                materialId = DrawingMaterial(props);
                 var layerB = TlvFindInt(props, 0x07D2);
                 if (layerB != null && layerB.Length > 0)
                 {
@@ -511,8 +534,10 @@ namespace OpenSkp
                 Text = textStr,
                 Hidden = hidden,
                 Layer = layer,
+                MaterialId = materialId,
                 Point = point,
                 LabelPoint = labelPoint,
+                Leader = labelPoint,
                 ScreenPosition = screenPos,
                 LeaderType = leaderType,
                 ArrowType = arrowType,
@@ -1009,6 +1034,7 @@ namespace OpenSkp
                         Text = dim.Text,
                         Hidden = dim.Hidden,
                         Layer = dim.Layer,
+                        MaterialId = dim.MaterialId,
                         A = dim.A,
                         B = dim.B,
                         Offset = dim.Offset,
@@ -1061,6 +1087,50 @@ namespace OpenSkp
             return Geometry.FindChildTag(new List<TlvNode> { top }, "0702");
         }
 
+        /// <summary>The model's current view (<c>FA01</c> &gt; <c>34BC</c>), or null without eye and target.</summary>
+        public static ViewCamera? ParseViewCamera(byte[]? fa01Payload)
+        {
+            if (fa01Payload == null || fa01Payload.Length < 6) return null;
+            int off = 0;
+            while (off + 6 <= fa01Payload.Length)
+            {
+                ushort tag = Tlv.ReadU16(fa01Payload, off);
+                uint ln = Tlv.ReadU32(fa01Payload, off + 2);
+                if (ln > (uint)(fa01Payload.Length - off - 6)) break;
+                if (tag == 0x34BC)
+                {
+                    var rec = new byte[ln];
+                    Array.Copy(fa01Payload, off + 6, rec, 0, (int)ln);
+                    var cam = TlvItemsInt(rec);
+                    if (cam != null)
+                    {
+                        var eyeB = TlvFindInt(cam, 0x34BD);
+                        var tgtB = TlvFindInt(cam, 0x34BE);
+                        if (eyeB != null && eyeB.Length == 24 && tgtB != null && tgtB.Length == 24)
+                        {
+                            var upB = TlvFindInt(cam, 0x34BF);
+                            var fovB = TlvFindInt(cam, 0x34C4);
+                            var flagB = TlvFindInt(cam, 0x34C2);
+                            var heightB = TlvFindInt(cam, 0x34C3);
+                            return new ViewCamera
+                            {
+                                Eye = (Tlv.ReadF64(eyeB, 0), Tlv.ReadF64(eyeB, 8), Tlv.ReadF64(eyeB, 16)),
+                                Target = (Tlv.ReadF64(tgtB, 0), Tlv.ReadF64(tgtB, 8), Tlv.ReadF64(tgtB, 16)),
+                                Up = (upB != null && upB.Length == 24)
+                                    ? (Tlv.ReadF64(upB, 0), Tlv.ReadF64(upB, 8), Tlv.ReadF64(upB, 16))
+                                    : (0.0, 0.0, 1.0),
+                                Fov = (fovB != null && fovB.Length == 8) ? Tlv.ReadF64(fovB, 0) : 35.0,
+                                Parallel = flagB != null && flagB.Length > 0 && flagB[0] == 0,
+                                OrthoHeight = (heightB != null && heightB.Length == 8) ? Tlv.ReadF64(heightB, 0) : 0.0,
+                            };
+                        }
+                    }
+                }
+                off += 6 + (int)ln;
+            }
+            return null;
+        }
+
         /// <summary>Scenes ("pages"). The 0702 node's payload nests
         /// 6D60 > 6D61 > one 7148 record per page:
         ///
@@ -1089,6 +1159,7 @@ namespace OpenSkp
                 if (it60.Tag != 0x6D60) continue;
                 var t61Items = TlvItemsInt(it60.Payload);
                 if (t61Items == null) continue;
+                var selectedId = TlvFindInt(t61Items, 0x6D62);
                 foreach (var it61 in t61Items)
                 {
                     if (it61.Tag != 0x6D61) continue;
@@ -1113,6 +1184,12 @@ namespace OpenSkp
                         if (name != null && name.Length > 0)
                         {
                             page.Name = System.Text.Encoding.UTF8.GetString(name);
+                        }
+                        if (selectedId != null)
+                        {
+                            var ids = TlvFindInt(head, 0x05DC);
+                            var idBytes = ids != null ? TlvFindInt(TlvItemsInt(ids), 0x05DE) : null;
+                            page.Selected = idBytes != null && System.Linq.Enumerable.SequenceEqual(idBytes, selectedId);
                         }
 
                         var camWrap = TlvItemsInt(TlvFindInt(items, 0x714A));

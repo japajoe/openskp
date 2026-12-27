@@ -204,9 +204,13 @@ class TestSingleFace:
         # same face during development - an unexpected size change here
         # means the byte-level encoding drifted from what real SketchUp
         # itself produces for equivalent geometry.
+        from openskp._blank_document import build_blank_v17
+
         builder = create()
         builder.add_face(SQUARE)
-        assert len(builder.to_bytes()) == 6149
+        out = builder.to_bytes()
+        assert len(out) - len(build_blank_v17().data) == 353
+        assert len(out) == 6421
 
     def test_self_parses_to_expected_structure(self):
         builder = create()
@@ -497,21 +501,52 @@ class TestFaceHoles:
         with pytest.raises(SkpWriteError, match="at least 3 points"):
             builder.add_face(self.WALL, holes=[[(1.0, 1.0, 0.0), (2.0, 2.0, 0.0)]])
 
-    def test_hole_winding_direction_does_not_matter(self):
-        # Ground truth (SDK oracle, both directions tested): a hole's own
-        # winding relative to the outer boundary doesn't affect whether
-        # it's recognized as a hole - confirm both orders self-parse
-        # identically (same loop/edge counts) rather than one silently
-        # producing a different structure.
-        forward = create()
-        forward.add_face(self.WALL, holes=[self.WINDOW])
-        reversed_builder = create()
-        reversed_builder.add_face(self.WALL, holes=[list(reversed(self.WINDOW))])
-        for b in (forward, reversed_builder):
-            ar, root, layers, materials = legacy._walk(b.to_bytes())
-            faces = [v for (_, n, v) in root if n == "CFace"]
-            assert len(faces[0]["loops"]) == 2
-            assert len(faces[0]["loops"][1]["uses"]) == 4
+    @staticmethod
+    def _read_back_loops(builder, tmp_path):
+        from openskp import SkpFile
+        from openskp._face_groups import reconstruct_loop_vertices
+
+        path = tmp_path / "holes.skp"
+        builder.save(str(path))
+        root = SkpFile(str(path)).parse().root
+        edges = {eid: (e.v1_id, e.v2_id) for eid, e in root.edges.items()}
+        (face,) = root.faces.values()
+        return [
+            [
+                (root.vertices[v].x, root.vertices[v].y, root.vertices[v].z)
+                for v in reconstruct_loop_vertices(loop, edges)
+            ]
+            for loop in face.loops
+        ]
+
+    @staticmethod
+    def _newell_z(ring):
+        return sum(
+            (ring[i][0] - ring[(i + 1) % len(ring)][0]) * (ring[i][1] + ring[(i + 1) % len(ring)][1])
+            for i in range(len(ring))
+        )
+
+    @pytest.mark.parametrize("flip_wall", [False, True])
+    @pytest.mark.parametrize("flip_hole", [False, True])
+    def test_hole_is_saved_wound_opposite_to_the_outer_boundary(self, tmp_path, flip_wall, flip_hole):
+        # SketchUp always saves a hole wound opposite to its face's outer
+        # boundary and readers can depend on it (#815), so the writer
+        # reverses a hole passed wound the same way as the boundary.
+        wall = list(reversed(self.WALL)) if flip_wall else self.WALL
+        window = list(reversed(self.WINDOW)) if flip_hole else self.WINDOW
+        builder = create()
+        builder.add_face(wall, holes=[window, self.WINDOW_2])
+        outer, hole, hole_2 = self._read_back_loops(builder, tmp_path)
+        assert outer == wall
+        assert set(hole) == set(self.WINDOW) and set(hole_2) == set(self.WINDOW_2)
+        assert self._newell_z(outer) * self._newell_z(hole) < 0
+        assert self._newell_z(outer) * self._newell_z(hole_2) < 0
+
+    def test_hole_already_wound_opposite_is_written_unchanged(self, tmp_path):
+        builder = create()
+        opposite = list(reversed(self.WINDOW))
+        builder.add_face(self.WALL, holes=[opposite])
+        assert self._read_back_loops(builder, tmp_path)[1] == opposite
 
     def test_hole_in_component_definition(self):
         builder = create()
@@ -667,7 +702,8 @@ class TestComponentDefinitionTextAndConstructionPoints:
         text = cab_def.texts[0]
         assert text.text == "Inside the group!"
         assert text.point == pytest.approx((5.0, 5.0, 2.0))
-        assert text.label_point == pytest.approx((15.0, 15.0, 12.0))
+        assert text.label_point == pytest.approx((10.0, 10.0, 10.0))
+        assert text.leader == pytest.approx((10.0, 10.0, 10.0))
         # Never leaks onto the root model.
         assert len(model.root.texts) == 0
 
@@ -701,18 +737,29 @@ class TestComponentDefinitionTextAndConstructionPoints:
 
     def test_add_text_and_construction_point_share_one_font_slot_with_root(self, tmp_path):
         # _dim_font_slot is cached on the shared SkpBuilder, not the
-        # per-definition builder - a definition-level add_text followed by
-        # a root-level one must reuse the same CSkFont record (matching
-        # SkpBuilder.add_text's own root-to-root caching) rather than
-        # writing (and back-referencing) a second, redundant one.
+        # per-definition builder - definition-level dimensions/texts followed
+        # by root-level ones must reuse the same CSkFont object (2 Verdana
+        # strings in blank-document styles + 1 shared annotation CSkFont = 3).
         builder = create()
-        with builder.add_component_definition("Cabinet") as cab:
-            cab.add_face(SQUARE)
-            cab.add_text("In definition", (0.0, 0.0, 0.0))
-        builder.add_instance(cab)
+        with builder.add_component_definition("Room") as room:
+            room.add_face(SQUARE)
+            room.add_dimension((0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (0.0, -8.0, 0.0), text="Stud A")
+            room.add_text("In definition", (0.0, 0.0, 0.0))
+        builder.add_instance(room)
+        builder.add_face(SQUARE)
+        builder.add_dimension((0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (0.0, -12.0, 0.0), text="Wall A")
         builder.add_text("At root", (50.0, 50.0, 0.0))
         data = builder.to_bytes()
         assert data.count("CSkFont".encode("utf-16-le")) == 1
+        assert data.count("Verdana".encode("utf-16-le")) == 3
+        out = tmp_path / "shared_skfont.skp"
+        out.write_bytes(data)
+        model = SkpFile.open(str(out)).parse()
+        room_def = model.definitions[room.slot]
+        assert [d.text for d in room_def.dimensions] == ["Stud A"]
+        assert [t.text for t in room_def.texts] == ["In definition"]
+        assert [d.text for d in model.root.dimensions] == ["Wall A"]
+        assert [t.text for t in model.root.texts] == ["At root"]
 
     def test_add_text_after_definition_closed_raises(self):
         builder = create()
@@ -1419,9 +1466,29 @@ class TestTextures:
         ar, root, layers, materials = legacy._walk(data)
         mat_by_slot = {s: v for s, v in materials}
         assert mat_by_slot[tex]["name"] == "Brick"
-        assert mat_by_slot[tex]["tex_file"] == str(png_path)
+        assert mat_by_slot[tex]["tex_file"] == "tex.png"
         face = [v for (_, n, v) in root if n == "CFace"][0]
         assert face["db"]["mat"] == tex
+
+    def test_folder_of_a_texture_or_image_is_not_stored(self, tmp_path):
+        folder = tmp_path / "private-folder"
+        folder.mkdir()
+        png_path = folder / "tex.png"
+        png_path.write_bytes(_make_test_png(size=4, rgb=(200, 50, 50)))
+
+        builder = create()
+        tex = builder.add_texture_material("Brick", str(png_path))
+        builder.add_texture_material("PathObject", png_path)
+        builder.add_texture_material("Chosen", str(png_path), filename="C:/Textures/tex.png")
+        builder.add_image(str(png_path), width=48, height=36)
+        builder.add_face(SQUARE, material=tex)
+        data = builder.to_bytes()
+
+        assert "private-folder".encode("utf-16-le") not in data
+        assert b"private-folder" not in data
+        _, _, _, materials = legacy._walk(data)
+        stored = [v["tex_file"] for _, v in materials]
+        assert stored == ["tex.png", "tex.png", "C:/Textures/tex.png", "tex.png"]
 
     def test_texture_material_default_applied_height_is_one_not_corrupted(self, tmp_path):
         # Regression test for a real bug: until 2026-08-28, an omitted
@@ -1488,7 +1555,7 @@ class TestTextures:
         ar, root, layers, materials = legacy._walk(data)
         mat_by_slot = {s: v for s, v in materials}
         assert mat_by_slot[tex]["name"] == "Photo"
-        assert mat_by_slot[tex]["tex_file"] == str(jpg_path)
+        assert mat_by_slot[tex]["tex_file"] == jpg_path.name
         face = [v for (_, n, v) in root if n == "CFace"][0]
         assert face["db"]["mat"] == tex
 
@@ -1578,8 +1645,8 @@ class TestTextures:
         data = builder.to_bytes()
         ar, root, layers, materials = legacy._walk(data)
         mat_by_slot = {s: v for s, v in materials}
-        assert mat_by_slot[t1]["tex_file"] == str(png1)
-        assert mat_by_slot[t2]["tex_file"] == str(png2)
+        assert mat_by_slot[t1]["tex_file"] == png1.name
+        assert mat_by_slot[t2]["tex_file"] == png2.name
 
     def test_add_image_places_a_real_image_entity_not_a_plain_textured_face(self, tmp_path):
         png_path = tmp_path / "photo.png"
@@ -2872,25 +2939,30 @@ class TestKitchenSink:
 
 
 class TestDefaultCamera:
-    def test_every_file_gets_the_iso_camera_patch(self):
-        # Byte-level guard: every file this writer produces should carry the
-        # same fixed ISO-camera bytes at the same fixed offsets, regardless
-        # of what geometry/materials/etc. it also contains - independent of
-        # the SDK oracle test below, which additionally confirms real
-        # SketchUp reads these bytes back as the intended eye/target/
-        # perspective.
+    def test_every_file_gets_the_openskp_start_camera(self):
+        from openskp._blank_document import build_blank_v17, pack_camera_body
+
+        expected_cam = pack_camera_body(
+            eye=(90.0, -120.0, 80.0),
+            target=(0.0, 0.0, 0.0),
+            up=(-24.0 / 85.0, 32.0 / 85.0, 15.0 / 17.0),
+            clip_near=1.0,
+            clip_far=2000.0,
+            perspective=True,
+            fov=35.0,
+            ortho_height=150.0,
+        )
+        doc = build_blank_v17()
         builder = create()
         builder.add_face(SQUARE)
         data = builder.to_bytes()
-        off = create_module._ISO_CAMERA_PREFIX_OFFSET
-        patch = create_module._ISO_CAMERA_PREFIX_PATCH
-        assert data[off : off + len(patch)] == patch
+        off = doc.camera_body_offset
+        assert data[off : off + len(expected_cam)] == expected_cam
 
-    def test_camera_patch_present_regardless_of_other_content(self):
-        # The prefix patch offset is well before _material_insert_pos, so
-        # it should never move even once materials/layers/definitions
-        # shift everything after it - confirmed with a file that exercises
-        # all of those.
+    def test_camera_present_regardless_of_other_content(self):
+        from openskp._blank_document import build_blank_v17
+
+        doc = build_blank_v17()
         builder = create()
         red = builder.add_material("Red", (255, 0, 0))
         builder.add_layer("Roof")
@@ -2899,9 +2971,8 @@ class TestDefaultCamera:
         builder.add_instance(chair)
         builder.add_face(SQUARE, material=red)
         data = builder.to_bytes()
-        off = create_module._ISO_CAMERA_PREFIX_OFFSET
-        patch = create_module._ISO_CAMERA_PREFIX_PATCH
-        assert data[off : off + len(patch)] == patch
+        off = doc.camera_body_offset
+        assert data[off : off + doc.camera_body_len] == doc.data[off : off + doc.camera_body_len]
 
 
 class TestSlotBoundaryEncoding:
@@ -3022,15 +3093,11 @@ class TestLargeModelSlotBoundary:
 
 class TestScaffoldIntegrity:
     def test_scaffold_hash_matches_expected(self):
-        # Guards against build_blank_v17() drifting from the expected empty
-        # v17 document bytes while Phase 1-3 preserve byte-identity across ports.
         import hashlib
-        import pathlib
 
         data = create_module._load_scaffold()
-        fixture = pathlib.Path(__file__).parent / "fixtures" / "blank_v17.skp"
+        assert len(data) == 6068
         assert hashlib.sha256(data).hexdigest() == create_module._SCAFFOLD_SHA256
-        assert data == fixture.read_bytes()
 
 
 # ── optional: real SketchUp SDK oracle validation ──────────────────────────
@@ -3994,11 +4061,12 @@ class TestRealSketchUpOracle:
             eye, target, up = SUPoint3D(), SUPoint3D(), SUVector3D()
             err = dll.SUCameraGetOrientation(camera, ctypes.byref(eye), ctypes.byref(target), ctypes.byref(up))
             assert err == 0
-            assert (eye.x, eye.y, eye.z) == pytest.approx((100.0, -100.0, 100.0))
+            assert (eye.x, eye.y, eye.z) == pytest.approx((90.0, -120.0, 80.0))
             assert (target.x, target.y, target.z) == pytest.approx((0.0, 0.0, 0.0))
+            assert (up.x, up.y, up.z) == pytest.approx((-24.0 / 85.0, 32.0 / 85.0, 15.0 / 17.0))
             perspective = ctypes.c_bool()
             dll.SUCameraGetPerspective(camera, ctypes.byref(perspective))
-            assert perspective.value is False
+            assert perspective.value is True
             dll.SUModelRelease(ctypes.byref(model))
         finally:
             dll.SUTerminate()
@@ -4693,6 +4761,28 @@ class TestMaterialOpacity:
         mat = {s: v for s, v in legacy._walk(data)[3]}[red]
         assert mat["use_opacity"] == 0
 
+    def test_rgba_alpha_becomes_opacity(self):
+        builder = create()
+        glass = builder.add_material("Glass", (170, 205, 225, 90))
+        builder.add_face(SQUARE, material=glass)
+        data = builder.to_bytes()
+
+        mat = {s: v for s, v in legacy._walk(data)[3]}[glass]
+        assert mat["rgba"] == (170, 205, 225, 255)
+        assert mat["use_opacity"] == 1
+        assert mat["opacity"] == pytest.approx(1.0 - 90 / 255)
+
+    def test_explicit_opacity_wins_over_rgba_alpha(self):
+        builder = create()
+        glass = builder.add_material("Glass", (170, 205, 225, 90), opacity=0.5)
+        builder.add_face(SQUARE, material=glass)
+        data = builder.to_bytes()
+
+        mat = {s: v for s, v in legacy._walk(data)[3]}[glass]
+        assert mat["rgba"] == (170, 205, 225, 255)
+        assert mat["use_opacity"] == 1
+        assert mat["opacity"] == pytest.approx(0.5)
+
     def test_texture_material_carries_opacity(self, tmp_path):
         png_path = tmp_path / "tex.png"
         png_path.write_bytes(_make_test_png(size=4, rgb=(200, 50, 50)))
@@ -4757,7 +4847,7 @@ def test_persistent_ids_run_in_one_sequence_across_sections():
     data = builder.to_bytes()
     counter = struct.unpack_from("<Q", data, _PID_COUNTER_POS)[0]
     # sections in order, each continuing where the previous stopped
-    assert builder._pid_start == 18
+    assert builder._pid_start == 6
     starts = [builder._pid_start, builder._material_writer.next_pid,
               builder._layer_writer.next_pid, builder._definition_writer.next_pid,
               builder._geometry_writer.next_pid]
@@ -4766,12 +4856,12 @@ def test_persistent_ids_run_in_one_sequence_across_sections():
     assert counter > builder._pid_start + 2          # far more than materials + layers
     # The TypeScript, .NET, Dart, C++ and Rust writers pin the same number for this model:
     # the ids are part of the format, so the ports must agree on them.
-    assert counter == 52
+    assert counter == 40
 
 
 def test_header_counter_for_two_groups_matches_the_other_ports():
-    """The scaffold's counter is 18. A file of two groups, with no materials or
-    layers, allocates ids 18..39 (next_pid == 40), and the counter says so."""
+    """The blank document's counter starts at 6. A file of two groups, with no
+    materials or layers, allocates ids 6..27 (next_pid == 28)."""
     import struct
     from openskp.create import _PID_COUNTER_POS
     builder = create()
@@ -4779,21 +4869,24 @@ def test_header_counter_for_two_groups_matches_the_other_ports():
         g.add_face(SQUARE)
     with builder.add_group("two") as g:
         g.add_face([(x + 60.0, y, z) for x, y, z in SQUARE])
-    assert struct.unpack_from("<Q", builder.to_bytes(), _PID_COUNTER_POS)[0] == 40
+    assert struct.unpack_from("<Q", builder.to_bytes(), _PID_COUNTER_POS)[0] == 28
 
 
-def test_opaque_textured_material_uses_alpha_255_and_pid_starts_at_18(tmp_path):
+def test_opaque_textured_material_uses_alpha_255_and_pid_starts_at_6(tmp_path):
+    import importlib.util
+
     png = tmp_path / "tex.png"
     png.write_bytes(_make_test_png())
     builder = create()
-    assert builder._pid_start == 18
+    assert builder._pid_start == 6
     tex = builder.add_texture_material("Brick", str(png))
     builder.add_face(SQUARE, material=tex)
     out = tmp_path / "textured.skp"
     builder.save(str(out))
     model = SkpFile.open(str(out)).parse()
     assert len(model.materials) == 1
-    assert model.materials[0].color == (255, 255, 255, 255)
+    expected_rgb = (200, 50, 50) if importlib.util.find_spec("PIL") else (255, 255, 255)
+    assert model.materials[0].color == (*expected_rgb, 255)
     assert model.materials[0].colorized is False
 
 
@@ -5192,3 +5285,329 @@ def test_curves_leave_existing_and_retracing_edges_out_of_new_curves(tmp_path):
     b3.save(str(out3))
     parsed3 = SkpFile.open(str(out3)).parse()
     assert len(parsed3.root.arcs) == 3  # 1 full circle + 2 two-segment sub-arcs
+
+
+def test_textured_material_average_color_png_jpeg_tiff_and_fallback(tmp_path, monkeypatch):
+    import builtins
+    import importlib.util
+
+    has_pil = importlib.util.find_spec("PIL") is not None
+    png_frac = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73"
+        "0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2"
+        "0000000049454e44ae426082"
+    )
+    png_rgba = bytes.fromhex(
+        "89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24"
+        "0000001849444154789c633c91a2f19f8181818191e1d70910cd00002f850418ec31f950"
+        "0000000049454e44ae426082"
+    )
+    jpg_2tile = bytes.fromhex(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202"
+        "0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00"
+        "4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f00000105"
+        "01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d"
+        "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526"
+        "2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485"
+        "868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6"
+        "d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000"
+        "0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107"
+        "61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344"
+        "45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798"
+        "999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9"
+        "eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9"
+    )
+    tif_2x2 = bytes.fromhex(
+        "49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000"
+        "03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300"
+        "000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800"
+        "08003c8cd23c8cd23c8cd23c8cd2"
+    )
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x42" * 32
+
+    p_frac = tmp_path / "frac.png"
+    p_rgba = tmp_path / "rgba.png"
+    p_jpg = tmp_path / "tile.jpg"
+    p_tif = tmp_path / "solid.tif"
+    p_fake = tmp_path / "fake.png"
+    p_frac.write_bytes(png_frac)
+    p_rgba.write_bytes(png_rgba)
+    p_jpg.write_bytes(jpg_2tile)
+    p_tif.write_bytes(tif_2x2)
+    p_fake.write_bytes(fake_png)
+
+    b = create()
+    m_frac = b.add_texture_material("PngFrac", str(p_frac), filename="frac.png")
+    m_rgba = b.add_texture_material("PngRgba", str(p_rgba), filename="rgba.png")
+    m_jpg = b.add_texture_material("JpgTile", str(p_jpg), filename="tile.jpg")
+    m_tif = b.add_texture_material("TifSolid", str(p_tif), filename="solid.tif")
+    m_fake = b.add_texture_material("FakePng", str(p_fake), filename="fake.png")
+    for idx, m in enumerate((m_frac, m_rgba, m_jpg, m_tif, m_fake)):
+        x0 = idx * 20.0
+        b.add_face([(x0, 0.0, 0.0), (x0 + 10.0, 0.0, 0.0), (x0 + 10.0, 10.0, 0.0)], material=m)
+
+    raw = b.to_bytes()
+    out_skp = tmp_path / "tex_avg_colors.skp"
+    out_skp.write_bytes(raw)
+    parsed = SkpFile.open(str(out_skp)).parse()
+    by_name = {m.name: m.color for m in parsed.materials}
+    if has_pil:
+        assert by_name == {
+            "PngFrac": (140, 140, 95, 255),
+            "PngRgba": (100, 175, 120, 255),
+            "JpgTile": (130, 100, 125, 255),
+            "TifSolid": (60, 140, 210, 255),
+            "FakePng": (255, 255, 255, 255),
+        }
+        assert bytes([100, 175, 120, 127, 0, 100, 175, 120, 255]) in raw
+    else:
+        assert all(c == (255, 255, 255, 255) for c in by_name.values())
+
+    # Without Pillow installed, every format falls back to white (255, 255, 255, 255).
+    real_import = builtins.__import__
+
+    def _block_pil(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("PIL blocked for fallback test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_pil)
+    b_nopil = create()
+    m_np = b_nopil.add_texture_material("NoPilPng", str(p_frac), filename="frac.png")
+    b_nopil.add_face(SQUARE, material=m_np)
+    out_np = tmp_path / "tex_nopil.skp"
+    out_np.write_bytes(b_nopil.to_bytes())
+    parsed_np = SkpFile.open(str(out_np)).parse()
+    assert parsed_np.materials[0].color == (255, 255, 255, 255)
+
+
+def test_textured_material_average_color_16bit_greyscale_modes(tmp_path):
+    import importlib.util
+    import random
+    import zlib
+
+    if importlib.util.find_spec("PIL") is None:
+        pytest.skip("Pillow not installed")
+    from PIL import Image
+
+    def _png_chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    def _make_png_g16(rows_u16, trns=None) -> bytes:
+        h = len(rows_u16)
+        w = len(rows_u16[0])
+        ihdr = struct.pack(">IIBBBBB", w, h, 16, 0, 0, 0, 0)
+        scan = bytearray()
+        for row in rows_u16:
+            scan.append(0)
+            for v in row:
+                scan += struct.pack(">H", v)
+        out = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+        if trns is not None:
+            out += _png_chunk(b"tRNS", struct.pack(">H", trns))
+        out += _png_chunk(b"IDAT", zlib.compress(bytes(scan)))
+        out += _png_chunk(b"IEND", b"")
+        return out
+
+    def _make_tiff_g16_be(rows_u16) -> bytes:
+        h = len(rows_u16)
+        w = len(rows_u16[0])
+        pix = b"".join(struct.pack(f">{w}H", *r) for r in rows_u16)
+        ifd_count = 9
+        pix_off = 8 + 2 + ifd_count * 12 + 4
+
+        def _entry(tag: int, typ: int, cnt: int, val: int) -> bytes:
+            vb = struct.pack(">HH", val, 0) if (typ == 3 and cnt == 1) else struct.pack(">I", val)
+            return struct.pack(">HHI", tag, typ, cnt) + vb
+
+        entries = b"".join([
+            _entry(256, 4, 1, w),
+            _entry(257, 4, 1, h),
+            _entry(258, 3, 1, 16),
+            _entry(259, 3, 1, 1),
+            _entry(262, 3, 1, 1),
+            _entry(273, 4, 1, pix_off),
+            _entry(277, 3, 1, 1),
+            _entry(278, 4, 1, h),
+            _entry(279, 4, 1, len(pix)),
+        ])
+        return b"MM\x00*" + struct.pack(">I", 8) + struct.pack(">H", ifd_count) + entries + struct.pack(">I", 0) + pix
+
+    known_rows = [[0x1020, 0x4080], [0x84FF, 0xF610]]  # (0x10 + 0x40 + 0x84 + 0xF6) // 4 == 114
+    half_rows = [[0x7FFF, 0x7FFF], [0x7FFF, 0x7FFF]]   # 0x7FFF >> 8 == 127 (not 128 or 255)
+    rng = random.Random(34)
+    noise_rows = [[rng.randrange(0, 65536) for _ in range(16)] for _ in range(16)]  # >>8 mean 131 vs clipped 254
+
+    p_known = tmp_path / "g16_known.png"
+    p_half = tmp_path / "g16_half.png"
+    p_trns = tmp_path / "g16_trns.png"
+    p_noise = tmp_path / "g16_noise.png"
+    p_tif_be = tmp_path / "g16_be.tif"
+    p_known.write_bytes(_make_png_g16(known_rows))
+    p_half.write_bytes(_make_png_g16(half_rows))
+    p_trns.write_bytes(_make_png_g16(known_rows, trns=0x4080))
+    p_noise.write_bytes(_make_png_g16(noise_rows))
+    p_tif_be.write_bytes(_make_tiff_g16_be(known_rows))
+
+    b = create()
+    handles = [
+        b.add_texture_material("Known", str(p_known), filename="g16_known.png"),
+        b.add_texture_material("Half", str(p_half), filename="g16_half.png"),
+        b.add_texture_material("Trns", str(p_trns), filename="g16_trns.png"),
+        b.add_texture_material("Noise", str(p_noise), filename="g16_noise.png"),
+        b.add_texture_material("TifBE", str(p_tif_be), filename="g16_be.tif"),
+    ]
+    for idx, mh in enumerate(handles):
+        x0 = idx * 20.0
+        b.add_face([(x0, 0.0, 0.0), (x0 + 10.0, 0.0, 0.0), (x0 + 10.0, 10.0, 0.0)], material=mh)
+
+    raw = b.to_bytes()
+    out_skp = tmp_path / "tex_g16.skp"
+    out_skp.write_bytes(raw)
+    parsed = SkpFile.open(str(out_skp)).parse()
+    by_name = {m.name: m.color for m in parsed.materials}
+    assert by_name == {
+        "Known": (114, 114, 114, 255),
+        "Half": (127, 127, 127, 255),
+        "Trns": (114, 114, 114, 255),
+        "Noise": (131, 131, 131, 255),
+        "TifBE": (114, 114, 114, 255),
+    }
+    # 16-bit PNG tRNS key 0x4080 makes 1 of 4 pixels transparent: (255 * 3) // 4 == 191.
+    assert bytes([114, 114, 114, 191, 0, 114, 114, 114, 255]) in raw
+
+    # Direct check on Pillow I;16L and signed 32-bit I (including clamping and transparency).
+    im_i16l = Image.frombytes("I;16L", (2, 2), struct.pack("<4H", 0x1020, 0x4080, 0x84FF, 0xF610))
+    assert create_module._average_pil_grey16_rgba(im_i16l, 4) == (114, 114, 114, 255)
+    im_i = Image.frombytes("I", (2, 2), struct.pack("=4i", -50, 0x4080, 0x84FF, 0x20000))
+    im_i.info["transparency"] = 0x4080
+    assert create_module._average_pil_grey16_rgba(im_i, 4) == (112, 112, 112, 191)
+
+
+def test_textured_material_from_bytes_round_trips(tmp_path):
+    png = _make_test_png(size=4, rgb=(180, 70, 50))
+    jpg = _JPEG_FIXTURE
+    tif = bytes.fromhex(
+        "49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000"
+        "03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300"
+        "000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800"
+        "08003c8cd23c8cd23c8cd23c8cd2"
+    )
+
+    builder = create()
+    brick = builder.add_texture_material_bytes("Brick", png, applied_width=24.0, applied_height=12.0)
+    tile = builder.add_texture_material_bytes("Tile", jpg)
+    scan = builder.add_texture_material_bytes("Scan", tif)
+    named = builder.add_texture_material_bytes("Custom", png, filename="custom/albedo.png")
+    assert builder.add_texture_material_bytes("Brick", png) == brick
+    for idx, handle in enumerate((brick, tile, scan, named)):
+        x0 = idx * 30.0
+        builder.add_face([(x0, 0.0, 0.0), (x0 + 10.0, 0.0, 0.0), (x0 + 10.0, 10.0, 0.0)], material=handle)
+
+    out = tmp_path / "tex_bytes.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    by_name = {m.name: m for m in model.materials}
+    assert by_name["Brick"].texture is not None
+    assert by_name["Brick"].texture.data == png
+    assert by_name["Brick"].texture.filename == "Brick.png"
+    assert by_name["Brick"].texture.width == 24.0
+    assert by_name["Brick"].texture.height == 12.0
+    assert by_name["Tile"].texture.filename == "Tile.jpg"
+    assert by_name["Tile"].texture.data == jpg
+    assert by_name["Scan"].texture.filename == "Scan.tif"
+    assert by_name["Scan"].texture.data == tif
+    assert by_name["Custom"].texture.filename == "custom/albedo.png"
+
+
+def test_textured_material_from_bytes_rejects_empty_and_unknown_bytes():
+    builder = create()
+    with pytest.raises(SkpWriteError, match="empty texture image bytes"):
+        builder.add_texture_material_bytes("Empty", b"")
+    with pytest.raises(SkpWriteError):
+        builder.add_texture_material_bytes("Gif", b"GIF89a")
+
+    builder_after_face = create()
+    builder_after_face.add_face(SQUARE)
+    with pytest.raises(SkpWriteError, match="add_texture_material_bytes must be called before any add_face"):
+        builder_after_face.add_texture_material_bytes("Late", _make_test_png())
+
+
+def test_dimension_text_override_round_trips(tmp_path):
+    builder = create()
+    with builder.add_component_definition("Framed") as defn:
+        defn.add_face(SQUARE)
+        defn.add_dimension((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, -5.0, 0.0), text="Stud A")
+    builder.add_instance(defn)
+    builder.add_face(SQUARE)
+    builder.add_dimension((0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, -5.0, 0.0), text="Wall A")
+    builder.add_dimension((0.0, 0.0, 0.0), (0.0, 10.0, 0.0), (-5.0, 0.0, 0.0))
+
+    out = tmp_path / "dim_text.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    assert [d.text for d in model.root.dimensions] == ["Wall A", ""]
+    framed = next(d for d in model.definitions.values() if d.name == "Framed")
+    assert [d.text for d in framed.dimensions] == ["Stud A"]
+
+
+def test_polyline_layer_round_trips_and_rejects_foreign_handle(tmp_path):
+    builder = create()
+    walls = builder.add_layer("Walls")
+    with builder.add_component_definition("SubPoly") as sub:
+        sub.add_polyline([(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (5.0, 5.0, 0.0)], layer=walls)
+    builder.add_instance(sub)
+    builder.add_polyline([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)], layer=walls)
+    builder.add_polyline([(0.0, 20.0, 0.0), (10.0, 20.0, 0.0)])
+
+    with pytest.raises(SkpWriteError):
+        builder.add_polyline([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)], layer=42)
+
+    out = tmp_path / "poly_layer.skp"
+    builder.save(str(out))
+    model = SkpFile.open(str(out)).parse()
+    assert len(model.root.edges) == 3
+    tagged = sum(1 for e in model.root.edges.values() if e.layer == walls)
+    untagged = sum(1 for e in model.root.edges.values() if e.layer is None)
+    assert tagged == 2
+    assert untagged == 1
+    sub_def = next(d for d in model.definitions.values() if d.name == "SubPoly")
+    assert len(sub_def.edges) == 2
+    assert all(e.layer == walls for e in sub_def.edges.values())
+
+
+def test_section_plane_options_and_component_definition_round_trip(tmp_path):
+    builder = create()
+    cuts = builder.add_layer("Cuts")
+    with builder.add_component_definition("Room") as room:
+        room.add_face(SQUARE)
+        room.add_section_plane((0.0, 0.0, 3.0), (0.0, 0.0, -1.0), layer=cuts, hidden=True, locked=True)
+    builder.add_instance(room)
+    builder.add_face(SQUARE)
+    builder.add_section_plane((0.0, 0.0, 5.0), (0.0, 0.0, 1.0), layer=cuts, hidden=True, locked=True)
+    builder.add_section_plane((0.0, 5.0, 0.0), (0.0, 1.0, 0.0))
+
+    with pytest.raises(SkpWriteError):
+        builder.add_section_plane((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), layer=42)
+
+    raw = builder.to_bytes()
+    _, root, _layers, _materials = legacy._walk(raw)
+    root_sps = [v for (_s, n, v) in root if n == "CSectionPlane"]
+    assert root_sps[0]["db"]["hidden"] == 1
+    assert root_sps[1]["db"]["hidden"] == 0
+
+    out = tmp_path / "section_opts.skp"
+    out.write_bytes(raw)
+    model = SkpFile.open(str(out)).parse()
+    assert len(model.root.section_planes) == 2
+    assert model.root.section_planes[0].layer == "Cuts"
+    assert model.root.section_planes[0].hidden is True
+    assert model.root.section_planes[1].hidden is False
+    assert model.root.section_planes[1].layer == ""
+    room_def = next(d for d in model.definitions.values() if d.name == "Room")
+    assert len(room_def.section_planes) == 1
+    assert room_def.section_planes[0].layer == "Cuts"
+    assert room_def.section_planes[0].hidden is True
+

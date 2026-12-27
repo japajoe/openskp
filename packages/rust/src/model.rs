@@ -280,6 +280,82 @@ pub fn stringify_attr_dictionaries(src: &ParsedAttrDictionaries) -> StringDictio
         .collect()
 }
 
+/// A custom attribute value covering all 13 classic `CAttributeNamed` value types:
+/// `0x00` `Null`, `0x02` `Byte`, `0x03` `Short`, `0x04` `Int32`, `0x05` `Float`,
+/// `0x06` `Double`, `0x07` `Bool`, `0x08` `Color`, `0x09` `Timestamp`, `0x0A` `String`,
+/// `0x0B` `Array`, `0x0C` `Length`, `0x11` `Point3d`, `0x12` `Vector3d`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttributeValue {
+    /// Null / Empty (`0x00`).
+    Null,
+    /// Unsigned 8-bit byte (`0x02`).
+    Byte(u8),
+    /// Signed 16-bit integer (`0x03`).
+    Short(i16),
+    /// Signed 32-bit integer (`0x04`).
+    Int32(i32),
+    /// IEEE 754 32-bit float (`0x05`).
+    Float(f32),
+    /// IEEE 754 64-bit double (`0x06`).
+    Double(f64),
+    /// Boolean (`0x07`).
+    Bool(bool),
+    /// RGBA colour (`0x08`).
+    Color(Color4),
+    /// Unsigned 32-bit Unix timestamp in seconds (`0x09`).
+    Timestamp(u32),
+    /// UTF-16 string (`0x0A`).
+    String(String),
+    /// Nested array of typed attribute values (`0x0B`).
+    Array(Vec<AttributeValue>),
+    /// SketchUp `Length` in inches (`0x0C`).
+    Length(f64),
+    /// SketchUp `Geom::Point3d` (`0x11`).
+    Point3d(Vec3),
+    /// SketchUp `Geom::Vector3d` (`0x12`).
+    Vector3d(Vec3),
+}
+
+impl From<&str> for AttributeValue {
+    fn from(v: &str) -> Self {
+        AttributeValue::String(v.to_owned())
+    }
+}
+
+impl From<String> for AttributeValue {
+    fn from(v: String) -> Self {
+        AttributeValue::String(v)
+    }
+}
+
+impl From<i32> for AttributeValue {
+    fn from(v: i32) -> Self {
+        AttributeValue::Int32(v)
+    }
+}
+
+impl From<f64> for AttributeValue {
+    fn from(v: f64) -> Self {
+        AttributeValue::Double(v)
+    }
+}
+
+impl From<bool> for AttributeValue {
+    fn from(v: bool) -> Self {
+        AttributeValue::Bool(v)
+    }
+}
+
+/// One ordered `CAttributeNamed` dictionary preserving exact classic value types and entry order.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct OrderedAttributeDict {
+    pub name: String,
+    pub entries: Vec<(String, AttributeValue)>,
+}
+
+/// Ordered list of [`OrderedAttributeDict`]s on an entity or model.
+pub type OrderedAttributeDictList = Vec<OrderedAttributeDict>;
+
 // ── geometry ─────────────────────────────────────────────────────────────
 
 /// 3D point in raw SketchUp space (Z-up, inches).
@@ -292,7 +368,7 @@ pub struct Vertex {
 }
 
 /// Straight line segment connecting two vertices.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Edge {
     pub id: EntityId,
     pub v1_id: EntityId,
@@ -303,6 +379,10 @@ pub struct Edge {
     pub smooth: bool,
     /// Hidden edge flag (explicit "Hide" bit on this edge).
     pub hidden: bool,
+    /// Whether the edge casts shadows (`D307` bit `0x02` in 2021+ files,
+    /// `CDrawBase` byte 3 in SketchUp 4–2020 classic files; `true` when absent
+    /// or in files older than SketchUp 4).
+    pub casts_shadows: bool,
     /// SketchUp's own `Edge#curve` grouping: the id of the Curve this edge
     /// belongs to, or `None`. Edges sharing a curve_id were drawn as one
     /// continuous multi-segment line or arc; if the curve is an arc,
@@ -319,6 +399,24 @@ pub struct Edge {
     /// SketchUp's persistent entity id (`0` when the file predates SketchUp
     /// 2017 persistent ids). Matches entries in [`Page::hidden_entity_ids`].
     pub persistent_id: u64,
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            v1_id: 0,
+            v2_id: 0,
+            soft: false,
+            smooth: false,
+            hidden: false,
+            casts_shadows: true,
+            curve_id: None,
+            layer: String::new(),
+            layer_id: None,
+            persistent_id: 0,
+        }
+    }
 }
 
 /// The analytic arc behind a curve: SketchUp's own ArcCurve.
@@ -389,6 +487,11 @@ pub struct Face {
     /// run in the projection plane's frame, not the face frame.
     pub uv_projected: bool,
     pub uv_projected_back: bool,
+    /// Direction the front texture is projected along, or `None` when it is
+    /// not projected or the stored vector has no length.
+    pub uv_projection: Option<Vec3>,
+    /// The same for the back side.
+    pub uv_projection_back: Option<Vec3>,
     /// SketchUp's "Hide" on this face (not a layer visibility toggle).
     pub hidden: bool,
     /// Name of the face's layer. `""` for faces on the default layer, which
@@ -401,6 +504,10 @@ pub struct Face {
     /// SketchUp's persistent entity id (`0` when the file predates SketchUp
     /// 2017 persistent ids). Matches entries in [`Page::hidden_entity_ids`].
     pub persistent_id: u64,
+    /// Named attribute dictionaries attached directly to this face.
+    pub attribute_dictionaries: ParsedAttrDictionaries,
+    /// Ordered typed attribute dictionaries preserving all 13 classic value types.
+    pub typed_attribute_dictionaries: OrderedAttributeDictList,
 }
 
 // ── layers, materials, styles ───────────────────────────────────────────
@@ -416,6 +523,15 @@ pub struct Layer {
     pub line_style: String,
     /// Named `CAttributeNamed` dictionaries on this `CLayer` (legacy only).
     pub attribute_dictionaries: StringDictionaries,
+    /// Typed parsed attribute dictionaries on this `CLayer`.
+    pub parsed_dictionaries: ParsedAttrDictionaries,
+    /// Ordered typed attribute dictionaries preserving all 13 classic value types.
+    pub typed_attribute_dictionaries: OrderedAttributeDictList,
+    /// The layer (tag) id that [`Face::layer_id`], [`Edge::layer_id`] and
+    /// the other entities' layer ids name, or `None` when no id resolves to
+    /// this layer (Python's `Layer.id`). When several ids name the same
+    /// layer, the first one; [`SkpModel::layers_by_id`] has them all.
+    pub id: Option<EntityId>,
 }
 
 impl Default for Layer {
@@ -426,6 +542,9 @@ impl Default for Layer {
             hidden: false,
             line_style: String::new(),
             attribute_dictionaries: BTreeMap::new(),
+            parsed_dictionaries: BTreeMap::new(),
+            typed_attribute_dictionaries: Vec::new(),
+            id: None,
         }
     }
 }
@@ -474,6 +593,8 @@ pub struct Material {
     pub texture: Option<Texture>,
     pub colorized: bool,
     pub colorize_type: i32,
+    pub attribute_dictionaries: ParsedAttrDictionaries,
+    pub typed_attribute_dictionaries: OrderedAttributeDictList,
 }
 
 impl Default for Material {
@@ -486,6 +607,8 @@ impl Default for Material {
             texture: None,
             colorized: false,
             colorize_type: 0,
+            attribute_dictionaries: BTreeMap::new(),
+            typed_attribute_dictionaries: Vec::new(),
         }
     }
 }
@@ -528,6 +651,7 @@ pub struct Style {
     pub items: BTreeMap<i32, StyleItem>,
     pub watermarks: Vec<StyleWatermark>,
     /// Folder of this style in the SKP ZIP ("styles/<folder>/style.xml").
+    /// Empty for a classic (SketchUp 2020 and older) file, which has no folders.
     pub folder: String,
     /// The model's current style.
     pub active: bool,
@@ -562,15 +686,39 @@ pub struct Instance {
     pub hidden: bool,
     /// The placement's own persistent entity id (VFF and 2017+ classic).
     pub id: Option<EntityId>,
+    /// True when this placement was read from a classic `CGroup` record.
+    pub is_group: bool,
+    /// Ordered typed attribute dictionaries preserving all 13 classic value types.
+    pub typed_attribute_dictionaries: OrderedAttributeDictList,
+}
+
+impl Instance {
+    /// [`Instance::matrix`] as a column-major 4x4 matrix with the scale term
+    /// folded in (Python's `Instance.matrix4x4`); see
+    /// [`instance_matrix_to_4x4`](crate::transforms::instance_matrix_to_4x4).
+    pub fn matrix4x4(&self) -> Option<[f64; 16]> {
+        crate::transforms::instance_matrix_to_4x4(&self.matrix)
+    }
 }
 
 /// Section plane entity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SectionPlane {
+    /// `[a, b, c, d]` of the plane `a*x + b*y + c*z + d = 0`, in the owner's
+    /// local inches.
     pub plane: [f64; 4],
     pub name: String,
+    /// The plane's short symbol, shown on its tag.
     pub label: String,
+    pub layer: String,
+    /// Whether the plane itself is hidden. A hidden plane can still be the
+    /// active cut.
     pub hidden: bool,
+    /// The plane's persistent entity id, or `None` when the reader found
+    /// none. [`Definition::active_section_plane_id`] and
+    /// [`Page::active_section_plane_id`] refer to planes by this id, and
+    /// [`Page::hidden_entity_ids`] lists it when a scene hides the plane.
+    pub id: Option<EntityId>,
 }
 
 impl Default for SectionPlane {
@@ -579,7 +727,9 @@ impl Default for SectionPlane {
             plane: [0.0, 0.0, 1.0, 0.0],
             name: String::new(),
             label: String::new(),
+            layer: String::new(),
             hidden: false,
+            id: None,
         }
     }
 }
@@ -591,15 +741,30 @@ pub struct TextEntity {
     pub hidden: bool,
     /// Explicit tag name, or empty for the default tag.
     pub layer: String,
-    /// Anchor and label positions in owner-local inches; `None` when
-    /// unresolved.
+    /// Anchor position in owner-local inches; `None` when unresolved. For a
+    /// label attached to a vertex it is that vertex's position, taken out
+    /// through the instances the label reaches it through.
     pub point: Option<Vec3>,
+    /// Same stored 3-vector as [`Self::leader`] in inches, or `None` when
+    /// unresolved; kept for compatibility (earlier OpenSKP writers stored
+    /// `point + leader` here).
     pub label_point: Option<Vec3>,
+    /// The leader as SketchUp stores it (the same stored value as
+    /// [`Self::label_point`]), in inches, or `None` when unresolved. With a
+    /// pushpin leader (`leader_type == 2`) it is the vector from [`Self::point`]
+    /// to the label, in owner-local space. With a view-based leader
+    /// (`leader_type == 1`) it is in the saved camera's frame, `x` to the right
+    /// and `y` up on screen (`z` zero): the label is at
+    /// `point + x * right + y * up` independent of zoom or projection.
+    pub leader: Option<Vec3>,
     /// Normalized screen fractions (used when `leader_type` is zero).
     pub screen_position: Option<[f64; 2]>,
     pub leader_type: i32,
     pub arrow_type: i32,
     pub display_leader: bool,
+    /// ID of the material painted on the label ([`Material::id`]), which colors
+    /// its text and leader; `None` when it has SketchUp's default color.
+    pub material_id: Option<EntityId>,
 }
 
 impl Default for TextEntity {
@@ -610,10 +775,12 @@ impl Default for TextEntity {
             layer: String::new(),
             point: None,
             label_point: None,
+            leader: None,
             screen_position: None,
             leader_type: 2,
             arrow_type: 3,
             display_leader: true,
+            material_id: None,
         }
     }
 }
@@ -645,8 +812,14 @@ pub struct Dimension {
     /// Explicit offset for legacy or VFF dimensions constrained to a plane
     /// axis. Preserves the side of the line independently of endpoint order.
     pub offset_vector: Option<Vec3>,
+    /// What the dimension line is constrained to: `0` nothing (it runs along
+    /// `b - a`), `1` the plane's X axis, `2` the plane's Y axis.
+    pub axis: u32,
     /// Explicit tag name, or empty for the default tag.
     pub layer: String,
+    /// ID of the material painted on the dimension ([`Material::id`]), which
+    /// colors its text and lines; `None` when it has SketchUp's default color.
+    pub material_id: Option<EntityId>,
 }
 
 /// The offset vector of a dimension constrained to a plane axis (`axis` 1 or
@@ -745,6 +918,12 @@ pub struct Page {
     /// Which properties the scene saves ("Properties to save" in SketchUp's
     /// Scenes panel), as the u32 the file stores, or `None` when unknown.
     pub capture_flags: Option<u32>,
+    /// The [`SectionPlane::id`] of the plane this scene makes the active cut,
+    /// or `None` when it makes none (or the reader found none: 2021+ files
+    /// store it as tag 7151 of the scene's 7148 record; classic files are not
+    /// read yet). It only applies when the scene saves its section planes
+    /// ([`Page::use_section_planes`]).
+    pub active_section_plane_id: Option<EntityId>,
 }
 
 impl Default for Page {
@@ -761,6 +940,7 @@ impl Default for Page {
             hidden_entity_ids: Vec::new(),
             selected: false,
             capture_flags: None,
+            active_section_plane_id: None,
         }
     }
 }
@@ -820,7 +1000,7 @@ impl Page {
     }
 }
 
-/// A view camera (VFF `34BC` record).
+/// A view camera (VFF `34BC` record or classic document-prefix `CCamera`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewCamera {
     pub eye: Vec3,
@@ -861,13 +1041,24 @@ pub struct Definition {
     pub id: EntityId,
     pub guid: String,
     pub name: String,
+    /// The component's description, as typed in SketchUp's Entity Info or
+    /// Component Attributes; `""` when it has none.
+    pub description: String,
     pub vertices: BTreeMap<EntityId, Vertex>,
     pub edges: BTreeMap<EntityId, Edge>,
     pub faces: BTreeMap<EntityId, Face>,
     pub instances: Vec<Instance>,
     pub section_planes: Vec<SectionPlane>,
+    /// The [`SectionPlane::id`] of the plane that cuts these entities (2021+
+    /// tag 1394 next to the 1393 plane pool), or `None`. Classic files are not
+    /// read yet.
+    pub active_section_plane_id: Option<EntityId>,
     pub texts: Vec<TextEntity>,
     pub dimensions: Vec<Dimension>,
+    /// How many linear dimensions here have an end point that could not be
+    /// found. 2021+ files leave them out of `dimensions`; classic files keep
+    /// them there with `a` or `b` unset.
+    pub unresolved_dimension_count: usize,
     pub construction_lines: Vec<ConstructionLine>,
     pub construction_points: Vec<ConstructionPoint>,
     pub always_faces_camera: bool,
@@ -885,6 +1076,8 @@ pub struct Definition {
     pub is_group: bool,
     /// Native definition attributes from VFF files, preserving booleans, nil and arrays.
     pub parsed_dictionaries: ParsedAttrDictionaries,
+    /// Ordered typed attribute dictionaries preserving all 13 classic value types.
+    pub typed_attribute_dictionaries: OrderedAttributeDictList,
 }
 
 impl Definition {
@@ -1009,6 +1202,10 @@ pub fn loose_edge_runs(definition: &Definition) -> Vec<LooseEdgeRun> {
 /// Top-level model: definitions, layers, materials, styles and scenes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkpModel {
+    /// The model's name (Model Info > File), or `""`.
+    pub name: String,
+    /// The model's description (Model Info > File), or `""`.
+    pub description: String,
     /// SketchUp version string (e.g. "{25.0.575}").
     pub version: String,
     /// Unit-system string from meta/meta.dat (VFF only).
@@ -1019,7 +1216,10 @@ pub struct SkpModel {
     pub layers: Vec<Layer>,
     /// Saved scenes.
     pub pages: Vec<Page>,
-    /// The view the model was saved with (VFF only).
+    /// The view the model was saved with (VFF `FA01` > `34BC`; in a classic
+    /// pre-2021 file, the document prefix's `CCamera`). SketchUp reopens the
+    /// file at this view whichever scene is selected, even when the scene was
+    /// not updated.
     pub camera: Option<ViewCamera>,
     /// How many top-level entities of a classic (pre-2021) file the reader
     /// couldn't read. It keeps what it read before the first root record it
@@ -1032,6 +1232,7 @@ pub struct SkpModel {
     /// view). Both VFF and legacy also expose owner-local geometry and drawing
     /// properties through `root().dimensions` and [`Definition::dimensions`].
     pub dimensions: Vec<Dimension>,
+    /// In the order the file stores them.
     pub materials: Vec<Material>,
     pub styles: Vec<Style>,
     /// The colour SketchUp shows on the front side of a face with no paint on
@@ -1050,13 +1251,18 @@ pub struct SkpModel {
     pub color_by_tag: bool,
     /// Dictionaries attached to the model itself (VFF and classic), values typed.
     pub attribute_dictionaries: ParsedAttrDictionaries,
+    /// Ordered typed attribute dictionaries on the model preserving all 13 classic value types.
+    pub typed_attribute_dictionaries: OrderedAttributeDictList,
     pub(crate) root: Definition,
     pub(crate) material_indices: HashMap<EntityId, usize>,
+    pub(crate) layer_names: BTreeMap<EntityId, String>,
 }
 
 impl Default for SkpModel {
     fn default() -> Self {
         Self {
+            name: String::new(),
+            description: String::new(),
             version: "unknown".into(),
             units: None,
             definitions: BTreeMap::new(),
@@ -1071,6 +1277,7 @@ impl Default for SkpModel {
             face_back_color: None,
             color_by_tag: false,
             attribute_dictionaries: BTreeMap::new(),
+            typed_attribute_dictionaries: Vec::new(),
             root: Definition {
                 id: 0,
                 guid: "ROOT".into(),
@@ -1078,6 +1285,7 @@ impl Default for SkpModel {
                 ..Default::default()
             },
             material_indices: HashMap::new(),
+            layer_names: BTreeMap::new(),
         }
     }
 }
@@ -1090,6 +1298,17 @@ impl SkpModel {
 
     pub fn root_mut(&mut self) -> &mut Definition {
         &mut self.root
+    }
+
+    /// [`Definition::unresolved_dimension_count`] summed over the root and
+    /// every definition.
+    pub fn unresolved_dimension_count(&self) -> usize {
+        self.root.unresolved_dimension_count
+            + self
+                .definitions
+                .values()
+                .map(|d| d.unresolved_dimension_count)
+                .sum::<usize>()
     }
 
     /// Looks up a material by any TLV entity id that names it.
@@ -1114,5 +1333,27 @@ impl SkpModel {
             .iter()
             .map(|(&id, &i)| (id, &self.materials[i]))
             .collect()
+    }
+
+    /// Every layer (tag) keyed by each id that names it, the ids that
+    /// [`Face::layer_id`], [`Edge::layer_id`] and the other entities' layer
+    /// ids hold (Python's `SkpModel.layers_by_id`). Several ids may name one
+    /// layer.
+    pub fn layers_by_id(&self) -> BTreeMap<EntityId, &Layer> {
+        self.layer_names
+            .iter()
+            .filter_map(|(&id, name)| {
+                self.layers
+                    .iter()
+                    .find(|l| &l.name == name)
+                    .map(|l| (id, l))
+            })
+            .collect()
+    }
+
+    /// The layer (tag) a layer id names, or `None` when it names none.
+    pub fn layer_by_id(&self, id: EntityId) -> Option<&Layer> {
+        let name = self.layer_names.get(&id)?;
+        self.layers.iter().find(|l| &l.name == name)
     }
 }

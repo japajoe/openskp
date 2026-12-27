@@ -7,14 +7,19 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use super::blank_doc;
+use super::blank_document::{pack_camera_body, BlankDocument, CameraBodyParams};
+#[cfg(test)]
+use super::blank_document::{pack_skfont_body, DEFAULT_FONT_NAME, DEFAULT_FONT_POINT_SIZE};
 use super::geometry::{
-    cross3, normalize3, plane_from_polygon, plane_tolerance, uv_matrix_for_face,
+    cross3, normalize3, plane_from_polygon, plane_tolerance, uv_matrix_for_face, wound_opposite,
 };
 use super::{
-    AttributeDict, AttributeValue, Color4, DimensionOptions, GuideOptions, Matrix3x3, Point3,
-    SkpWriteError, TextOptions, UvPoint,
+    AttributeValue, Color4, DimensionOptions, GuideOptions, Matrix3x3, OrderedAttributeDict,
+    OrderedAttributeDictList, Point3, SectionPlaneOptions, SkpWriteError, TextOptions, UvPoint,
 };
+use crate::glb_textures::decode_png_rgba;
 
 // ---------------------------------------------------------------------------------------------
 // Class schema versions (ground truth from real SketchUp files unless noted).
@@ -41,44 +46,49 @@ const SK_FONT_SCHEMA: u16 = 1;
 const TEXT_SCHEMA: u16 = 9;
 const CONSTRUCTION_LINE_SCHEMA: u16 = 1;
 const CONSTRUCTION_POINT_SCHEMA: u16 = 0;
+const VIEW_PAGE_SCHEMA: u16 = 13;
+const PAGE_CAPTURE_ALL: u32 = 0x7F;
+
+/// 64x32 plain light-grey RGB PNG matching Python's `create._scene_thumbnail_png()`.
+/// SketchUp re-renders scene thumbnails itself; it only needs a valid PNG here.
+const SCENE_THUMBNAIL_PNG: [u8; 120] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x2D, 0xFF, 0xE9,
+    0xD3, 0x00, 0x00, 0x00, 0x3F, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0xED, 0xCF, 0x31, 0x0D, 0x00,
+    0x30, 0x0C, 0xC0, 0xB0, 0xF2, 0x47, 0x36, 0x58, 0x05, 0xB1, 0xC3, 0xAA, 0x14, 0x23, 0x48, 0xE6,
+    0x1D, 0x37, 0x3A, 0xE0, 0x57, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03,
+    0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03,
+    0x5A, 0x03, 0xDA, 0x02, 0x59, 0x77, 0xC1, 0x0F, 0xFB, 0x62, 0x1F, 0x32, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+const SCENE_AXES_HEADER: [u8; 15] = [0x01, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x01, 0, 0, 0, 0, 0];
+const SCENE_AXES_DOUBLES: [f64; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+const SCENE_TAIL_FLAGS: [u8; 5] = [0x00, 0x00, 0x01, 0x01, 0x01];
 
 /// The start/end distance parameter of a construction line unbounded on that side - real
 /// SketchUp's own sentinel (`ConstructionLine#start`/`#end` return nil for it).
 const CLINE_INFINITE: f64 = 1e30;
 
+const ATTR_TYPE_NULL: u8 = 0x00;
+const ATTR_TYPE_BYTE: u8 = 0x02;
+const ATTR_TYPE_SHORT: u8 = 0x03;
 const ATTR_TYPE_INT32: u8 = 0x04;
+const ATTR_TYPE_FLOAT: u8 = 0x05;
 const ATTR_TYPE_DOUBLE: u8 = 0x06;
 const ATTR_TYPE_BOOL: u8 = 0x07;
+const ATTR_TYPE_COLOR: u8 = 0x08;
+const ATTR_TYPE_TIME: u8 = 0x09;
 const ATTR_TYPE_STRING: u8 = 0x0A;
+const ATTR_TYPE_ARRAY: u8 = 0x0B;
 const ATTR_TYPE_LENGTH: u8 = 0x0C;
+const ATTR_TYPE_POINT3D: u8 = 0x11;
+const ATTR_TYPE_VECTOR3D: u8 = 0x12;
 
 /// A definition record's 22-byte "base block" (after its preamble, before the embedded layer
 /// list): all zero except offsets 3-4, the same 1,1 padding convention drawbase uses.
 const DEFINITION_BASE_BLOCK: [u8; 22] = [
     0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// The 176 bytes (after CCamera's 2-byte class-ref tag) real SketchUp writes for a definition's
-/// default thumbnail camera - copied verbatim, not decoded.
-const CAMERA_TEMPLATE: [u8; 176] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, //
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, //
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 62, 64, 0, 0, 0, 0, 0, 0, 240, //
-    63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0, 0, 0, 0, 0, 0, 0, 1, 0, 255, 254, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
-    0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// CSkFont payload harvested from a real SketchUp 2017 file (see
-/// docs/dimension-record-notes.md): null attrs + pid mask 0, "Tahoma", flags, f64 height.
-const DIM_FONT_PAYLOAD: [u8; 34] = [
-    0x00, 0x00, 0x00, // preamble: null attrs + pid mask 0
-    0xff, 0xfe, 0xff, 0x06, b'T', 0, b'a', 0, b'h', 0, b'o', 0, b'm', 0, b'a', 0, // "Tahoma"
-    0x00, 0x00, //
-    0x08, 0x00, 0x00, 0x00, //
-    0x00, //
-    0xec, 0xf5, 0x7a, 0xbd, 0x5e, 0xaf, 0x23, 0x40, // height f64
 ];
 
 /// A face with no explicit texture positioning stores no CFaceTextureCoords at all, so this is
@@ -131,6 +141,13 @@ pub(super) fn write_u32_at(buf: &mut [u8], pos: usize, v: u32) {
 /// can be an ordinary slot number. Returns how many bytes the field grew by (0 or 4).
 pub(super) fn shift_ref(buf: &mut Vec<u8>, pos: usize, shift: i32) -> usize {
     let raw = read_u16_at(buf, pos);
+    if raw == 0x7FFF && pos + 6 <= buf.len() {
+        let raw32 = u32::from_le_bytes([buf[pos + 2], buf[pos + 3], buf[pos + 4], buf[pos + 5]]);
+        let tag32 = raw32 & 0x8000_0000;
+        let new_slot32 = ((raw32 & 0x7FFF_FFFF) as i32 + shift) as u32;
+        write_u32_at(buf, pos + 2, tag32 | new_slot32);
+        return 0;
+    }
     let tag_bit = raw & 0x8000;
     let new_slot = i32::from(raw & 0x7FFF) + shift;
     if new_slot < 0x7FFF {
@@ -148,16 +165,43 @@ pub(super) fn shift_ref(buf: &mut Vec<u8>, pos: usize, shift: i32) -> usize {
     4
 }
 
-/// CDib's image format tag from the file's own magic bytes: 4 for PNG, 1 for JPEG.
+pub(super) fn backref_bytes(slot: i32) -> Vec<u8> {
+    if slot < 0x7FFF {
+        (slot as u16).to_le_bytes().to_vec()
+    } else {
+        let mut out = Vec::with_capacity(6);
+        out.put_u16(0x7FFF);
+        out.put_u32(slot as u32);
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct StoredScene {
+    pub name: String,
+    pub eye: Point3,
+    pub target: Point3,
+    pub up: Point3,
+    pub perspective: bool,
+    pub fov: f64,
+    pub ortho_height: f64,
+    pub hidden_layers: Vec<i32>,
+}
+
+/// CDib's image format tag from the file's own magic bytes: 4 for PNG, 1 for JPEG, 3 for TIFF.
 pub(super) fn detect_image_subtype(image_bytes: &[u8]) -> Result<u32, SkpWriteError> {
     const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
     if image_bytes.starts_with(&PNG_SIG) {
         Ok(4)
     } else if image_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Ok(1)
+    } else if image_bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || image_bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        Ok(3)
     } else {
         Err(SkpWriteError::new(
-            "unrecognized image format - only PNG and JPEG textures are supported for now \
+            "unrecognized image format - only PNG, JPEG, and TIFF textures are supported \
              (detected from the file's own magic bytes, not its extension)",
         ))
     }
@@ -276,8 +320,8 @@ pub(super) fn archive_uuid(value: &str, ids: &mut IdSource) -> Result<[u8; 16], 
 // Shared write-side state and parameter bundles.
 // ---------------------------------------------------------------------------------------------
 
-/// A named attribute dictionary, in write order.
-pub(super) type AttributeDictList = Vec<(String, AttributeDict)>;
+/// Ordered list of named attribute dictionaries, in write order.
+pub(super) type AttributeDictList = OrderedAttributeDictList;
 
 /// Exact-coordinate key for vertex sharing. `-0.0` and `0.0` are one key, matching the C++
 /// `std::map<Point3, int>` (which compares with `<`).
@@ -309,7 +353,7 @@ pub(super) struct ArcCurveParams {
     pub xaxis: Point3,
     pub start_angle: f64,
     pub end_angle: f64,
-    pub radius: f64,
+    pub yaxis: Point3,
     pub num_segments: u32,
 }
 
@@ -338,7 +382,7 @@ pub(super) struct FaceSpec<'a> {
     pub edges: EdgeFlags,
     pub front_uv: Option<&'a [UvPoint]>,
     pub back_uv: Option<&'a [UvPoint]>,
-    pub attribute_dicts: &'a [(String, AttributeDict)],
+    pub attribute_dicts: &'a [OrderedAttributeDict],
     pub curve: Option<&'a ArcCurveParams>,
     pub holes: &'a [Vec<Point3>],
 }
@@ -360,7 +404,7 @@ pub(super) struct Placement<'a> {
     pub matrix3x3: Option<Matrix3x3>,
     pub material: i32,
     pub layer: i32,
-    pub attribute_dicts: &'a [(String, AttributeDict)],
+    pub attribute_dicts: &'a [OrderedAttributeDict],
     pub hidden: bool,
 }
 
@@ -373,18 +417,44 @@ pub(super) struct ArchiveWriter {
     pub next_slot: i32,
     pub class_slot: HashMap<&'static str, i32>,
     pub next_pid: u64,
+    attr_container_slot: i32,
+    attribute_named_slot: i32,
+    ccamera_slot: i32,
+    dim_font_payload: Vec<u8>,
     pub buf: Vec<u8>,
-    /// One CSkFont per file: serialized inline at the first dimension/text's font field (exactly
-    /// as SketchUp writes it) and back-referenced afterwards.
-    dim_font_slot: Option<i32>,
+    /// One CSkFont per file: serialized inline at the first dimension/text's font field and
+    /// back-referenced afterwards (shared from `definition_writer` into `geometry_writer`).
+    pub(super) dim_font_slot: Option<i32>,
 }
 
 impl ArchiveWriter {
+    #[cfg(test)]
     pub fn new(next_slot: i32, class_slot: HashMap<&'static str, i32>, next_pid: u64) -> Self {
+        let doc = blank_doc();
+        Self::with_doc(
+            next_slot,
+            class_slot,
+            next_pid,
+            doc,
+            pack_skfont_body(DEFAULT_FONT_NAME, DEFAULT_FONT_POINT_SIZE, 0, false, 1.0),
+        )
+    }
+
+    pub fn with_doc(
+        next_slot: i32,
+        class_slot: HashMap<&'static str, i32>,
+        next_pid: u64,
+        doc: &BlankDocument,
+        dim_font_payload: Vec<u8>,
+    ) -> Self {
         ArchiveWriter {
             next_slot,
             class_slot,
             next_pid,
+            attr_container_slot: doc.attr_container_slot,
+            attribute_named_slot: doc.attribute_named_slot,
+            ccamera_slot: doc.ccamera_slot,
+            dim_font_payload,
             buf: Vec::new(),
             dim_font_slot: None,
         }
@@ -424,9 +494,14 @@ impl ArchiveWriter {
         self.alloc()
     }
 
-    /// A short class-ref to a class the scaffold prefix already declares.
+    /// A class-ref to a class the scaffold prefix already declares.
     fn scaffold_class_ref(&mut self, slot: i32) {
-        self.buf.put_u16(0x8000 | slot as u16);
+        if slot < 0x7FFF {
+            self.buf.put_u16(0x8000 | slot as u16);
+        } else {
+            self.buf.put_u16(0x7FFF);
+            self.buf.put_u32(0x8000_0000 | slot as u32);
+        }
         self.alloc(); // a class-ref always allocates an object slot, even a bookkeeping-only one
     }
 
@@ -461,7 +536,7 @@ impl ArchiveWriter {
         if real_attrs {
             // Ground truth: CComponentDefinition and CComponentInstance reference a real (but
             // childless) CAttributeContainer here instead of the null every other entity uses.
-            self.scaffold_class_ref(blank_doc().attr_container_slot);
+            self.scaffold_class_ref(self.attr_container_slot);
             self.buf.put_zeros(3);
             self.buf.put_u16(0); // empty children-list terminator
         } else {
@@ -477,13 +552,13 @@ impl ArchiveWriter {
         &mut self,
         front_matrix: Option<Matrix3x3>,
         back_matrix: Option<Matrix3x3>,
-        attribute_dicts: &[(String, AttributeDict)],
+        attribute_dicts: &[OrderedAttributeDict],
         pid: Option<u64>,
     ) -> Result<(), SkpWriteError> {
-        self.scaffold_class_ref(blank_doc().attr_container_slot);
+        self.scaffold_class_ref(self.attr_container_slot);
         self.buf.put_zeros(3);
-        for (dict_name, entries) in attribute_dicts {
-            self.write_attribute_dict(dict_name, entries)?;
+        for dict in attribute_dicts {
+            self.write_attribute_dict(&dict.name, &dict.entries)?;
         }
         if front_matrix.is_some() || back_matrix.is_some() {
             self.write_face_texture_coords(front_matrix, back_matrix);
@@ -510,40 +585,86 @@ impl ArchiveWriter {
         self.buf.put_u32(u32::from(back.is_some())); // bflags bit 0: back positioned
     }
 
+    fn write_attribute_value(&mut self, value: &AttributeValue) -> Result<(), SkpWriteError> {
+        match value {
+            AttributeValue::Null => {
+                self.buf.push(ATTR_TYPE_NULL);
+            }
+            AttributeValue::Byte(v) => {
+                self.buf.push(ATTR_TYPE_BYTE);
+                self.buf.push(*v);
+            }
+            AttributeValue::Short(v) => {
+                self.buf.push(ATTR_TYPE_SHORT);
+                self.buf.extend_from_slice(&v.to_le_bytes());
+            }
+            AttributeValue::Int32(i) => {
+                self.buf.push(ATTR_TYPE_INT32);
+                self.buf.extend_from_slice(&i.to_le_bytes());
+            }
+            AttributeValue::Float(f) => {
+                self.buf.push(ATTR_TYPE_FLOAT);
+                self.buf.extend_from_slice(&f.to_le_bytes());
+            }
+            AttributeValue::Double(d) => {
+                self.buf.push(ATTR_TYPE_DOUBLE);
+                self.buf.put_f64(*d);
+            }
+            AttributeValue::Bool(b) => {
+                self.buf.push(ATTR_TYPE_BOOL);
+                self.buf.push(u8::from(*b));
+            }
+            AttributeValue::Color(c) => {
+                self.buf.push(ATTR_TYPE_COLOR);
+                self.buf.extend_from_slice(c);
+            }
+            AttributeValue::Timestamp(t) => {
+                self.buf.push(ATTR_TYPE_TIME);
+                self.buf.put_u32(*t);
+            }
+            AttributeValue::String(s) => {
+                self.buf.push(ATTR_TYPE_STRING);
+                self.write_str(s)?;
+            }
+            AttributeValue::Length(l) => {
+                self.buf.push(ATTR_TYPE_LENGTH);
+                self.buf.put_f64(*l);
+            }
+            AttributeValue::Point3d(p) => {
+                self.buf.push(ATTR_TYPE_POINT3D);
+                for v in p {
+                    self.buf.put_f64(*v);
+                }
+            }
+            AttributeValue::Vector3d(p) => {
+                self.buf.push(ATTR_TYPE_VECTOR3D);
+                for v in p {
+                    self.buf.put_f64(*v);
+                }
+            }
+            AttributeValue::Array(items) => {
+                self.buf.push(ATTR_TYPE_ARRAY);
+                self.buf.put_u32(items.len() as u32);
+                for item in items {
+                    self.write_attribute_value(item)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_attribute_dict(
         &mut self,
         dict_name: &str,
-        entries: &AttributeDict,
+        entries: &[(String, AttributeValue)],
     ) -> Result<(), SkpWriteError> {
-        // CAttributeNamed is pre-declared in the scaffold prefix: always a short class-ref.
-        self.scaffold_class_ref(blank_doc().attribute_named_slot);
+        self.scaffold_class_ref(self.attribute_named_slot);
         self.buf.put_zeros(3); // null attrs (2) + mask=0 (1), pid=0
         self.buf.put_u32(0); // ground truth: read and discarded by the reader too
         self.write_str(dict_name)?;
         for (key, value) in entries {
             self.write_str(key)?;
-            match value {
-                AttributeValue::String(s) => {
-                    self.buf.push(ATTR_TYPE_STRING);
-                    self.write_str(s)?;
-                }
-                AttributeValue::Int32(i) => {
-                    self.buf.push(ATTR_TYPE_INT32);
-                    self.buf.extend_from_slice(&i.to_le_bytes());
-                }
-                AttributeValue::Bool(b) => {
-                    self.buf.push(ATTR_TYPE_BOOL);
-                    self.buf.push(u8::from(*b));
-                }
-                AttributeValue::Length(l) => {
-                    self.buf.push(ATTR_TYPE_LENGTH);
-                    self.buf.put_f64(*l);
-                }
-                AttributeValue::Double(d) => {
-                    self.buf.push(ATTR_TYPE_DOUBLE);
-                    self.buf.put_f64(*d);
-                }
-            }
+            self.write_attribute_value(value)?;
         }
         self.write_str("")?; // empty-key terminator
         self.buf.put_u32(0);
@@ -551,6 +672,17 @@ impl ArchiveWriter {
     }
 
     fn drawbase(&mut self, mat: i32, layer: i32, hidden: bool, edges: EdgeFlags) {
+        self.drawbase_locked(mat, layer, hidden, edges, false);
+    }
+
+    fn drawbase_locked(
+        &mut self,
+        mat: i32,
+        layer: i32,
+        hidden: bool,
+        edges: EdgeFlags,
+        locked: bool,
+    ) {
         let mut b = [0u8; 10];
         write_u16_at(&mut b, 0, mat as u16);
         b[2] = u8::from(hidden);
@@ -560,13 +692,9 @@ impl ArchiveWriter {
         b[4] = 1;
         b[5] = u8::from(edges.soft);
         b[6] = u8::from(edges.smooth);
+        b[7] = u8::from(locked);
         write_u16_at(&mut b, 8, layer as u16);
         self.buf.extend_from_slice(&b);
-    }
-
-    /// A drawbase with default material/layer and no flags.
-    fn plain_drawbase(&mut self) {
-        self.drawbase(0, 0, false, EdgeFlags::default());
     }
 
     /// A guide's drawbase: default material, the guide's layer and hidden flag.
@@ -589,8 +717,7 @@ impl ArchiveWriter {
     }
 
     /// One CArcCurve record: the shared geometric-parameter object every straight CEdge of a
-    /// circle/arc back-references. Two of the 14 stored values (offsets 11 and 13) were 0 in
-    /// every sample tested and are written as 0.
+    /// circle/arc back-references.
     fn write_arc_curve(&mut self, p: &ArcCurveParams) -> i32 {
         // Callers validate 3..=255 first; the format itself stores a single byte.
         debug_assert!(p.num_segments <= 0xFF);
@@ -611,9 +738,9 @@ impl ArchiveWriter {
             p.xaxis[2],
             p.start_angle,
             p.end_angle,
-            0.0,
-            p.radius,
-            0.0,
+            p.yaxis[0],
+            p.yaxis[1],
+            p.yaxis[2],
         ];
         for v in vals {
             self.buf.put_f64(v);
@@ -661,7 +788,8 @@ impl ArchiveWriter {
             Some(slot) => self.backref(slot),
             None => {
                 self.dim_font_slot = Some(self.new_of_known_class("CSkFont", SK_FONT_SCHEMA));
-                self.buf.extend_from_slice(&DIM_FONT_PAYLOAD);
+                let payload = self.dim_font_payload.clone();
+                self.buf.extend_from_slice(&payload);
             }
         }
     }
@@ -671,6 +799,7 @@ impl ArchiveWriter {
         p2: Point3,
         offset: f64,
         offset_vector: Option<Point3>,
+        text: &str,
     ) -> Result<(Point3, Point3, f64), SkpWriteError> {
         if p1.iter().chain(&p2).any(|c| !c.is_finite()) {
             return Err(SkpWriteError::new(
@@ -679,6 +808,9 @@ impl ArchiveWriter {
         }
         if p1 == p2 {
             return Err(SkpWriteError::new("add_dimension endpoints coincide"));
+        }
+        if text.encode_utf16().count() >= 0xFFFF_FFFF {
+            return Err(SkpWriteError::new("string too long to encode"));
         }
         let mut offset = offset;
         let mut normal = [0.0, 0.0, 1.0];
@@ -731,7 +863,8 @@ impl ArchiveWriter {
         offset_vector: Option<Point3>,
         options: &DimensionOptions,
     ) -> Result<(), SkpWriteError> {
-        let (normal, xaxis, offset) = Self::prepare_dimension(p1, p2, offset, offset_vector)?;
+        let (normal, xaxis, offset) =
+            Self::prepare_dimension(p1, p2, offset, offset_vector, &options.text)?;
         self.new_of_known_class("CDimensionLinear", DIMENSION_LINEAR_SCHEMA);
         self.preamble(None, false);
         self.drawbase(
@@ -740,7 +873,7 @@ impl ArchiveWriter {
             options.hidden,
             EdgeFlags::default(),
         );
-        self.write_str("")?; // auto-computed measurement text
+        self.write_str(&options.text)?; // empty = auto-computed measurement text
         self.write_dim_font_ref();
         // connection 1: [u8 0][u32 0][u32 type=1][u32 4][point A], null ref
         self.buf.put_zeros(5);
@@ -779,17 +912,7 @@ impl ArchiveWriter {
         leader: Point3,
         options: &TextOptions,
     ) -> Result<Point3, SkpWriteError> {
-        let label = [
-            point[0] + leader[0],
-            point[1] + leader[1],
-            point[2] + leader[2],
-        ];
-        if point
-            .iter()
-            .chain(&leader)
-            .chain(&label)
-            .any(|v| !v.is_finite())
-        {
+        if point.iter().chain(&leader).any(|v| !v.is_finite()) {
             return Err(SkpWriteError::new("add_text coordinates must be finite"));
         }
         if !(0..=2).contains(&options.leader_type) || !(0..=4).contains(&options.arrow_type) {
@@ -807,7 +930,7 @@ impl ArchiveWriter {
         if text.encode_utf16().count() >= 0xFFFF_FFFF {
             return Err(SkpWriteError::new("string too long to encode"));
         }
-        Ok(label)
+        Ok(leader)
     }
 
     /// A leader or screen text anchored at `point`, label at `point + leader`. Mirrors human-drawn
@@ -944,6 +1067,26 @@ impl ArchiveWriter {
         self.buf.put_zeros(1);
     }
 
+    pub(super) fn prepare_section_plane(
+        point: Point3,
+        normal: Point3,
+    ) -> Result<[f64; 4], SkpWriteError> {
+        let nlen = normal[0].hypot(normal[1]).hypot(normal[2]);
+        if !nlen.is_finite() || nlen == 0.0 {
+            return Err(SkpWriteError::new(
+                "add_section_plane: normal must be nonzero",
+            ));
+        }
+        let (a, b, c) = (normal[0] / nlen, normal[1] / nlen, normal[2] / nlen);
+        let d = -(a * point[0] + b * point[1] + c * point[2]);
+        if !d.is_finite() {
+            return Err(SkpWriteError::new(
+                "add_section_plane: section plane offset must be finite",
+            ));
+        }
+        Ok([a, b, c, d])
+    }
+
     /// A section plane: preamble + drawbase + (a, b, c, d) with a*x + b*y + c*z + d = 0 (unit
     /// normal, d = -(normal . point)), the form `SectionPlane#get_plane` returns. The v18+
     /// name/label pair is omitted: this writer only produces v17 files.
@@ -951,19 +1094,19 @@ impl ArchiveWriter {
         &mut self,
         point: Point3,
         normal: Point3,
+        options: &SectionPlaneOptions,
     ) -> Result<(), SkpWriteError> {
-        let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-        if nlen == 0.0 {
-            return Err(SkpWriteError::new(
-                "add_section_plane: normal must be nonzero",
-            ));
-        }
-        let (a, b, c) = (normal[0] / nlen, normal[1] / nlen, normal[2] / nlen);
-        let d = -(a * point[0] + b * point[1] + c * point[2]);
+        let plane = Self::prepare_section_plane(point, normal)?;
         self.new_of_known_class("CSectionPlane", SECTION_PLANE_SCHEMA);
         self.preamble(None, false);
-        self.plain_drawbase();
-        for v in [a, b, c, d] {
+        self.drawbase_locked(
+            0,
+            options.layer.unwrap_or(0),
+            options.hidden,
+            EdgeFlags::default(),
+            options.locked,
+        );
+        for v in plane {
             self.buf.put_f64(v);
         }
         Ok(())
@@ -976,9 +1119,19 @@ impl ArchiveWriter {
         name: &str,
         rgba: Color4,
         opacity: Option<f64>,
+        dicts: &[OrderedAttributeDict],
     ) -> Result<i32, SkpWriteError> {
+        if let Some(op) = opacity {
+            if !op.is_finite() {
+                return Err(SkpWriteError::new("material opacity must be finite"));
+            }
+        }
         let slot = self.new_of_known_class("CMaterial", MATERIAL_SCHEMA);
-        self.preamble(None, false);
+        if dicts.is_empty() {
+            self.preamble(None, false);
+        } else {
+            self.preamble_with_real_attrs(None, None, dicts, None)?;
+        }
         self.write_str(name)?;
         self.buf.put_u16(0); // texflag: solid color, no texture
         self.buf.extend_from_slice(&rgba);
@@ -996,6 +1149,32 @@ impl ArchiveWriter {
     /// the mapping - and the reader divides a positioned face's UV by it too. (It once defaulted
     /// to a garbage sentinel pattern copied from one SDK sample, which real SketchUp renders as a
     /// vertically-smeared texture.)
+    fn average_texture_rgba(image: &TextureSource<'_>) -> Color4 {
+        if image.subtype != 4 {
+            return [255, 255, 255, 255];
+        }
+        let Ok(decoded) = decode_png_rgba(image.bytes) else {
+            return [255, 255, 255, 255];
+        };
+        let count = u64::from(decoded.width) * u64::from(decoded.height);
+        if count == 0 || decoded.rgba.len() as u64 != count * 4 {
+            return [255, 255, 255, 255];
+        }
+        let (mut sr, mut sg, mut sb, mut sa) = (0u64, 0u64, 0u64, 0u64);
+        for &[r, g, b, a] in decoded.rgba.as_chunks::<4>().0 {
+            sr += u64::from(r);
+            sg += u64::from(g);
+            sb += u64::from(b);
+            sa += u64::from(a);
+        }
+        [
+            (sr / count) as u8,
+            (sg / count) as u8,
+            (sb / count) as u8,
+            (sa / count) as u8,
+        ]
+    }
+
     pub fn write_textured_material(
         &mut self,
         name: &str,
@@ -1003,9 +1182,19 @@ impl ArchiveWriter {
         applied_height: Option<f64>,
         applied_width: Option<f64>,
         opacity: Option<f64>,
+        dicts: &[OrderedAttributeDict],
     ) -> Result<i32, SkpWriteError> {
+        if let Some(op) = opacity {
+            if !op.is_finite() {
+                return Err(SkpWriteError::new("texture opacity must be finite"));
+            }
+        }
         let slot = self.new_of_known_class("CMaterial", MATERIAL_SCHEMA);
-        self.preamble(None, false);
+        if dicts.is_empty() {
+            self.preamble(None, false);
+        } else {
+            self.preamble_with_real_attrs(None, None, dicts, None)?;
+        }
         self.write_str(name)?;
         self.buf.put_u16(1); // texflag: textured
         self.buf.put_zeros(2);
@@ -1020,9 +1209,10 @@ impl ArchiveWriter {
         self.buf.put_f64(applied_width.unwrap_or(1.0));
         self.buf.put_f64(applied_height.unwrap_or(1.0));
         self.write_str(image.path)?;
-        // Image average and paint colour are separate fields. Neither alpha is a colorize flag.
+        // Image average RGBA, 0x00 separator, then material paint RGBA (alpha 255).
+        let [avg_r, avg_g, avg_b, avg_a] = Self::average_texture_rgba(image);
         self.buf
-            .extend_from_slice(&[255, 255, 255, 255, 0, 255, 255, 255, 255]);
+            .extend_from_slice(&[avg_r, avg_g, avg_b, avg_a, 0, avg_r, avg_g, avg_b, 255]);
         self.write_str("")?;
         self.buf.put_u32(1); // material type: plain texture (2 = colorized texture)
         self.buf.put_u32(0); // colorize mode: shift (1 = tint)
@@ -1043,7 +1233,7 @@ impl ArchiveWriter {
         with_pids: bool,
         hidden: bool,
         rgba: Option<Color4>,
-        dicts: &[(String, AttributeDict)],
+        dicts: &[OrderedAttributeDict],
     ) -> Result<i32, SkpWriteError> {
         let slot = self.new_of_known_class("CLayer", LAYER_SCHEMA);
         let pid = if with_pids { None } else { Some(0) };
@@ -1069,16 +1259,92 @@ impl ArchiveWriter {
     fn write_thumbnail(&mut self) {
         self.new_of_known_class("CThumbnail", THUMBNAIL_SCHEMA);
         self.preamble(Some(0), false); // structural container: ground truth carries no pid
-        self.scaffold_class_ref(blank_doc().ccamera_slot);
-        self.buf.extend_from_slice(&CAMERA_TEMPLATE);
+        self.scaffold_class_ref(self.ccamera_slot);
+        let body = pack_camera_body(&CameraBodyParams {
+            eye: [0.0, 0.0, 1.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            clip_near: 0.0,
+            clip_far: 0.0,
+            perspective: true,
+            fov: 35.0,
+            ortho_height: 1.0,
+            ..CameraBodyParams::default()
+        });
+        self.buf.extend_from_slice(&body);
         self.write_null(); // no thumbnail image
+    }
+
+    pub fn write_scenes(
+        &mut self,
+        scenes: &[StoredScene],
+        rendering: &[u8],
+        shadow: &[u8],
+        style_object: &[u8],
+    ) -> Result<(i32, i32, i32), SkpWriteError> {
+        let mut first_scene_slot = 0;
+        let mut style_slot = 0;
+        let mut style_class_slot = 0;
+        for (i, sc) in scenes.iter().enumerate() {
+            let scene_slot = self.new_of_known_class("CViewPage", VIEW_PAGE_SCHEMA);
+            if i == 0 {
+                first_scene_slot = scene_slot;
+            }
+            self.preamble(None, false);
+            self.write_str(&sc.name)?;
+            self.write_str("")?;
+            self.buf.put_u32(PAGE_CAPTURE_ALL);
+            self.scaffold_class_ref(self.ccamera_slot);
+            let body = pack_camera_body(&CameraBodyParams {
+                eye: sc.eye,
+                target: sc.target,
+                up: sc.up,
+                clip_near: 1.0,
+                clip_far: 1000.0,
+                perspective: sc.perspective,
+                fov: sc.fov,
+                ortho_height: sc.ortho_height,
+                ..CameraBodyParams::default()
+            });
+            self.buf.extend_from_slice(&body);
+            self.write_null(); // no thumbnail CDib
+            self.buf.push(0);
+            self.buf.extend_from_slice(rendering);
+            if i == 0 {
+                self.buf.extend_from_slice(style_object);
+                style_class_slot = self.alloc();
+                style_slot = self.alloc();
+            } else {
+                self.backref(style_slot);
+            }
+            self.buf.put_zeros(3);
+            self.buf.extend_from_slice(shadow);
+            self.buf.extend_from_slice(&SCENE_AXES_HEADER);
+            for v in SCENE_AXES_DOUBLES {
+                self.buf.put_f64(v);
+            }
+            self.buf.push(0);
+            self.buf.put_u32(0); // no hidden entities
+            self.buf.put_u32(sc.hidden_layers.len() as u32);
+            for &handle in &sc.hidden_layers {
+                self.backref(handle);
+            }
+            self.buf.put_u32(0); // no section planes
+            self.buf.push(0x01);
+            self.buf.put_f64(-1.0);
+            self.buf.put_f64(-1.0);
+            self.buf.extend_from_slice(&SCENE_TAIL_FLAGS);
+            self.buf.put_u32(SCENE_THUMBNAIL_PNG.len() as u32);
+            self.buf.extend_from_slice(&SCENE_THUMBNAIL_PNG);
+        }
+        Ok((first_scene_slot, style_slot, style_class_slot))
     }
 
     /// Begin a CComponentDefinition record, up to (not including) its entity list. Returns
     /// (definition slot, offset of the u32 entity count the caller patches on close).
     pub fn write_definition_header(
         &mut self,
-        attribute_dicts: &[(String, AttributeDict)],
+        attribute_dicts: &[OrderedAttributeDict],
     ) -> Result<(i32, usize), SkpWriteError> {
         let slot = self.new_of_known_class("CComponentDefinition", DEFINITION_SCHEMA);
         if attribute_dicts.is_empty() {
@@ -1101,11 +1367,14 @@ impl ArchiveWriter {
     /// Close a CComponentDefinition record: relationship count, GUID, name, timestamp, behavior
     /// flags and a default thumbnail. Returns the offset of the u32 group flag, so a definition
     /// first closed as a component can be flagged later when it is placed as a group.
+    #[allow(clippy::too_many_arguments)]
     pub fn write_definition_tail(
         &mut self,
         name: &str,
         guid: &[u8; 16],
         no_scale_mask: u32,
+        always_faces_camera: bool,
+        shadows_face_sun: bool,
         is_group: bool,
         ids: &mut IdSource,
     ) -> Result<usize, SkpWriteError> {
@@ -1116,11 +1385,13 @@ impl ArchiveWriter {
         self.write_str("")?; // description - empty in ground truth
         self.write_str("")?; // second name field - empty in ground truth
         self.buf.put_u32(ids.timestamp());
-        // 43-byte gap; byte -9 carries the always-faces-camera/shadows-face-sun flags (both off,
-        // not exposed yet), then the native scale-grip mask (u32). The last u32 is 1 for a
-        // group's definition and 0 for a component's (SketchUp API's SUComponentType_Group).
+        // 43-byte gap; byte -9 carries the always-faces-camera/shadows-face-sun flags,
+        // then the native scale-grip mask (u32). The last u32 is 1 for a group's definition
+        // and 0 for a component's (SketchUp API's SUComponentType_Group).
         let group_flag_pos = self.buf.len() + 39;
-        self.buf.put_zeros(35);
+        self.buf.put_zeros(34);
+        let behavior_byte = u8::from(always_faces_camera) | (u8::from(shadows_face_sun) << 1);
+        self.buf.push(behavior_byte);
         self.buf.put_u32(no_scale_mask);
         self.buf.put_u32(u32::from(is_group));
         self.write_thumbnail();
@@ -1218,6 +1489,7 @@ impl ArchiveWriter {
         closed: bool,
         flags: EdgeFlags,
         curve: ChainCurve<'_>,
+        edge_layer: i32,
     ) -> EdgeChain {
         let n = points.len();
         let pair_count = if closed { n } else { n.saturating_sub(1) };
@@ -1227,11 +1499,11 @@ impl ArchiveWriter {
             Polyline(u32, usize),
         }
         let mut curve_for_seg = vec![None::<SegCurveSpec>; pair_count];
-        if !matches!(curve, ChainCurve::None) {
+        if !matches!(curve, ChainCurve::None) && pair_count >= 2 {
             let mut temp_slots = HashMap::<[u64; 3], i32>::new();
             let mut next_temp = -1i32;
-            let mut sim_edges: std::collections::HashSet<(i32, i32)> =
-                topo.edges.keys().copied().collect();
+            let mut added_edges: std::collections::HashSet<(i32, i32)> =
+                std::collections::HashSet::new();
             let mut seg_is_new = vec![false; pair_count];
             for (i, is_new) in seg_is_new.iter_mut().enumerate() {
                 let k1 = point_key(points[i]);
@@ -1253,7 +1525,8 @@ impl ArchiveWriter {
                         t
                     })
                 });
-                if sim_edges.insert((s1.min(s2), s1.max(s2))) {
+                let ek = (s1.min(s2), s1.max(s2));
+                if !topo.edges.contains_key(&ek) && added_edges.insert(ek) {
                     *is_new = true;
                 }
             }
@@ -1338,7 +1611,7 @@ impl ArchiveWriter {
 
             let edge_slot = self.new_of_known_class("CEdge", 2);
             self.preamble(None, false);
-            self.drawbase(0, 0, flags.hidden, flags);
+            self.drawbase(0, edge_layer, flags.hidden, flags);
             for (pt, key) in [(p1, k1), (p2, k2)] {
                 match topo.vertex_slots.get(&key).copied() {
                     Some(slot) => self.backref(slot),
@@ -1386,7 +1659,7 @@ impl ArchiveWriter {
         params: &ArcCurveParams,
         flags: EdgeFlags,
     ) -> i32 {
-        self.write_edge_chain(points, topo, false, flags, ChainCurve::Arc(params))
+        self.write_edge_chain(points, topo, false, flags, ChainCurve::Arc(params), 0)
             .new_entities
     }
 
@@ -1398,8 +1671,9 @@ impl ArchiveWriter {
         topo: &mut Topology,
         closed: bool,
         flags: EdgeFlags,
+        layer: i32,
     ) -> i32 {
-        self.write_edge_chain(points, topo, closed, flags, ChainCurve::Polyline)
+        self.write_edge_chain(points, topo, closed, flags, ChainCurve::Polyline, layer)
             .new_entities
     }
 
@@ -1436,11 +1710,12 @@ impl ArchiveWriter {
         }
 
         let curve = spec.curve.map_or(ChainCurve::None, ChainCurve::Arc);
-        let outer = self.write_edge_chain(points, topo, true, spec.edges, curve);
+        let outer = self.write_edge_chain(points, topo, true, spec.edges, curve, 0);
         let mut new_entities = outer.new_entities;
         let mut hole_loops = Vec::with_capacity(spec.holes.len());
         for hole in spec.holes {
-            let chain = self.write_edge_chain(hole, topo, true, spec.edges, ChainCurve::None);
+            let hole = wound_opposite(hole, plane.normal());
+            let chain = self.write_edge_chain(&hole, topo, true, spec.edges, ChainCurve::None, 0);
             new_entities += chain.new_entities;
             hole_loops.push(chain);
         }
@@ -1548,6 +1823,8 @@ mod tests {
     fn image_subtype_comes_from_magic_bytes() {
         assert_eq!(detect_image_subtype(b"\x89PNG\r\n\x1a\nrest").unwrap(), 4);
         assert_eq!(detect_image_subtype(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap(), 1);
+        assert_eq!(detect_image_subtype(b"II*\x00rest").unwrap(), 3);
+        assert_eq!(detect_image_subtype(b"MM\x00*rest").unwrap(), 3);
         assert!(detect_image_subtype(b"GIF89a").is_err());
         assert!(detect_image_subtype(&[0x89, b'P']).is_err());
     }

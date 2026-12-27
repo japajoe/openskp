@@ -115,12 +115,11 @@ describe('Builder errors', () => {
 describe('Single face', () => {
   it('matches the ground-truth byte size Python confirmed against a real SDK-authored file', () => {
     // Mirrors Python's test_create.py TestSingleFace.test_matches_ground_truth_byte_size:
-    // a single SQUARE face against the (byte-identical) blank scaffold produces
-    // exactly 6149 bytes there too - this is a direct cross-language check that
-    // both writers encode the identical geometry into the identical byte count.
+    // a single SQUARE face against the (byte-identical) blank document produces
+    // 6421 bytes (6068-byte blank document + 353 bytes of face geometry).
     const builder = create();
     builder.addFace(SQUARE);
-    expect(builder.toBytes().length).toBe(6149);
+    expect(builder.toBytes().length).toBe(6421);
   });
 
   it('self-parses to the expected structure', () => {
@@ -258,6 +257,45 @@ describe('Face holes', () => {
     const model = parseSkp(toBuffer(builder.toBytes()));
     expect(model.root.faces[0].loops.length).toBe(3);
   });
+
+  const readBackLoops = (wall: Point3[], holes: Point3[][]): Point3[][] => {
+    const builder = create();
+    builder.addFace(wall, { holes });
+    const root = parseSkp(toBuffer(builder.toBytes())).root;
+    const edges = new Map(root.edges.map((e) => [e.id, e]));
+    const vertices = new Map(root.vertices.map((v) => [v.id, v]));
+    return root.faces[0].loops.map((loop) =>
+      loop.map(({ edgeId, orientation }) => {
+        const edge = edges.get(edgeId)!;
+        const v = vertices.get(orientation === 1 ? edge.v1Id : edge.v2Id)!;
+        return [v.x, v.y, v.z] as Point3;
+      })
+    );
+  };
+  const newellZ = (ring: Point3[]): number =>
+    ring.reduce((sum, p, i) => {
+      const q = ring[(i + 1) % ring.length];
+      return sum + (p[0] - q[0]) * (p[1] + q[1]);
+    }, 0);
+
+  // SketchUp always saves a hole wound opposite to its face's outer
+  // boundary and readers can depend on it (#815), so the writer reverses
+  // a hole passed wound the same way as the boundary.
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])('a hole is saved wound opposite to the outer boundary (wall reversed: %s, hole reversed: %s)', (flipWall, flipHole) => {
+    const wall = flipWall ? [...WALL].reverse() : WALL;
+    const window = flipHole ? [...WINDOW].reverse() : WINDOW;
+    const [outer, hole] = readBackLoops(wall, [window]);
+    expect(outer).toEqual(wall);
+    expect(hole).toHaveLength(4);
+    expect(newellZ(outer) * newellZ(hole)).toBeLessThan(0);
+  });
+
+  it('a hole already wound opposite is written unchanged', () => {
+    const opposite = [...WINDOW].reverse();
+    expect(readBackLoops(WALL, [opposite])[1]).toEqual(opposite);
+  });
 });
 
 describe('Materials', () => {
@@ -298,20 +336,30 @@ describe('Materials', () => {
     expect(() => builder.addMaterial('TooLate', [0, 0, 0])).toThrow(/before any addFace/);
   });
 
-  it('rgba with alpha round-trips, 3-channel defaults to opaque', () => {
+  it('rgba alpha below 255 becomes opacity and stores colour alpha 255; explicit opacity wins (#841)', () => {
     const builder = create();
-    const translucent = builder.addMaterial('Glass', [0, 128, 255, 128]);
+    const glass = builder.addMaterial('Glass', [170, 205, 225, 90]);
+    const explicit = builder.addMaterial('Explicit', [170, 205, 225, 90], 0.5);
     const opaque = builder.addMaterial('Solid', [10, 20, 30]);
-    builder.addFace(SQUARE, { material: translucent });
+    builder.addFace(SQUARE, { material: glass });
     builder.addFace(
       [[0, 0, 10], [100, 0, 10], [100, 100, 10], [0, 100, 10]],
+      { material: explicit }
+    );
+    builder.addFace(
+      [[0, 0, 20], [100, 0, 20], [100, 100, 20], [0, 100, 20]],
       { material: opaque }
     );
     const model = parseSkp(toBuffer(builder.toBytes()));
-    const glass = model.materials.find((m) => m.name === 'Glass')!;
-    const solid = model.materials.find((m) => m.name === 'Solid')!;
-    expect(glass.color.a).toBe(128);
-    expect(solid.color).toEqual({ r: 10, g: 20, b: 30, a: 255 });
+    const matGlass = model.materials.find((m) => m.name === 'Glass')!;
+    const matExplicit = model.materials.find((m) => m.name === 'Explicit')!;
+    const matSolid = model.materials.find((m) => m.name === 'Solid')!;
+    expect(matGlass.color).toEqual({ r: 170, g: 205, b: 225, a: 255 });
+    expect(matGlass.transparency).toBeCloseTo(90 / 255, 9);
+    expect(matExplicit.color).toEqual({ r: 170, g: 205, b: 225, a: 255 });
+    expect(matExplicit.transparency).toBeCloseTo(0.5, 9);
+    expect(matSolid.color).toEqual({ r: 10, g: 20, b: 30, a: 255 });
+    expect(matSolid.transparency).toBe(1.0);
   });
 
   it('carries opacity on a solid material (openskp#252)', () => {
@@ -678,6 +726,45 @@ describe('Curved edges', () => {
   it('addArc with equal start/end angle throws', () => {
     const builder = create();
     expect(() => builder.addArc([0, 0, 0], [0, 0, 1], 10, 0, 0)).toThrow(/must differ/);
+  });
+
+  it('addEdges writes separate straight edges without a curve or face', () => {
+    const b = create();
+    const layer = b.addLayer('Outline');
+    b.addEdges(SQUARE, { layer, hiddenEdges: true });
+    const bytes = b.toBytes();
+    const edges = walk(bytes).root.filter(([, name]) => name === 'CEdge');
+    expect(edges).toHaveLength(3);
+    expect(edges.every(([, , e]) => e.curve === null)).toBe(true);
+    const { root } = parseSkp(toBuffer(bytes));
+    expect(root.faces).toHaveLength(0);
+    expect(root.edges.every(e => e.layer === 'Outline' && e.hidden)).toBe(true);
+  });
+
+  it('reuses closed definition edges and preserves their flags when adding a face', () => {
+    const b = create();
+    const panel = b.addComponentDefinition('Panel', def => {
+      def.addEdges(SQUARE, { closed: true, softEdges: true, smoothEdges: true });
+      def.addEdges([SQUARE[1], SQUARE[0]], { hiddenEdges: true });
+      def.addFace(SQUARE);
+    });
+    b.addInstance(panel);
+    const model = parseSkp(toBuffer(b.toBytes()));
+    const def = [...model.definitions.values()].find(d => d.name === 'Panel')!;
+    expect(def.faces).toHaveLength(1);
+    expect(def.edges).toHaveLength(4);
+    expect(def.edges.every(e => e.soft && e.smooth && !e.hidden)).toBe(true);
+  });
+
+  it('rejects invalid edge input before starting root geometry', () => {
+    const b = create();
+    expect(() => b.addEdges([[0, 0, 0]])).toThrow(/at least 2 points/);
+    expect(() => b.addEdges([[0, 0, 0], [0, NaN, 0]])).toThrow(/finite/);
+    expect(() => b.addEdges(SQUARE, { layer: 42 })).toThrow(SkpWriteError);
+    const def = b.addComponentDefinition('Outline', d => d.addEdges(SQUARE));
+    expect(() => def.addEdges(SQUARE)).toThrow(SkpWriteError);
+    b.addInstance(def);
+    expect(parseSkp(toBuffer(b.toBytes())).root.instances).toHaveLength(1);
   });
 
   it('addPolyline self-parses as an open chain, closed=true connects the loop', () => {
@@ -1185,19 +1272,10 @@ describe('Scaffold integrity', () => {
   it('the built blank document has the expected length and SHA-256', async () => {
     const { buildBlankV17, SCAFFOLD_SHA256 } = await import('../src/blank-document');
     const doc = buildBlankV17();
-    expect(doc.data.length).toBe(5796);
+    expect(doc.data.length).toBe(6068);
     const crypto = await import('crypto');
     const hash = crypto.createHash('sha256').update(Buffer.from(doc.data)).digest('hex');
     expect(hash).toBe(SCAFFOLD_SHA256);
-  });
-
-  it('matches the byte-identical fixture bundled for reader tests', async () => {
-    const fs = await import('fs');
-    const path = await import('path');
-    const { buildBlankV17 } = await import('../src/blank-document');
-    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'blank_v17.skp'));
-    const doc = buildBlankV17();
-    expect(Array.from(doc.data)).toEqual(Array.from(fixture));
   });
 });
 
@@ -1214,11 +1292,6 @@ describe('Persistent ids', () => {
   };
 
   it('run in one sequence across materials, layers, definitions and root geometry', () => {
-    // Every section's writer used to hand out pids from 1 again, so a
-    // definition and a root instance could carry the same pid, and the header
-    // counter only grew by the material and layer count. SketchUp loads such a
-    // file and renumbers the duplicates, after which SketchUp for Web cannot
-    // save it (openskp#492).
     const builder = create();
     const red = builder.addMaterial('Rojo', [255, 0, 0, 255]);
     const layer = builder.addLayer('Estructura');
@@ -1241,26 +1314,26 @@ describe('Persistent ids', () => {
       s.definitionWriterInstance!.nextPid,
       s.geometryWriter!.nextPid,
     ];
-    expect(s.pidStart).toBe(18);
+    expect(s.pidStart).toBe(6);
     expect(starts).toEqual([...starts].sort((x, y) => x - y));
     expect(starts[0]).toBeLessThan(starts[starts.length - 1]);
     // the counter is the next free pid after all sections, and far more than materials + layers
     expect(readCounter(data)).toBe(s.geometryWriter!.nextPid);
     expect(readCounter(data)).toBeGreaterThan(s.pidStart + 2);
     // All six writers pin the same number for this model.
-    expect(readCounter(data)).toBe(52);
+    expect(readCounter(data)).toBe(40);
   });
 
   it('a file with groups but no materials or layers still raises the header counter', () => {
-    // The scaffold's counter is 18; a file of two groups allocates ids 18..39
-    // (nextPid === 40).
+    // The blank document's counter starts at 6; a file of two groups allocates ids 6..27
+    // (nextPid === 28).
     const builder = create();
     builder.addGroup((d) => d.addFace(SQUARE), { name: 'one' });
     builder.addGroup((d) => d.addFace(SQUARE.map(([x, y, z]): Point3 => [x + 60, y, z])), { name: 'two' });
     const data = builder.toBytes();
     const s = builder as unknown as Sections;
-    expect(readCounter(data)).toBeGreaterThan(18);
-    expect(readCounter(data)).toBe(40);
+    expect(readCounter(data)).toBeGreaterThan(6);
+    expect(readCounter(data)).toBe(28);
     expect(readCounter(data)).toBe(s.geometryWriter!.nextPid);
     expect(s.definitionWriterInstance!.nextPid).toBeGreaterThan(s.pidStart);
     expect(s.geometryWriter!.nextPid).toBeGreaterThan(s.definitionWriterInstance!.nextPid);
@@ -1586,5 +1659,189 @@ describe('Face UV + attributes and curves over existing edges', () => {
     const body = code.replace(/^import .*;\n/m, '').replace(/export function build/, 'function build');
     const regenBytes: Uint8Array = new Function('create', 'atob', `${body}\nreturn build();`)(create, atob);
     checkModel(regenBytes);
+  });
+
+  it('stores SketchUp floor average colour for PNG textures and leaves JPEG/TIFF white', () => {
+    const fromHex = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'));
+    const pngFrac = fromHex(
+      '89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73' +
+        '0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2' +
+        '0000000049454e44ae426082'
+    );
+    const pngRgba = fromHex(
+      '89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d24' +
+        '0000001849444154789c633c91a2f19f8181818191e1d70910cd00002f850418ec31f950' +
+        '0000000049454e44ae426082'
+    );
+    const jpgTile = fromHex(
+      'ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202' +
+        '0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00' +
+        '4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' +
+        '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f00000105' +
+        '01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d' +
+        '01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526' +
+        '2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485' +
+        '868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6' +
+        'd7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000' +
+        '0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107' +
+        '61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344' +
+        '45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798' +
+        '999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9' +
+        'eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9'
+    );
+    const tifSolid = fromHex(
+      '49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000' +
+        '03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300' +
+        '000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800' +
+        '08003c8cd23c8cd23c8cd23c8cd2'
+    );
+
+    const b = create();
+    const mFrac = b.addTextureMaterial('PngFrac', pngFrac, 'frac.png');
+    const mRgba = b.addTextureMaterial('PngRgba', pngRgba, 'rgba.png');
+    const mJpg = b.addTextureMaterial('JpgTile', jpgTile, 'tile.jpg');
+    const mTif = b.addTextureMaterial('TifSolid', tifSolid, 'solid.tif');
+    [mFrac, mRgba, mJpg, mTif].forEach((m, idx) => {
+      const x0 = idx * 20;
+      b.addFace([[x0, 0, 0], [x0 + 10, 0, 0], [x0 + 10, 10, 0]], { material: m });
+    });
+
+    const raw = b.toBytes();
+    const parsed = parseSkp(toBuffer(raw));
+    const byName = Object.fromEntries(parsed.materials.map((m) => [m.name, m.color]));
+    expect(byName).toEqual({
+      PngFrac: { r: 140, g: 140, b: 95, a: 255 },
+      PngRgba: { r: 100, g: 175, b: 120, a: 255 },
+      JpgTile: { r: 255, g: 255, b: 255, a: 255 },
+      TifSolid: { r: 255, g: 255, b: 255, a: 255 },
+    });
+    expect(Buffer.from(raw).includes(Buffer.from([100, 175, 120, 127, 0, 100, 175, 120, 255]))).toBe(true);
+  });
+
+  it('round-trips textured materials from in-memory bytes and rejects empty or unknown bytes', () => {
+    const fromHex = (hex: string) => Uint8Array.from(Buffer.from(hex, 'hex'));
+    const pngBytes = fromHex(
+      '89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73' +
+        '0000001649444154789c63b863a3a1517187c1664bf0e7531a00273705e5b95b39c2' +
+        '0000000049454e44ae426082'
+    );
+    const jpgBytes = fromHex(
+      'ffd8ffe000104a46494600010100000100010000ffdb004300020101010101020101010202020202040302020202' +
+        '0504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb00' +
+        '4301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a' +
+        '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080008001003011100021101031101ffc4001f00000105' +
+        '01010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d' +
+        '01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a2526' +
+        '2728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485' +
+        '868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6' +
+        'd7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f010003010101010101010101000000000000' +
+        '0102030405060708090a0bffc400b511000201020404030407050404000102770001020311040521310612415107' +
+        '61711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a4344' +
+        '45464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798' +
+        '999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9' +
+        'eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f27afe6b3fd483b0aff590ff009d73ffd9'
+    );
+    const tifBytes = fromHex(
+      '49492a00080000000a00000104000100000002000000010104000100000002000000020103000300000086000000' +
+        '03010300010000000100000006010300010000000200000011010400010000008c00000015010300010000000300' +
+        '000016010400010000000200000017010400010000000c0000001c01030001000000010000000000000008000800' +
+        '08003c8cd23c8cd23c8cd23c8cd2'
+    );
+
+    const b = create();
+    expect(() => b.addTextureMaterialBytes('Empty', new Uint8Array(0))).toThrow(SkpWriteError);
+    expect(() => b.addTextureMaterialBytes('Gif', Uint8Array.from([71, 73, 70, 56, 57, 97]))).toThrow(SkpWriteError);
+
+    const brick = b.addTextureMaterialBytes('Brick', pngBytes, { appliedWidth: 24, appliedHeight: 12 });
+    const tile = b.addTextureMaterialBytes('Tile', jpgBytes);
+    const scan = b.addTextureMaterialBytes('Scan', tifBytes);
+    expect(b.addTextureMaterialBytes('Brick', pngBytes)).toBe(brick);
+    [brick, tile, scan].forEach((m, idx) => {
+      const x0 = idx * 20;
+      b.addFace([[x0, 0, 0], [x0 + 10, 0, 0], [x0 + 10, 10, 0]], { material: m });
+    });
+
+    const model = parseSkp(toBuffer(b.toBytes()));
+    const byName = Object.fromEntries(model.materials.map((m) => [m.name, m]));
+    expect(byName.Brick.texture?.filename).toBe('Brick.png');
+    expect(byName.Brick.texture?.width).toBe(24);
+    expect(byName.Brick.texture?.height).toBe(12);
+    expect(Array.from(byName.Brick.texture?.data ?? [])).toEqual(Array.from(pngBytes));
+    expect(byName.Tile.texture?.filename).toBe('Tile.jpg');
+    expect(Array.from(byName.Tile.texture?.data ?? [])).toEqual(Array.from(jpgBytes));
+    expect(byName.Scan.texture?.filename).toBe('Scan.tif');
+    expect(Array.from(byName.Scan.texture?.data ?? [])).toEqual(Array.from(tifBytes));
+  });
+
+  it('round-trips dimension text overrides, polyline tags, and section plane options', () => {
+    const b = create();
+    const walls = b.addLayer('Walls');
+    const cuts = b.addLayer('Cuts');
+    const room = b.addComponentDefinition('Room', (def) => {
+      def.addFace(SQUARE);
+      def.addDimension([0, 0, 0], [10, 0, 0], [0, -5, 0], { text: 'Stud A' });
+      def.addPolyline([[0, 0, 0], [5, 0, 0], [5, 5, 0]], { layer: walls });
+      def.addSectionPlane([0, 0, 3], [0, 0, -1], { layer: cuts, hidden: true, locked: true });
+    });
+    b.addInstance(room);
+    b.addFace([[0, 40, 0], [10, 40, 0], [10, 50, 0], [0, 50, 0]]);
+    b.addDimension([0, 0, 0], [10, 0, 0], [0, -5, 0], { text: 'Wall A' });
+    b.addDimension([0, 0, 0], [0, 10, 0], [-5, 0, 0], {});
+    b.addPolyline([[0, 0, 0], [10, 0, 0], [10, 10, 0]], { layer: walls });
+    b.addPolyline([[0, 20, 0], [10, 20, 0]]);
+    b.addSectionPlane([0, 0, 5], [0, 0, 1], { layer: cuts, hidden: true, locked: true });
+    b.addSectionPlane([0, 5, 0], [0, 1, 0]);
+
+    expect(() => b.addPolyline([[0, 0, 0], [10, 0, 0]], { layer: 42 })).toThrow(SkpWriteError);
+    expect(() => b.addSectionPlane([0, 0, 0], [0, 0, 1], { layer: 42 })).toThrow(SkpWriteError);
+
+    const model = parseSkp(toBuffer(b.toBytes()));
+    expect(model.root.dimensions.map((d) => d.text)).toEqual(['Wall A', '']);
+    const onWalls = model.root.edges.filter((e) => e.layer === 'Walls').length;
+    expect(onWalls).toBe(2);
+    expect(model.root.sectionPlanes).toHaveLength(2);
+    expect(model.root.sectionPlanes[0].layer).toBe('Cuts');
+    expect(model.root.sectionPlanes[0].hidden).toBe(true);
+    expect(model.root.sectionPlanes[1].hidden).toBe(false);
+    expect(model.root.sectionPlanes[1].layer).toBe('');
+
+    const roomDef = [...model.definitions.values()].find((d) => d.name === 'Room');
+    expect(roomDef).toBeDefined();
+    expect(roomDef!.dimensions.map((d) => d.text)).toEqual(['Stud A']);
+    expect(roomDef!.edges.filter((e) => e.layer === 'Walls')).toHaveLength(2);
+    expect(roomDef!.sectionPlanes).toHaveLength(1);
+    expect(roomDef!.sectionPlanes[0].layer).toBe('Cuts');
+    expect(roomDef!.sectionPlanes[0].hidden).toBe(true);
+  });
+
+  it('shares a single CSkFont record across component and root annotations', () => {
+    const b = create();
+    const room = b.addComponentDefinition('Room', (def) => {
+      def.addFace(SQUARE);
+      def.addDimension([0, 0, 0], [100, 0, 0], [0, -8, 0], { text: 'Stud A' });
+      def.addText('In definition', [0, 0, 0]);
+    });
+    b.addInstance(room);
+    b.addFace(SQUARE);
+    b.addDimension([0, 0, 0], [100, 0, 0], [0, -12, 0], { text: 'Wall A' });
+    b.addText('At root', [50, 50, 0]);
+
+    const raw = b.toBytes();
+    const verdanaUtf16 = Buffer.from('Verdana', 'utf16le');
+    let verdanaCount = 0;
+    for (let pos = 0; ; ) {
+      const idx = Buffer.from(raw).indexOf(verdanaUtf16, pos);
+      if (idx === -1) break;
+      verdanaCount += 1;
+      pos = idx + verdanaUtf16.length;
+    }
+    expect(verdanaCount).toBe(3);
+
+    const model = parseSkp(toBuffer(raw));
+    const roomDef = [...model.definitions.values()].find((d) => d.name === 'Room')!;
+    expect(roomDef.dimensions.map((d) => d.text)).toEqual(['Stud A']);
+    expect(roomDef.texts.map((t) => t.text)).toEqual(['In definition']);
+    expect(model.root.dimensions.map((d) => d.text)).toEqual(['Wall A']);
+    expect(model.root.texts.map((t) => t.text)).toEqual(['At root']);
   });
 });

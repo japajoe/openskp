@@ -32,9 +32,9 @@
 /// Coordinates are in **inches** - SketchUp's own native internal unit for this era of the
 /// format. Converting from another unit is the caller's responsibility.
 ///
-/// Every file opens to the standard "Iso" view (parallel projection, looking at the origin from
-/// the (1, -1, 1) octant) rather than the blank document's default top-down perspective camera.
-/// Not configurable yet.
+/// Every file opens to OpenSKP's default perspective three-quarter start view (`eye = (90, -120,
+/// 80)`, `target = (0, 0, 0)`, `fov = 35` degrees) and the `"OpenSKP Default"` style (plain white
+/// background, neutral front/back face shading, sky and ground disabled).
 ///
 /// This module only ever builds a brand-new file starting from the empty classic v17 document
 /// synthesized in code by `src/blank_document.hpp` - it has no notion of an existing input file at
@@ -91,22 +91,6 @@ using UvPoint = std::pair<Point3, std::array<double, 2>>;
 /// (scale/rotation/shear/translation, no perspective) - see `FaceOptions::front_uv`/`back_uv`.
 using UvCorrespondence = std::vector<UvPoint>;
 
-/// A SketchUp boolean attribute value (type 7), Python's `bool`. A distinct type, not `bool`
-/// itself, so a string literal or an integer can never silently convert into it.
-struct AttributeBool {
-  bool value = false;
-};
-
-/// A SketchUp `Length` attribute value in inches (type 12), Python's `create.Length`; a plain
-/// `double` is written as Float (type 6).
-struct AttributeLength {
-  double value = 0;
-};
-
-/// A custom attribute value: string, int32, double (Float), boolean or Length (see
-/// `legacy.cpp`'s `_read_attr_named` equivalent for the full set this *format* supports).
-using AttributeValue =
-    std::variant<std::string, std::int32_t, double, AttributeBool, AttributeLength>;
 /// A named dictionary of custom key/value metadata, attached to a definition/instance/face via
 /// each of their `attributes`/`attribute_dict_name` options - the same mechanism SketchUp's own
 /// "dynamic component" attributes use.
@@ -130,6 +114,22 @@ struct DimensionOptions {
   /// Layer slot (from add_layer); unset = Layer0.
   std::optional<int> layer;
   bool hidden = false;
+  /// Text shown instead of the measured length (SketchUp's Dimension#text); empty = the
+  /// auto-computed measurement.
+  std::string text;
+  /// Direction the dimension measures along, like SketchUp's X/Y/Z dimensions; unset = p2 - p1.
+  /// Written as the native frame X axis with the plane-X constraint, so the dimension line runs
+  /// this way and shows the span's component along it. Needs an offset vector; only the offset's
+  /// component perpendicular to this axis places the line.
+  std::optional<Point3> measure_axis;
+};
+
+/// Drawing properties for section planes.
+struct SectionPlaneOptions {
+  /// Layer slot (from add_layer); unset = Layer0.
+  std::optional<int> layer;
+  bool hidden = false;
+  bool locked = false;
 };
 
 /// Text placement and drawing properties; point/leader are in owner-local inches.
@@ -174,9 +174,10 @@ struct FaceOptions {
   /// `front_uv`/`back_uv` or `holes`. Already-planar input is written as a single face either
   /// way - this only changes behavior for input that would otherwise be rejected.
   bool auto_triangulate = false;
-  /// Independent closed polygons cut out of the face (e.g. a window in a wall). Winding
-  /// direction doesn't matter. Every hole's points must lie on the same plane as the outer
-  /// boundary. Not combined with `auto_triangulate`.
+  /// Independent closed polygons cut out of the face (e.g. a window in a wall). Pass a hole
+  /// wound either way: it is saved wound opposite to the outer boundary, as SketchUp saves it.
+  /// Every hole's points must lie on the same plane as the outer boundary. Not combined with
+  /// `auto_triangulate`.
   std::vector<std::vector<Point3>> holes;
   bool locked = false;
   bool casts_shadows = true;
@@ -186,6 +187,7 @@ struct FaceOptions {
   /// Ordered sequence of named attribute dictionaries attached to this face (mutually exclusive
   /// with `attributes`).
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_circle` / `ComponentDefinitionBuilder::add_circle`.
@@ -213,6 +215,7 @@ struct CircleOptions {
   /// affine circles/ellipses and reflected arcs without losing analytic metadata.
   std::optional<Point3> yaxis;
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_arc` / `ComponentDefinitionBuilder::add_arc`.
@@ -239,6 +242,8 @@ struct ArcOptions {
 struct PolylineOptions {
   /// Also connects the last point back to the first.
   bool closed = false;
+  /// Layer slot (from add_layer) for every edge of the polyline; unset = Layer0.
+  std::optional<int> layer;
   bool hidden_edges = false;
   bool soft_edges = false;
   bool smooth_edges = false;
@@ -249,6 +254,7 @@ struct PolylineOptions {
   std::string attribute_dict_name = "attributes";
   std::map<std::string, AttributeDict> dictionaries;
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_component_definition`.
@@ -273,6 +279,16 @@ struct DefinitionOptions {
   /// Native scale-grip suppression mask; unknown bits are preserved.
   std::uint32_t no_scale_mask = 0;
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
+};
+
+/// Options for `SkpBuilder::add_material`.
+struct MaterialOptions {
+  std::optional<double> opacity;
+  AttributeDict attributes;
+  std::string attribute_dict_name = "attributes";
+  AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_texture_material`.
@@ -290,8 +306,15 @@ struct TextureMaterialOptions {
   double width = 1.0;
   /// Texture tile height in inches. Unset is 1 inch, like `width`.
   std::optional<double> height;
-  /// Stored `CTexture` path. Empty = the image file path passed to `add_texture_material`.
+  /// Stored `CTexture` path. Empty = the file name of the image passed to
+  /// `add_texture_material`, without its folder.
   std::string filename;
+  /// Explicit stored `CTexture` path override (including `""`) for `add_texture_material_bytes`.
+  std::optional<std::string> stored_filename;
+  AttributeDict attributes;
+  std::string attribute_dict_name = "attributes";
+  AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_layer`.
@@ -303,6 +326,10 @@ struct LayerOptions {
   /// Named `CAttributeNamed` dictionaries written onto this `CLayer`. Callers own
   /// the dictionary names; the writer does not reserve any.
   std::map<std::string, AttributeDict> extra_dictionaries;
+  AttributeDict attributes;
+  std::string attribute_dict_name = "attributes";
+  AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_instance` / `ComponentDefinitionBuilder::add_instance`.
@@ -327,6 +354,7 @@ struct InstanceOptions {
   bool casts_shadows = true;
   bool receives_shadows = true;
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_group`.
@@ -348,6 +376,7 @@ struct GroupOptions {
   bool casts_shadows = true;
   bool receives_shadows = true;
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `ComponentDefinitionBuilder::add_group_instance`. Same shape as `GroupOptions`.
@@ -365,6 +394,7 @@ struct GroupInstanceOptions {
   bool casts_shadows = true;
   bool receives_shadows = true;
   AttributeDictList attribute_dicts;
+  OrderedAttributeDictList ordered_attribute_dicts;
 };
 
 /// Options for `SkpBuilder::add_image`.
@@ -452,6 +482,8 @@ class OPENSKP_EXPORT ComponentDefinitionBuilder {
   /// Raw normalized guide parameters, including half-bounded guides.
   void add_construction_line(Point3 point, Point3 direction, double start_param, double end_param,
                              const GuideOptions& options = {});
+  /// Add a section plane inside this component definition.
+  void add_section_plane(Point3 point, Point3 normal, const SectionPlaneOptions& options = {});
 
   /// Place one instance of another, already-closed component definition inside this one - the
   /// same nesting real SketchUp supports (an assembly definition containing instances of its own
@@ -501,6 +533,46 @@ struct DocumentOptions {
   std::uint64_t next_persistent_id = 0;
   /// Root model behavior, used when a file is loaded as a component.
   std::uint32_t no_scale_mask = 0;
+  /// Shadow and sun settings; unset keeps the blank document's (shadows off, no location).
+  std::optional<ShadowInfo> shadow_info;
+};
+
+/// Active model camera configuration for `SkpBuilder::set_camera`.
+struct CameraOptions {
+  /// Camera position in inches.
+  Point3 eye{100.0, -100.0, 100.0};
+  /// Point the camera looks at, in inches.
+  Point3 target{0.0, 0.0, 0.0};
+  /// Camera up vector; unset computes world Z made orthogonal to the view direction (+Y when
+  /// looking straight down).
+  std::optional<Point3> up;
+  /// `false` for a parallel (orthographic) projection.
+  bool perspective = true;
+  /// Vertical field of view in degrees (0 < fov < 180), used for perspective views.
+  double fov = 35.0;
+  /// Visible height in inches (> 0), used for parallel (orthographic) views.
+  double ortho_height = 200.0;
+};
+
+/// Scene (page tab) configuration for `SkpBuilder::add_scene`.
+struct SceneOptions {
+  /// Camera position in inches.
+  Point3 eye{100.0, -100.0, 100.0};
+  /// Point the camera looks at, in inches.
+  Point3 target{0.0, 0.0, 0.0};
+  /// Camera up vector; unset computes world Z made orthogonal to the view direction (+Y when
+  /// looking straight down).
+  std::optional<Point3> up;
+  /// `false` for a parallel (orthographic) projection.
+  bool perspective = true;
+  /// Vertical field of view in degrees (0 < fov < 180), used for perspective views.
+  double fov = 35.0;
+  /// Visible height in inches (> 0), used for parallel (orthographic) views.
+  double ortho_height = 200.0;
+  /// Layer handles (from `add_layer`) hidden when this scene is active.
+  std::vector<int> hidden_layers;
+  /// The scene's shadow and sun settings; unset uses the model's.
+  std::optional<ShadowInfo> shadow_info;
 };
 
 /// Accumulates geometry and writes it into a new legacy-format (v17) `.skp` file. Construct via
@@ -530,6 +602,13 @@ class OPENSKP_EXPORT SkpBuilder {
   /// Empty generates a new UUID. By default each builder gets its own UUID, stable across writes.
   void set_guid(const std::string& guid);
 
+  /// Set the model's active camera (replaces the blank document's default view on open).
+  void set_camera(const CameraOptions& options);
+
+  /// Add a named SketchUp scene tab (`CViewPage`) with a camera and hidden layer handles.
+  /// Scenes keep the order they were added in, with the first scene selected.
+  void add_scene(const std::string& name, const SceneOptions& options = {});
+
   /// Every material registered so far, by name - populated by `add_material`/
   /// `add_texture_material` as a side effect (they already de-dupe by name through this same
   /// map), not something a caller needs to maintain separately.
@@ -548,12 +627,13 @@ class OPENSKP_EXPORT SkpBuilder {
   /// the final material count too.
   int add_material(const std::string& name, Color4 rgba,
                    std::optional<double> opacity = std::nullopt);
+  int add_material(const std::string& name, Color4 rgba, const MaterialOptions& options);
   /// Overload taking an opaque (alpha = 255) RGB color.
   int add_material(const std::string& name, Color3 rgb,
                    std::optional<double> opacity = std::nullopt);
 
-  /// Register an image-textured material from a local PNG or JPEG file and return a handle to
-  /// pass as `FaceOptions::material`. The format is detected from the file's own magic bytes,
+  /// Register an image-textured material from a local PNG, JPEG, or TIFF file and return a handle
+  /// to pass as `FaceOptions::material`. The format is detected from the file's own magic bytes,
   /// not its extension. Same ordering rules as `add_material`.
   ///
   /// `applied_height`/`applied_width`, if given, are the applied size in INCHES - how much model
@@ -571,12 +651,20 @@ class OPENSKP_EXPORT SkpBuilder {
                            std::optional<std::string> filename = std::nullopt);
   int add_texture_material(const std::string& name, const std::filesystem::path& image_path,
                            const TextureMaterialOptions& options);
+  /// Same as `add_texture_material`, but from PNG, JPEG, or TIFF bytes already in memory (an image
+  /// taken from another file, generated, or downloaded) instead of a file on disk. An empty
+  /// `options.filename` stores `name` plus ".png", ".jpg", or ".tif", from the bytes' own format.
+  int add_texture_material_bytes(const std::string& name, const ByteBuffer& image_bytes,
+                                 const TextureMaterialOptions& options = {});
 
   /// Register a layer and return a handle to pass as `FaceOptions::layer`. Calling this again
   /// with a name already registered returns the same handle (`options` are ignored on a repeat
   /// call - only the first registration sets them). Must be added before the first `add_face`
   /// call and before any `add_component_definition` call, for the same reasons as `add_material`.
   int add_layer(const std::string& name, const LayerOptions& options = {});
+  /// Bind `"Layer0"` in `layers_by_name` to the built-in `Layer0` archive slot (shifted by
+  /// registered materials) without emitting a duplicate `CLayer` record.
+  int register_builtin_layer0();
 
   /// Start a new reusable component definition. Add its geometry via the returned builder's
   /// `add_face`/etc., then call `.close()` on it, then pass it to `add_instance` to place copies
@@ -692,7 +780,7 @@ class OPENSKP_EXPORT SkpBuilder {
 
   /// Add a section plane (SketchUp's Section Plane tool) through `point` with the given `normal`
   /// (need not be unit length), matching `Entities#add_section_plane([point, normal])`.
-  void add_section_plane(Point3 point, Point3 normal);
+  void add_section_plane(Point3 point, Point3 normal, const SectionPlaneOptions& options = {});
 
   /// Return the finished file's bytes.
   ByteBuffer to_bytes();
@@ -718,5 +806,7 @@ class OPENSKP_EXPORT SkpBuilder {
 /// builder->save("output.skp");
 /// \endcode
 OPENSKP_EXPORT std::unique_ptr<SkpBuilder> create();
+OPENSKP_EXPORT std::unique_ptr<SkpBuilder> create(
+    const OrderedAttributeDictList& model_attribute_dicts);
 
 }  // namespace openskp

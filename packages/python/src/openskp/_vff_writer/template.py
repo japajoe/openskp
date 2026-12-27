@@ -18,9 +18,26 @@ import struct
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from typing import Dict, Iterable, KeysView, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, KeysView, List, Optional, Sequence, Tuple, Union
 from xml.sax.saxutils import escape as _xml_escape
 
+from .._blank_document_vff import (
+    _DEFAULT_CAMERA_EYE,
+    _DEFAULT_CAMERA_FOV,
+    _DEFAULT_CAMERA_ORTHO_HEIGHT,
+    _DEFAULT_CAMERA_PERSPECTIVE,
+    _DEFAULT_CAMERA_TARGET,
+    _DEFAULT_CAMERA_UP,
+    _DEFAULT_NEW_LAYER_COLOR_RGB,
+    _DEFAULT_THUMBNAIL_CAMERA_EYE,
+    _DEFAULT_THUMBNAIL_CAMERA_FOV,
+    _DEFAULT_THUMBNAIL_CAMERA_ORTHO_HEIGHT,
+    _DEFAULT_THUMBNAIL_CAMERA_SCALE_2D,
+    _DEFAULT_THUMBNAIL_CAMERA_TARGET,
+    _DEFAULT_THUMBNAIL_CAMERA_UP,
+    BlankDocumentVff,
+    build_plain_png,
+)
 from .archive import (
     ZipEntry,
     build_skp,
@@ -183,9 +200,21 @@ T_STYLES = 0x0206
 T_CAMERA_EYE = 0x34BD
 T_CAMERA_TARGET = 0x34BE
 T_CAMERA_UP = 0x34BF
+T_CAMERA_CLIP_NEAR = 0x34C0
+T_CAMERA_CLIP_FAR = 0x34C1
 T_CAMERA_PERSPECTIVE = 0x34C2
 T_CAMERA_HEIGHT = 0x34C3
 T_CAMERA_FOV = 0x34C4
+T_CAMERA_ASPECT_RATIO = 0x34C5
+T_CAMERA_FOV_IS_HEIGHT = 0x34C6
+T_CAMERA_WINDOW_FLAG = 0x34C7
+T_CAMERA_DESCRIPTION = 0x34C8
+T_CAMERA_IMAGE_WIDTH = 0x34C9
+T_CAMERA_IS_2D = 0x34CA
+T_CAMERA_SCALE_2D = 0x34CB
+T_CAMERA_CENTER_2D_X = 0x34CC
+T_CAMERA_CENTER_2D_Y = 0x34CD
+T_CAMERA_TAIL_FLAG = 0x34CE
 T_PAGE_SELECTED = 0x6D62
 T_PAGE_NAME = 0x6F55
 T_PAGE_PROPERTIES = 0x7149
@@ -203,7 +232,15 @@ T_PAGE_THUMBNAIL_FLAG = 0x7157
 T_PAGE_FLAGS_EMPTY = 0x714B
 T_PAGE_STYLE_FLAGS = 0x715B
 T_PAGE_EMPTY_A = 0x7159
-T_PAGE_EMPTY_B = 0x7151
+T_PAGE_ACTIVE_SECTIONS = 0x7151
+T_PAGE_ENV_IBL = 0x7B0F
+T_PAGE_ENV_DRAW = 0x7B10
+T_PAGE_ENV_ROTATION = 0x7B11
+T_PAGE_ENV_REFLECTION = 0x7B12
+T_PAGE_ENV_SKY_EXPOSURE = 0x7B13
+T_PAGE_ENV_AO_ENABLE = 0x7B14
+T_PAGE_ENV_AO_DISTANCE = 0x7B15
+T_PAGE_ENV_AO_INTENSITY = 0x7B16
 
 T_ATTR_LIST = 0x36B1
 T_ATTR_SET = 0x36B2
@@ -244,11 +281,20 @@ T_DEFINITION_SOURCE = 0x1580
 T_DEFINITION_TIMESTAMP = 0x1581
 T_DEFINITION_FLAG = 0x1582
 T_DEFINITION_KIND = 0x1583
+T_DEFINITION_THUMBNAIL = 0x1585
 T_DEFINITION_BEHAVIOUR = 0x1B58
 T_DEFINITION_ALWAYS_FACE_CAMERA = 0x1B5D
 T_DEFINITION_SHADOWS_FACE_SUN = 0x1B5E
 T_DEFINITION_LIST = 0x1771
 T_DEFINITION_SECTION = 0x1770
+
+T_THUMBNAIL = 0x251C
+T_THUMBNAIL_CAMERA = 0x251D
+T_THUMBNAIL_IMAGE = 0x251E
+T_FILE_REF = 0x2328
+T_FILE_REF_FORMAT = 0x2329
+T_FILE_REF_PATH = 0x232A
+T_FILE_REF_QUALITY = 0x232C
 
 T_INSTANCE = 0x1964
 T_INSTANCE_NAME = 0x1965
@@ -336,7 +382,7 @@ _POOL_TAGS = (
     T_TEXTS,
     T_DIMENSIONS,
 )
-_DEFAULT_LAYER_COLOR = (136, 136, 136)
+_DEFAULT_LAYER_COLOR = _DEFAULT_NEW_LAYER_COLOR_RGB
 
 
 # ── Small record constructors ────────────────────────────────────────────
@@ -368,14 +414,69 @@ def _drawing(
     return Record(T_DRAWING, children=children)
 
 
-def _material_record(entity_id: int, name: str, owner: int) -> Record:
+def _material_record(
+    entity_id: int, name: str, owner: int, attributes: Optional[Record] = None
+) -> Record:
     children = [
-        _entity_base(entity_id),
+        _entity_base(entity_id, attributes),
         record(T_MATERIAL_NAME, name.encode("utf-8")),
         record(T_MATERIAL_OWNER, u8(owner)),
         record(T_MATERIAL_EMPTY, b""),
     ]
     return Record(T_MATERIAL, children=children)
+
+
+_THUMBNAIL_CAMERA_EYE = _DEFAULT_THUMBNAIL_CAMERA_EYE
+_THUMBNAIL_CAMERA_TARGET = _DEFAULT_THUMBNAIL_CAMERA_TARGET
+_THUMBNAIL_CAMERA_UP = _DEFAULT_THUMBNAIL_CAMERA_UP
+_THUMBNAIL_CAMERA_FOV = _DEFAULT_THUMBNAIL_CAMERA_FOV
+_THUMBNAIL_CAMERA_ORTHO_HEIGHT = _DEFAULT_THUMBNAIL_CAMERA_ORTHO_HEIGHT
+_THUMBNAIL_CAMERA_SCALE_2D = _DEFAULT_THUMBNAIL_CAMERA_SCALE_2D
+
+
+def _definition_thumbnail() -> Record:
+    """Default ``CThumbnail`` (``0x1585 > 0x251C > 0x251D > 0x34BC``) for a definition.
+
+    SketchUp's desktop validity check (Model Info > Statistics > Fix Problems)
+    requires every ``0x157C`` ``CComponentDefinition`` (components, groups, and
+    images) to own a ``0x1585`` ``CThumbnail`` record containing a ``0x251D``
+    ``CCamera``; the rendered bitmap reference (``0x251E``) is optional and
+    omitted when no definition thumbnail has been rendered, matching both
+    classic ``create.py::write_thumbnail()`` and SketchUp's own ``Fix Problems``
+    output.
+    """
+    camera = Record(
+        T_CAMERA,
+        children=[
+            record(T_CAMERA_EYE, f64s(_THUMBNAIL_CAMERA_EYE)),
+            record(T_CAMERA_TARGET, f64s(_THUMBNAIL_CAMERA_TARGET)),
+            record(T_CAMERA_UP, f64s(_THUMBNAIL_CAMERA_UP)),
+            record(T_CAMERA_CLIP_NEAR, f64s([0.0])),
+            record(T_CAMERA_CLIP_FAR, f64s([0.0])),
+            record(T_CAMERA_PERSPECTIVE, u8(1)),
+            record(T_CAMERA_FOV, f64s([_THUMBNAIL_CAMERA_FOV])),
+            record(T_CAMERA_HEIGHT, f64s([_THUMBNAIL_CAMERA_ORTHO_HEIGHT])),
+            record(T_CAMERA_ASPECT_RATIO, f64s([0.0])),
+            record(T_CAMERA_FOV_IS_HEIGHT, u8(1)),
+            record(T_CAMERA_WINDOW_FLAG, u8(0)),
+            record(T_CAMERA_DESCRIPTION, b""),
+            record(T_CAMERA_IMAGE_WIDTH, f64s([0.0])),
+            record(T_CAMERA_IS_2D, u8(0)),
+            record(T_CAMERA_SCALE_2D, f64s([_THUMBNAIL_CAMERA_SCALE_2D])),
+            record(T_CAMERA_CENTER_2D_X, f64s([0.0])),
+            record(T_CAMERA_CENTER_2D_Y, f64s([0.0])),
+            record(T_CAMERA_TAIL_FLAG, u8(0)),
+        ],
+    )
+    return Record(
+        T_DEFINITION_THUMBNAIL,
+        children=[
+            Record(
+                T_THUMBNAIL,
+                children=[Record(T_THUMBNAIL_CAMERA, children=[camera])],
+            )
+        ],
+    )
 
 
 def _definition(
@@ -410,6 +511,7 @@ def _definition(
             record(T_DEFINITION_KIND, u32(kind)),
             record(T_DEFINITION_TIMESTAMP, u32(timestamp)),
             behaviour,
+            _definition_thumbnail(),
         ],
     )
 
@@ -567,9 +669,55 @@ def _xml_number(value: float) -> str:
     return text or "0"
 
 
+def _xml_double(value: float) -> str:
+    """Format a finite float64 losslessly and identically across Python and TypeScript."""
+    number = float(value)
+    if number == 0.0:
+        return "0"
+    sign = "-" if number < 0.0 else ""
+    text = repr(abs(number))
+    if "e" in text or "E" in text:
+        mant, exp_str = text.lower().split("e", 1)
+        exp10 = int(exp_str)
+    else:
+        mant = text
+        exp10 = 0
+    if "." in mant:
+        int_part, frac_part = mant.split(".", 1)
+        digits = int_part + frac_part
+        exp10 += len(int_part) - 1
+    else:
+        digits = mant
+        exp10 += len(mant) - 1
+    leading = 0
+    while leading < len(digits) and digits[leading] == "0":
+        leading += 1
+    digits = digits[leading:].rstrip("0")
+    exp10 -= leading
+    if not digits:
+        return "0"
+    if -4 <= exp10 < 16:
+        if exp10 < 0:
+            return f"{sign}0.{'0' * (-exp10 - 1)}{digits}"
+        pos = exp10 + 1
+        if pos >= len(digits):
+            return f"{sign}{digits}{'0' * (pos - len(digits))}"
+        return f"{sign}{digits[:pos]}.{digits[pos:]}"
+    e_sign = "+" if exp10 >= 0 else "-"
+    e_abs = abs(exp10)
+    if len(digits) == 1:
+        return f"{sign}{digits}e{e_sign}{e_abs}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{e_sign}{e_abs}"
+
+
 def _xml_attr(value: str) -> str:
     """Escape a value for a double- or single-quoted XML attribute."""
     return _xml_escape(value, {'"': "&quot;", "'": "&apos;"})
+
+
+def _xml_cdata(value: str) -> str:
+    """Wrap *value* in XML CDATA, splitting any embedded ``]]>`` sequence."""
+    return f"<![CDATA[{value.replace(']]>', ']]]]><![CDATA[>')}]]>"
 
 
 def _validate_xml_name(name: str, kind: str) -> None:
@@ -586,6 +734,105 @@ def _validate_xml_name(name: str, kind: str) -> None:
             )
 
 
+def _xml_attr_value_line(
+    value,
+    tag: str,
+    key_attr: str,
+    indent: str,
+    depth: int = 0,
+) -> str:
+    if depth > 64:
+        raise SkpWriteError("attribute array nesting exceeds maximum depth")
+    if value is None:
+        return f'{indent}<{tag}{key_attr} type="0"/>\n'
+    if isinstance(value, bool):
+        return f'{indent}<{tag}{key_attr} type="7">{1 if value else 0}</{tag}>\n'
+    if isinstance(value, Timestamp):
+        number = int(value)
+        if not 0 <= number < 1 << 32:
+            raise SkpWriteError("Timestamp must be in [0, 2**32)")
+        return f'{indent}<{tag}{key_attr} type="9">{number}</{tag}>\n'
+    if isinstance(value, Length):
+        number = float(value)
+        if not math.isfinite(number):
+            raise SkpWriteError("attribute Length values must be finite")
+        return f'{indent}<{tag}{key_attr} type="12">{_xml_double(number)}</{tag}>\n'
+    if isinstance(value, int):
+        if not -(1 << 31) <= value < 1 << 31:
+            raise SkpWriteError("attribute integers must fit a signed 32-bit value")
+        return f'{indent}<{tag}{key_attr} type="4">{value}</{tag}>\n'
+    if isinstance(value, float):
+        number = float(value)
+        if not math.isfinite(number):
+            raise SkpWriteError("attribute Float values must be finite")
+        return f'{indent}<{tag}{key_attr} type="6">{_xml_double(number)}</{tag}>\n'
+    if isinstance(value, str):
+        _validate_xml_name(value, "attribute string")
+        return f'{indent}<{tag}{key_attr} type="10">{_xml_cdata(value)}</{tag}>\n'
+    if isinstance(value, Point3d):
+        coords = [float(value.x), float(value.y), float(value.z)]
+        if not all(math.isfinite(c) for c in coords):
+            raise SkpWriteError("attribute Point3d values must be finite")
+        return (
+            f'{indent}<{tag}{key_attr} type="17">\n'
+            f'{indent}  <point x="{_xml_double(coords[0])}" '
+            f'y="{_xml_double(coords[1])}" z="{_xml_double(coords[2])}"/>\n'
+            f'{indent}</{tag}>\n'
+        )
+    if isinstance(value, Vector3d):
+        coords = [float(value.x), float(value.y), float(value.z)]
+        if not all(math.isfinite(c) for c in coords):
+            raise SkpWriteError("attribute Vector3d values must be finite")
+        return (
+            f'{indent}<{tag}{key_attr} type="18">\n'
+            f'{indent}  <vector x="{_xml_double(coords[0])}" '
+            f'y="{_xml_double(coords[1])}" z="{_xml_double(coords[2])}"/>\n'
+            f'{indent}</{tag}>\n'
+        )
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            return f'{indent}<{tag}{key_attr} type="11" count="0"/>\n'
+        parts = [f'{indent}<{tag}{key_attr} type="11" count="{len(value)}">\n']
+        for element in value:
+            parts.append(_xml_attr_value_line(element, "value", "", indent + "  ", depth + 1))
+        parts.append(f"{indent}</{tag}>\n")
+        return "".join(parts)
+    raise SkpWriteError(f"unsupported attribute value type: {type(value).__name__}")
+
+
+def _material_attribute_dictionaries_xml(
+    attribute_dicts: Sequence[Tuple[str, Dict[str, object]]],
+) -> str:
+    if not attribute_dicts:
+        return ""
+    parts = [f'    <n0:AttributeDictionaries count="{len(attribute_dicts)}">\n']
+    for dict_name, entries in attribute_dicts:
+        _validate_xml_name(dict_name, "attribute dictionary")
+        if not entries:
+            parts.append(
+                f'      <n0:AttributeDictionary name="{_xml_attr(dict_name)}" count="0"/>\n'
+            )
+            continue
+        parts.append(
+            f'      <n0:AttributeDictionary name="{_xml_attr(dict_name)}" count="{len(entries)}">\n'
+        )
+        for key, val in entries.items():
+            key_str = str(key)
+            _validate_xml_name(key_str, "attribute key")
+            parts.append(
+                _xml_attr_value_line(
+                    val,
+                    "n0:Attribute",
+                    f' key="{_xml_attr(key_str)}"',
+                    "        ",
+                    0,
+                )
+            )
+        parts.append("      </n0:AttributeDictionary>\n")
+    parts.append("    </n0:AttributeDictionaries>\n")
+    return "".join(parts)
+
+
 def _packed_average(rgb: Tuple[int, int, int]) -> int:
     red, green, blue = rgb
     return (0xFF << 24) | (blue << 16) | (green << 8) | red
@@ -598,6 +845,7 @@ def material_xml(
     layer_color: bool = False,
     opacity: float = 1.0,
     texture: Optional[Dict[str, object]] = None,
+    attribute_dicts: Sequence[Tuple[str, Dict[str, object]]] = (),
 ) -> bytes:
     """A ``material.xml`` as SketchUp 2025 writes it.
 
@@ -605,6 +853,8 @@ def material_xml(
     (``Layer_<name>``); SketchUp writes ``pbrPromoState`` 0 and "belongs to
     another entity" for those.  An opacity below 1 is stored as
     ``useTrans="1"`` with ``trans = 1 - opacity`` (SketchUp's convention).
+    Material attribute dictionaries live inside ``<n0:AttributeDictionaries>``
+    rather than in ``model.dat``.
     """
     _validate_xml_name(name, "material")
     red, green, blue = (max(0, min(255, int(c))) for c in rgb)
@@ -639,6 +889,12 @@ def material_xml(
             "    </mat:texture>\n"
             + _pbr_block(width, height)
         )
+    attrs_block = _material_attribute_dictionaries_xml(attribute_dicts)
+    types_ns = (
+        ' xmlns:n0="http://sketchup.google.com/schemas/1.0/types"'
+        if attrs_block
+        else ""
+    )
     text = (
         '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
         '<materialDocument xmlns="http://sketchup.google.com/schemas/sketchup/1.0/material" '
@@ -646,8 +902,9 @@ def material_xml(
         f'  <mat:material name="{_xml_attr(name)}" type="{type_attr}" workflow="0" '
         f'colorRed="{red}" colorGreen="{green}" colorBlue="{blue}" '
         f'colorizeType="0" trans="{trans_attr}" useTrans="{use_trans}" '
-        f'pbrPromoState="{promo}" hasTexture="{has_texture}">\n'
+        f'pbrPromoState="{promo}" hasTexture="{has_texture}"{types_ns}>\n'
         + block
+        + attrs_block
         + "  </mat:material>\n"
         "</materialDocument>\n"
     )
@@ -695,11 +952,18 @@ def _material_folder_for(name: str, taken: KeysView[str] | set[str]) -> str:
 
 
 class Template:
-    """A SketchUp-written VFF document parsed into an editable record tree."""
+    """A VFF document (from ``build_blank_vff()`` or a user template) parsed into an editable record tree."""
 
-    def __init__(self, data: bytes, options: Optional[dict] = None) -> None:
+    def __init__(
+        self,
+        data: Union[bytes, BlankDocumentVff],
+        options: Optional[dict] = None,
+    ) -> None:
         self.options = dict(options or {})
         self._guid_counter = 0
+        if isinstance(data, BlankDocumentVff):
+            self._init_from_blank_document(data)
+            return
         zip_offset = data.find(b"PK\x03\x04")
         if zip_offset < 0:
             raise ValueError("not a VFF file: no embedded ZIP archive")
@@ -742,9 +1006,9 @@ class Template:
         }
         self._read_layers()
         self._read_materials()
-        self.default_layer_id = self.layers.get("Layer0") or (
-            next(iter(self.layers.values())) if self.layers else None
-        )
+        self.default_layer_id = next(iter(self.layers.values())) if self.layers else None
+        self._default_layer_color = _DEFAULT_LAYER_COLOR
+        self._thumbnail_png: Optional[bytes] = None
         self.font_id = self._read_font_id()
         self.style_id = self._read_style_id()
         self.scenes: List[dict] = []
@@ -752,6 +1016,43 @@ class Template:
         self.definitions = self._read_definitions()
         self.new_entries: List[ZipEntry] = []
         self._entry_names = set(self._by_name)
+
+    def _init_from_blank_document(self, doc: BlankDocumentVff) -> None:
+        self.header = doc.header
+        self.header_offset = doc.header_vff_offset
+        self.entries = list(doc.entries)
+        self._by_name = {e.name: e for e in self.entries}
+        top = parse_records(doc.model_dat, MODEL_CONTAINERS)
+        self.document = top[0]
+        self.sections = {}
+        for child in self.document.children or []:
+            self.sections.setdefault(child.tag, child)
+        self.next_id = doc.initial_next_id
+        self.layers = {doc.default_layer_name: doc.default_layer_id}
+        self.layer_ids = {doc.default_layer_id: doc.default_layer_name}
+        self._layer_names = {doc.default_layer_name.lower(): doc.default_layer_name}
+        self.materials = {}
+        self.material_ids = {}
+        self._material_names = {}
+        self.texture_sizes = {}
+        self.material_folders = [doc.default_layer_material_folder]
+        self._material_folder_keys = {doc.default_layer_material_folder.lower()}
+        self.default_layer_id = doc.default_layer_id
+        self._default_layer_color = doc.default_new_layer_rgb
+        self._thumbnail_png = doc.thumbnail_png
+        self.font_id = doc.default_font_id
+        self.style_id = doc.default_style_id
+        self.scenes = []
+        self.camera = None
+        self.definitions = []
+        self.new_entries = []
+        self._entry_names = set(self._by_name)
+
+    @classmethod
+    def from_blank_document(
+        cls, doc: BlankDocumentVff, options: Optional[dict] = None
+    ) -> "Template":
+        return cls(doc, options=options)
 
     def guid_bytes(self) -> bytes:
         """Windows-order GUID bytes; random by default, reproducible when
@@ -957,23 +1258,30 @@ class Template:
         return name
 
     def add_material(
-        self, name: str, rgb: Tuple[int, int, int], opacity: float = 1.0
+        self,
+        name: str,
+        rgb: Tuple[int, int, int],
+        opacity: float = 1.0,
+        attribute_dicts: Sequence[Tuple[str, Dict[str, object]]] = (),
     ) -> int:
         _validate_xml_name(name, "material")
         if name in self.materials:
             return self.materials[name]
-        name = self._unique_material_name(name)
-        folder = _material_folder_for(name, self._material_folder_keys)
+        unique_name = self._unique_material_name(name)
+        xml = material_xml(
+            unique_name, rgb, opacity=opacity, attribute_dicts=attribute_dicts
+        )
+        folder = _material_folder_for(unique_name, self._material_folder_keys)
         identifier = self.alloc_id()
         self._material_list().children.append(_material_record(identifier, folder, 0))
-        self.material_ids[identifier] = name
+        self.material_ids[identifier] = unique_name
         self.material_folders.append(folder)
         self._material_folder_keys.add(folder.lower())
-        self.materials[name] = identifier
-        self._material_names[name.lower()] = name
+        self.materials[unique_name] = identifier
+        self._material_names[unique_name.lower()] = unique_name
         self._add_entry(
             f"materials/{folder}/material.xml",
-            material_xml(name, rgb, opacity=opacity),
+            xml,
         )
         return identifier
 
@@ -988,23 +1296,34 @@ class Template:
         opacity: float,
         average_rgb: Tuple[int, int, int],
         texture_filename: str,
+        attribute_dicts: Sequence[Tuple[str, Dict[str, object]]] = (),
     ) -> int:
         """Append an image-textured material and its two archive entries."""
         if name in self.materials:
             return self.materials[name]
         if width <= 0 or height <= 0:
             raise SkpWriteError("a texture's applied size must be positive")
-        name = self._unique_material_name(name)
-        folder = _material_folder_for(name, self._material_folder_keys)
-        identifier = self.alloc_id()
-        self._material_list().children.append(
-            _material_record(identifier, folder, 0)
+        unique_name = self._unique_material_name(name)
+        xml = material_xml(
+            unique_name,
+            average_rgb,
+            opacity=opacity,
+            texture={
+                "width": float(width),
+                "height": float(height),
+                "filename": texture_filename,
+                "basename": image_name,
+            },
+            attribute_dicts=attribute_dicts,
         )
-        self.material_ids[identifier] = name
+        folder = _material_folder_for(unique_name, self._material_folder_keys)
+        identifier = self.alloc_id()
+        self._material_list().children.append(_material_record(identifier, folder, 0))
+        self.material_ids[identifier] = unique_name
         self.material_folders.append(folder)
         self._material_folder_keys.add(folder.lower())
-        self.materials[name] = identifier
-        self._material_names[name.lower()] = name
+        self.materials[unique_name] = identifier
+        self._material_names[unique_name.lower()] = unique_name
         self.texture_sizes[identifier] = (float(width), float(height))
         self._add_entry(
             f"materials/{folder}/{image_name}",
@@ -1013,17 +1332,7 @@ class Template:
         )
         self._add_entry(
             f"materials/{folder}/material.xml",
-            material_xml(
-                name,
-                average_rgb,
-                opacity=opacity,
-                texture={
-                    "width": float(width),
-                    "height": float(height),
-                    "filename": texture_filename,
-                    "basename": image_name,
-                },
-            ),
+            xml,
         )
         return identifier
 
@@ -1032,6 +1341,7 @@ class Template:
         name: str,
         color: Optional[Tuple[int, int, int]] = None,
         hidden: bool = False,
+        attribute_dicts: Sequence[Tuple[str, Dict[str, object]]] = (),
     ) -> int:
         _validate_xml_name(name, "tag")
         if name in self.layers:
@@ -1040,7 +1350,8 @@ class Template:
             # SketchUp's layer manager is case-insensitive: "wood" after
             # "Wood" returns the same tag rather than creating a second one.
             return self.layers[self._layer_names[name.lower()]]
-        colour = color if color is not None else _DEFAULT_LAYER_COLOR
+        attr_rec = _attribute_container(attribute_dicts)
+        colour = color if color is not None else self._default_layer_color
         identifier = self.alloc_id()
         material_id = self.alloc_id()
         folder = _material_folder_for(f"Layer_{name}", self._material_folder_keys)
@@ -1049,7 +1360,7 @@ class Template:
         layer = Record(
             T_LAYER,
             children=[
-                _entity_base(identifier),
+                _entity_base(identifier, attr_rec),
                 record(T_LAYER_NAME, name.encode("utf-8")),
                 record(T_LAYER_HIDDEN, u8(1 if hidden else 0)),
                 Record(
@@ -1194,6 +1505,7 @@ class Template:
         fov: float,
         ortho_height: float,
         hidden_layers: Sequence[int],
+        section_plane: Optional[int] = None,
     ) -> None:
         if not name:
             raise SkpWriteError("a scene needs a name")
@@ -1224,6 +1536,7 @@ class Template:
             "fov": float(fov),
             "ortho_height": float(ortho_height),
             "hidden_layers": list(dict.fromkeys(hidden_layers)),
+            "section_plane": section_plane,
         })
 
     @staticmethod
@@ -1341,8 +1654,17 @@ class Template:
             if identifier is not None:
                 page_ids.append(identifier)
         style_payload = varint(self.style_id) if self.style_id is not None else b""
+        properties = 1 | 2 | 4 | 8 | 32
+        # As soon as one scene has a cut, every scene saves its own (or none).
+        # A scene that saves nothing would keep the cut of the scene before it.
+        if any(scene["section_plane"] is not None for scene in self.scenes):
+            properties |= 64
         for scene in self.scenes:
             page_id = self.alloc_id()
+            plane = scene["section_plane"]
+            section_payload = b""
+            if plane is not None:
+                section_payload = bytes([len(varint(plane))]) + varint(plane)
             hidden_payload = b"".join(
                 bytes([len(varint(layer))]) + varint(layer)
                 for layer in scene["hidden_layers"]
@@ -1357,7 +1679,7 @@ class Template:
                             record(T_PAGE_NAME, scene["name"].encode("utf-8")),
                         ],
                     ),
-                    record(T_PAGE_PROPERTIES, u32(1 | 2 | 4 | 8 | 32)),
+                    record(T_PAGE_PROPERTIES, u32(properties)),
                     Record(
                         T_PAGE_CAMERA,
                         children=[self._camera_record(scene)],
@@ -1366,18 +1688,23 @@ class Template:
                     record(T_PAGE_STYLE, style_payload),
                     record(T_PAGE_RENDERING, self.sections[T_RENDERING].payload),
                     record(T_PAGE_SHADOWS, self.sections[T_SHADOWS].payload),
-                    record(
+                    Record(
                         T_PAGE_STYLE_FLAGS,
-                        bytes.fromhex(
-                            "0f7b0100000000107b0100000000117b0400000000000000127b040000000000"
-                            "803f137b040000000000803f147b0100000000157b0400000000000000167b04"
-                            "00000000000000"
-                        ),
+                        children=[
+                            record(T_PAGE_ENV_IBL, u8(0)),
+                            record(T_PAGE_ENV_DRAW, u8(0)),
+                            record(T_PAGE_ENV_ROTATION, struct.pack("<f", 0.0)),
+                            record(T_PAGE_ENV_REFLECTION, struct.pack("<f", 1.0)),
+                            record(T_PAGE_ENV_SKY_EXPOSURE, struct.pack("<f", 1.0)),
+                            record(T_PAGE_ENV_AO_ENABLE, u8(0)),
+                            record(T_PAGE_ENV_AO_DISTANCE, struct.pack("<f", 0.0)),
+                            record(T_PAGE_ENV_AO_INTENSITY, struct.pack("<f", 0.0)),
+                        ],
                     ),
                     record(T_PAGE_AXES, self.sections[T_AXES].payload),
                     record(T_PAGE_HIDDEN_LAYERS, hidden_payload),
                     record(T_PAGE_EMPTY_A, b""),
-                    record(T_PAGE_EMPTY_B, b""),
+                    record(T_PAGE_ACTIVE_SECTIONS, section_payload),
                     record(T_PAGE_ANIMATION, u8(1)),
                     record(T_PAGE_DISPLAY_NAME, scene["name"].encode("utf-8")),
                     record(T_PAGE_TRANSITION, f64s([-1.0])),
@@ -1400,12 +1727,12 @@ class Template:
         camera = self.camera
         if camera is None:
             camera = {
-                "eye": (100.0, -100.0, 100.0),
-                "target": (0.0, 0.0, 0.0),
-                "up": self._default_up((100.0, -100.0, 100.0), (0.0, 0.0, 0.0)),
-                "perspective": False,
-                "fov": 35.0,
-                "ortho_height": 200.0,
+                "eye": _DEFAULT_CAMERA_EYE,
+                "target": _DEFAULT_CAMERA_TARGET,
+                "up": _DEFAULT_CAMERA_UP,
+                "perspective": _DEFAULT_CAMERA_PERSPECTIVE,
+                "fov": _DEFAULT_CAMERA_FOV,
+                "ortho_height": _DEFAULT_CAMERA_ORTHO_HEIGHT,
             }
         section = self.sections.get(T_CAMERA_MODEL)
         if section is None:
@@ -1449,10 +1776,15 @@ class Template:
         # has been checked against, so the writer keeps that slot even when a
         # template (an SDK save, for example) has no thumbnail entries.
         if len(thumbnails) < 2:
+            fallback_png = (
+                self._thumbnail_png
+                if self._thumbnail_png is not None
+                else build_plain_png()
+            )
             existing = {e.name for e in thumbnails}
             for fallback in ("meta/model_thumbnail.png", "meta/preview_thumbnail.png"):
                 if fallback not in existing:
-                    thumbnails.append(ZipEntry(fallback, _TINY_PNG, 0x0000))
+                    thumbnails.append(ZipEntry(fallback, fallback_png, 0x0000))
         thumbnails = [
             next(e for e in thumbnails if e.name == "meta/model_thumbnail.png"),
             next(e for e in thumbnails if e.name == "meta/preview_thumbnail.png"),
@@ -1467,15 +1799,6 @@ class Template:
         entries.append(ZipEntry("model.dat", model_dat, 0x0006))
         # The template's own header (including its model revision) is kept.
         return build_skp(self.header, entries)
-
-
-#: Valid 1x1 transparent PNG, used only to fill the two thumbnail slots of a
-#: template that has none (the slots keep meta.dat at index 2).
-_TINY_PNG = bytes.fromhex(
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d49444154789c626000000000ffff03000006000557bfabd400000000"
-    "49454e44ae426082"
-)
 
 
 # ── Entity containers ───────────────────────────────────────────────────
@@ -1669,6 +1992,8 @@ class EntityEditor:
             + normal[1] * outer[0][1]
             + normal[2] * outer[0][2]
         )
+        if not math.isfinite(plane_d):
+            raise ValueError("face points overflow plane calculation")
         rings = [outer]
         for hole in holes:
             source = getattr(hole, "points", hole)
@@ -1929,6 +2254,7 @@ class EntityEditor:
         *,
         layer: Optional[int] = None,
         hidden: bool = False,
+        text: str = "",
     ) -> int:
         identifier = self.template.alloc_id()
         item = Record(
@@ -1942,7 +2268,7 @@ class EntityEditor:
                             layer=layer,
                             flags=0x06 | (0x01 if hidden else 0),
                         ),
-                        record(T_DIMENSION_HEAD_EMPTY, b""),
+                        record(T_DIMENSION_HEAD_EMPTY, text.encode("utf-8")),
                         record(T_DIMENSION_FONT, varint(self._font_id())),
                         record(T_DIMENSION_HEAD_FLAG, u8(0)),
                         record(T_DIMENSION_HEAD_ARROW, u32(3)),
@@ -2039,7 +2365,9 @@ class EntityEditor:
         name: str = "",
         symbol: str = "",
         active: bool = False,
+        layer: Optional[int] = None,
         hidden: bool = False,
+        locked: bool = False,
     ) -> int:
         p = tuple(float(c) for c in point)
         n = tuple(float(c) for c in normal)
@@ -2058,7 +2386,8 @@ class EntityEditor:
             children=[
                 _drawing(
                     identifier,
-                    flags=0x06 | (0x01 if hidden else 0),
+                    layer=layer,
+                    flags=0x06 | (0x01 if hidden else 0) | (0x20 if locked else 0),
                 ),
                 record(T_SECTION_PLANE, f64s([a, b, c, d])),
                 record(T_SECTION_NAME, name.encode("utf-8")),
@@ -2090,33 +2419,54 @@ class EntityEditor:
         """
         if len(points) < 2:
             raise ValueError("a curve needs at least two points")
-        coordinates = [tuple(float(c) for c in point) for point in points]
+        coordinates = [
+            (float(point[0]), float(point[1]), float(point[2]))
+            for point in points
+        ]
         count = len(coordinates) if closed else len(coordinates) - 1
+        if count == 1:
+            start_pt, end_pt = coordinates[0], coordinates[1]
+            if start_pt == end_pt:
+                raise ValueError("a curve has a repeated adjacent point")
+            start = self.add_vertex(start_pt)
+            end = self.add_vertex(end_pt)
+            edge_id, _forward = self.add_edge(
+                start, end, layer, flags=flags, curve=None
+            )
+            return 0, [edge_id]
+
         temp_ids: Dict[Tuple[float, float, float], int] = {}
         next_temp = -1
+        vertices = self.vertices
 
         def vertex_id(point: Tuple[float, float, float]) -> int:
             nonlocal next_temp
-            existing = self.vertices.get(point)
+            existing = vertices.get(point)
             if existing is not None:
                 return existing
-            if point not in temp_ids:
-                temp_ids[point] = next_temp
+            tmp = temp_ids.get(point)
+            if tmp is None:
+                tmp = next_temp
+                temp_ids[point] = tmp
                 next_temp -= 1
-            return temp_ids[point]
+            return tmp
 
-        simulated = {frozenset(key) for key in self.edges}
+        existing_edges = self.edges
+        added: set[Tuple[int, int]] = set()
         seg_new: List[bool] = []
+        n_coords = len(coordinates)
         for index in range(count):
-            start = coordinates[index % len(coordinates)]
-            end = coordinates[(index + 1) % len(coordinates)]
+            start = coordinates[index % n_coords]
+            end = coordinates[(index + 1) % n_coords]
             if start == end:
                 raise ValueError("a curve has a repeated adjacent point")
-            key = frozenset((vertex_id(start), vertex_id(end)))
-            if key in simulated:
+            a = vertex_id(start)
+            b = vertex_id(end)
+            key = (a, b) if a <= b else (b, a)
+            if key in existing_edges or key in added:
                 seg_new.append(False)
             else:
-                simulated.add(key)
+                added.add(key)
                 seg_new.append(True)
 
         runs: List[List[int]] = []

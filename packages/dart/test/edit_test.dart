@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:openskp/openskp.dart';
+import 'package:openskp/src/blank_document.dart';
 import 'package:test/test.dart';
 
 /// Tests for `edit.dart` - loading an existing legacy `.skp` file and
@@ -331,15 +332,22 @@ void main() {
       }
     });
 
-    test('an empty (blank scaffold) source can still be saved after adding geometry', () {
-      final result = openExisting('$fixturesDir/blank_v17.skp');
-      expect(
-        () => result.builder.toBytes(),
-        throwsA(isA<SkpWriteError>().having((e) => e.message, 'message', contains('no geometry'))),
-      );
-      result.builder.addFace(square);
-      final data = result.builder.toBytes();
-      expect(data, isNotEmpty);
+    test('an empty (blank document) source can still be saved after adding geometry', () {
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_blank_');
+      try {
+        final blankPath = '${tmpDir.path}/blank.skp';
+        File(blankPath).writeAsBytesSync(buildBlankV17().data);
+        final result = openExisting(blankPath);
+        expect(
+          () => result.builder.toBytes(),
+          throwsA(isA<SkpWriteError>().having((e) => e.message, 'message', contains('no geometry'))),
+        );
+        result.builder.addFace(square);
+        final data = result.builder.toBytes();
+        expect(data, isNotEmpty);
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
     });
 
     test('replays nested and root construction guides (including guide-only definitions)', () {
@@ -545,7 +553,7 @@ void main() {
         final defMat = defBuilder.addTextureMaterial('DefaultMat', pngPath);
         defBuilder.addFace(square, material: defMat);
         final defModel = SkpFile.fromBuffer(defBuilder.toBytes()).parse();
-        expect(defModel.materials.single.texture!.filename, pngPath);
+        expect(defModel.materials.single.texture!.filename, 'staged.png');
 
         final srcBuilder = create();
         final m1 = srcBuilder.addTextureMaterial(
@@ -579,6 +587,510 @@ void main() {
         expect(
           {for (final m in rebuilt.materials) m.name: m.texture!.filename},
           {for (final m in orig.materials) m.name: m.texture!.filename},
+        );
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('openExisting preserves the opened file defaults rather than OpenSKP defaults', () {
+      // 1. Real classic v17 fixture preserves its own face colours, Layer0 colour,
+      // camera, geo-location, fonts, and style instead of OpenSKP's blank defaults.
+      final capPath = '$fixturesDir/capilla_quiroz_v17.skp';
+      final capRaw = File(capPath).readAsBytesSync();
+      final capOrig = SkpFile.fromBuffer(capRaw).parse();
+      final capOrigDef = extractClassicDefaults(capRaw, capOrig);
+
+      final capEdited = openExisting(capPath);
+      final capOut = capEdited.builder.toBytes();
+      final capRebuilt = SkpFile.fromBuffer(capOut).parse();
+      final capRebuiltDef = extractClassicDefaults(capOut, capRebuilt);
+
+      expect(capRebuilt.faceFrontColor, capOrig.faceFrontColor);
+      expect(capRebuilt.faceBackColor, capOrig.faceBackColor);
+      expect(capRebuiltDef.layer0Color, capOrigDef.layer0Color);
+      expect(capRebuiltDef.city, capOrigDef.city);
+      expect(capRebuiltDef.country, capOrigDef.country);
+      expect(capRebuiltDef.latitude, closeTo(capOrigDef.latitude, 1e-6));
+      expect(capRebuiltDef.longitude, closeTo(capOrigDef.longitude, 1e-6));
+      expect(capRebuiltDef.savedStyleName, capOrigDef.savedStyleName);
+      expect(capRebuiltDef.dimFontName, capOrigDef.dimFontName);
+      expect(capRebuiltDef.textFontName, capOrigDef.textFontName);
+      expect(capRebuiltDef.cameraEye.$1, closeTo(capOrigDef.cameraEye.$1, 1e-6));
+      expect(capRebuiltDef.cameraEye.$2, closeTo(capOrigDef.cameraEye.$2, 1e-6));
+      expect(capRebuiltDef.cameraEye.$3, closeTo(capOrigDef.cameraEye.$3, 1e-6));
+      expect(capRebuiltDef.cameraPerspective, capOrigDef.cameraPerspective);
+
+      // 2. Synthetic classic file with custom non-OpenSKP defaults keeps them on reopen.
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_defaults_');
+      try {
+        final custom = ClassicDefaults()
+          ..city = 'Zurich'
+          ..country = 'Switzerland'
+          ..latitude = 47.3769
+          ..longitude = 8.5417
+          ..tzOffset = 1.0
+          ..shadowTime = 1700000000
+          ..cameraEye = (42.0, -84.0, 63.0)
+          ..cameraTarget = (1.0, 2.0, 3.0)
+          ..cameraPerspective = false
+          ..cameraOrthoHeight = 88.0
+          ..layer0Color = (33, 66, 99, 255)
+          ..dimFontName = 'Courier New'
+          ..dimFontPointSize = 14
+          ..textFontName = 'Georgia'
+          ..textFontPointSize = 11
+          ..savedStyleName = 'Custom Blueprint'
+          ..savedStyleDescription = 'Preserved across openExisting.'
+          ..workingStyleName = 'Custom Blueprint'
+          ..workingStyleDescription = 'Preserved across openExisting.';
+        final frontAbgr = packAbgr(210, 220, 230, 255).toDouble();
+        final backAbgr = packAbgr(40, 50, 60, 255).toDouble();
+        custom.savedStyleItems[2002] = frontAbgr;
+        custom.workingStyleItems[2002] = frontAbgr;
+        custom.savedStyleItems[2003] = backAbgr;
+        custom.workingStyleItems[2003] = backAbgr;
+
+        final customBuilder = SkpBuilder(buildBlankV17(custom))..addFace(square);
+        final srcPath = saveToTempFile(customBuilder, tmpDir, 'custom.skp');
+        final reopened = openExisting(srcPath);
+        final outBytes = reopened.builder.toBytes();
+        final outModel = SkpFile.fromBuffer(outBytes).parse();
+        final outDef = extractClassicDefaults(outBytes, outModel);
+
+        expect(outModel.faceFrontColor, (210, 220, 230));
+        expect(outModel.faceBackColor, (40, 50, 60));
+        expect(outDef.layer0Color, (33, 66, 99, 255));
+        expect(outDef.city, 'Zurich');
+        expect(outDef.country, 'Switzerland');
+        expect(outDef.latitude, closeTo(47.3769, 1e-6));
+        expect(outDef.longitude, closeTo(8.5417, 1e-6));
+        expect(outDef.tzOffset, closeTo(1.0, 1e-6));
+        expect(outDef.shadowTime, 1700000000);
+        expect(outDef.dimFontName, 'Courier New');
+        expect(outDef.dimFontPointSize, 14);
+        expect(outDef.textFontName, 'Georgia');
+        expect(outDef.textFontPointSize, 11);
+        expect(outDef.savedStyleName, 'Custom Blueprint');
+        expect(outDef.savedStyleDescription, 'Preserved across openExisting.');
+        expect(outDef.cameraPerspective, isFalse);
+        expect(outDef.cameraOrthoHeight, closeTo(88.0, 1e-6));
+        expect(outDef.cameraEye, (42.0, -84.0, 63.0));
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('preserves pre-2020 derived units, SU3-SU8 settings, DisplayShadows, GeoReference, and TIFF textures', () {
+      // 1 & 3. Pre-2020 Area/Volume derivation + DisplayShadows on capilla_quiroz_v17.skp.
+      final capOut = openExisting('$fixturesDir/capilla_quiroz_v17.skp').builder.toBytes();
+      final capModel = SkpFile.fromBuffer(capOut).parse();
+      final capDef = extractClassicDefaults(capOut, capModel);
+      expect(capDef.lengthUnit, 4);
+      expect(capDef.areaUnit, 4);
+      expect(capDef.volumeUnit, 4);
+      expect(capDef.areaPrecision, 2);
+      expect(capDef.volumePrecision, 2);
+      expect(capDef.displayShadows, isTrue);
+
+      // 2a. SketchUp 3 inline camera, CShadowInfo, pre-style name ("Style" / ""), and CRenderingOptions.
+      final v3Out = openExisting('$fixturesDir/legacy_v3_synthetic.skp').builder.toBytes();
+      final v3Model = SkpFile.fromBuffer(v3Out).parse();
+      final v3Def = extractClassicDefaults(v3Out, v3Model);
+      expect(v3Def.cameraEye.$1, closeTo(100.0, 1e-6));
+      expect(v3Def.cameraEye.$2, closeTo(-100.0, 1e-6));
+      expect(v3Def.cameraEye.$3, closeTo(100.0, 1e-6));
+      expect(v3Def.cameraPerspective, isFalse);
+      expect(v3Def.savedStyleName, 'Style');
+      expect(v3Def.savedStyleDescription, '');
+      expect(v3Def.city, 'Boulder (CO)');
+      expect(v3Def.country, 'USA');
+      expect(v3Def.shadowTime, 1782048600);
+      expect(v3Def.savedStyleItems[1009], closeTo(4.0, 1e-6));
+      expect(v3Def.savedStyleItems[1011], closeTo(5.0, 1e-6));
+      expect(v3Def.lengthFormat, 1);
+      expect(v3Def.lengthPrecision, 4);
+      expect(v3Def.areaPrecision, 2);
+      expect(v3Def.volumePrecision, 2);
+
+      // 2b. SketchUp 4 & 6 tail OptionsProviders (Units/Page/Slideshow), style, and rendering options.
+      for (final fname in ['color_by_tag_v4.skp', 'color_by_tag_v6.skp']) {
+        final oldOut = openExisting('$fixturesDir/$fname').builder.toBytes();
+        final oldModel = SkpFile.fromBuffer(oldOut).parse();
+        final oldDef = extractClassicDefaults(oldOut, oldModel);
+        expect(oldModel.colorByTag, isTrue);
+        expect(oldDef.savedStyleName, 'Style');
+        expect(oldDef.savedStyleDescription, '');
+        expect(oldDef.lengthFormat, 1);
+        expect(oldDef.lengthPrecision, 4);
+        expect(oldDef.areaPrecision, 2);
+        expect(oldDef.volumePrecision, 2);
+        expect(oldDef.transitionTime, closeTo(1.5, 1e-6));
+        expect(oldDef.loopSlideshow, isTrue);
+        expect(oldDef.slideTime, closeTo(1.0, 1e-6));
+        expect(oldDef.savedStyleItems[1009], closeTo(4.0, 1e-6));
+        expect(oldDef.savedStyleItems[1011], closeTo(5.0, 1e-6));
+      }
+
+      // 2c, 3, 4 & 5. SketchUp 8 CSkpStyle (fmt_ver=1, kind=5 STYLE_COLOR, kind=3 STYLE_INT32),
+      // non-style CRenderingOptions, GeoReference dictionary, and TIFF textures.
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_classic_559_');
+      try {
+        final savedFront = packAbgr(212, 188, 140, 255).toDouble();
+        final workFront = packAbgr(195, 175, 130, 255).toDouble();
+        final savedBg = packAbgr(235, 240, 245, 255).toDouble();
+        final su8Defaults = ClassicDefaults()
+          ..savedStyleName = 'SU8 Architectural'
+          ..savedStyleDescription = 'SketchUp 8 style with kind=5 colours.'
+          ..workingStyleName = 'SU8 Working'
+          ..workingStyleDescription = 'Modified SU8 working style.'
+          ..displayShadows = true
+          ..displayFog = true
+          ..fogColor = (180, 190, 200, 255)
+          ..fogUseBkColor = false
+          ..fogStartDist = 25.0
+          ..fogEndDist = 250.0
+          ..inactiveFade = 0.4
+          ..instanceFade = 0.6
+          ..inactiveHidden = true
+          ..displayDims = false
+          ..showViewName = false
+          ..geoReferenceEntries = [
+            ('Latitude', 0x06, 37.7749),
+            ('LocationSource', 0x0A, 'Google Earth'),
+            ('Longitude', 0x06, -122.4194),
+            ('UsesGeoReferencing', 0x07, true),
+          ];
+        su8Defaults.savedStyleItems[1002] = 1.0;
+        su8Defaults.savedStyleItems[2001] = 2.0;
+        su8Defaults.savedStyleItems[2002] = savedFront;
+        su8Defaults.savedStyleItems[4000] = savedBg;
+        su8Defaults.workingStyleItems[1002] = 1.0;
+        su8Defaults.workingStyleItems[2001] = 2.0;
+        su8Defaults.workingStyleItems[2002] = workFront;
+        su8Defaults.workingStyleItems[4000] = savedBg;
+
+        final su8Builder = SkpBuilder(buildBlankV17(su8Defaults))..addFace(square);
+        final rawSu8 = Uint8List.fromList(su8Builder.toBytes());
+        final dvSu8 = ByteData.sublistView(rawSu8);
+        const marker = [0xFF, 0xFE, 0xFF, 0x00, 0x03, 0x00, 0x00, 0x00, 0xFF, 0xFE, 0xFF];
+        const colorPids = {1014, 2002, 2003, 4000, 4001, 4003, 7000, 7001, 7002, 7003, 7004, 7005};
+        var sPos = 0;
+        var patched = 0;
+        while (sPos + marker.length <= rawSu8.length) {
+          var idx = -1;
+          for (var i = sPos; i + marker.length <= rawSu8.length; i++) {
+            var ok = true;
+            for (var j = 0; j < marker.length; j++) {
+              if (rawSu8[i + j] != marker[j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) {
+              idx = i;
+              break;
+            }
+          }
+          if (idx < 0) break;
+          rawSu8[idx + 4] = 1; // fmt_ver = 1 (SketchUp 8)
+          var p = idx + 8;
+          for (var s = 0; s < 2; s++) {
+            p += 4 + rawSu8[p + 3] * 2;
+          }
+          final cnt = dvSu8.getUint32(p, Endian.little);
+          p += 4;
+          for (var k = 0; k < cnt; k++) {
+            final pid = dvSu8.getUint32(p, Endian.little);
+            final valid = dvSu8.getUint32(p + 4, Endian.little);
+            p += 8;
+            if (valid == 0) continue;
+            final kind = dvSu8.getUint32(p, Endian.little);
+            if (colorPids.contains(pid) && kind == 4) {
+              dvSu8.setUint32(p, 5, Endian.little);
+            } else if ((pid == 1002 || pid == 2001) && kind == 4) {
+              dvSu8.setUint32(p, 3, Endian.little);
+            }
+            p += 4 + (kind == 1 ? 1 : (kind == 7 ? 8 : 4));
+          }
+          patched++;
+          sPos = p;
+        }
+        expect(patched, 2);
+
+        final su8Path = '${tmpDir.path}/su8.skp';
+        File(su8Path).writeAsBytesSync(rawSu8);
+        final su8ReOut = openExisting(su8Path).builder.toBytes();
+        final su8Model = SkpFile.fromBuffer(su8ReOut).parse();
+        final su8Def = extractClassicDefaults(su8ReOut, su8Model);
+        expect(su8Def.savedStyleName, 'SU8 Architectural');
+        expect(su8Def.workingStyleName, 'SU8 Working');
+        expect(su8Def.savedStyleItems[2002], savedFront);
+        expect(su8Def.workingStyleItems[2002], workFront);
+        expect(su8Def.savedStyleItems[4000], savedBg);
+        expect(su8Model.faceFrontColor, (195, 175, 130));
+        expect(su8Def.displayShadows, isTrue);
+        expect(su8Def.displayFog, isTrue);
+        expect(su8Def.fogColor, (180, 190, 200, 255));
+        expect(su8Def.fogUseBkColor, isFalse);
+        expect(su8Def.fogStartDist, closeTo(25.0, 1e-6));
+        expect(su8Def.fogEndDist, closeTo(250.0, 1e-6));
+        expect(su8Def.inactiveFade, closeTo(0.4, 1e-6));
+        expect(su8Def.instanceFade, closeTo(0.6, 1e-6));
+        expect(su8Def.inactiveHidden, isTrue);
+        expect(su8Def.displayDims, isFalse);
+        expect(su8Def.showViewName, isFalse);
+        final geoMap = {for (final e in su8Def.geoReferenceEntries) e.$1: e.$3};
+        expect(geoMap['UsesGeoReferencing'], isTrue);
+        expect(geoMap['LocationSource'], 'Google Earth');
+        expect(geoMap['Latitude'] as double, closeTo(37.7749, 1e-6));
+
+        final tifPath = '$fixturesDir/texture_tiff_2017.skp';
+        final tifOrig = SkpFile.open(tifPath).parse();
+        final tifRebuilt = SkpFile.fromBuffer(openExisting(tifPath).builder.toBytes()).parse();
+        expect(tifRebuilt.materials, hasLength(1));
+        expect(tifRebuilt.materials[0].name, 'Tex_TIF');
+        expect(tifRebuilt.materials[0].texture!.filename, 'C:/tx/tex.tif');
+        expect(tifRebuilt.materials[0].texture!.data, tifOrig.materials[0].texture!.data);
+        expect(tifRebuilt.materials[0].texture!.width, closeTo(100.0, 1e-6));
+        expect(tifRebuilt.materials[0].texture!.height, closeTo(100.0, 1e-6));
+
+        final leTif = '${tmpDir.path}/le.tif';
+        final beTif = '${tmpDir.path}/be.tif';
+        File(leTif).writeAsBytesSync([0x49, 0x49, 0x2A, 0x00, 8, 0, 0, 0, 0, 0, 0, 0]);
+        File(beTif).writeAsBytesSync([0x4D, 0x4D, 0x00, 0x2A, 0, 0, 0, 8, 0, 0, 0, 0]);
+        final tb = create();
+        final mLe = tb.addTextureMaterial('TiffLE', leTif, filename: '');
+        final mBe = tb.addTextureMaterial('TiffBE', beTif, filename: 'custom_be.tiff');
+        tb.addFace(square, material: mLe);
+        tb.addFace([(200.0, 0.0, 0.0), (300.0, 0.0, 0.0), (300.0, 100.0, 0.0)], material: mBe);
+        final tbParsed = SkpFile.fromBuffer(tb.toBytes()).parse();
+        final leTex = tbParsed.materials.firstWhere((m) => m.name == 'TiffLE').texture!;
+        final beTex = tbParsed.materials.firstWhere((m) => m.name == 'TiffBE').texture!;
+        expect(leTex.filename, 'TiffLE.tif');
+        expect(leTex.data!.sublist(0, 4), [0x49, 0x49, 0x2A, 0x00]);
+        expect(beTex.filename, 'custom_be.tiff');
+        expect(beTex.data!.sublist(0, 4), [0x4D, 0x4D, 0x00, 0x2A]);
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    }, timeout: const Timeout.factor(4));
+
+    test('preserves all model and entity attribute dictionaries and all 13 typed values across openExisting', () {
+      const allThirteenEntries = <(String, Object)>[
+        ('k_null', AttrNull()),
+        ('k_byte', AttrByte(200)),
+        ('k_short', AttrShort(-1234)),
+        ('k_int32', AttrInt32(-100000)),
+        ('k_float', AttrFloat(1.25)),
+        ('k_double', AttrDouble(25.0)),
+        ('k_bool_t', AttrBool(true)),
+        ('k_bool_f', AttrBool(false)),
+        ('k_color', AttrColor(12, 34, 56, 200)),
+        ('k_time', AttrTimestamp(1700000123)),
+        ('k_str', AttrString('hello world')),
+        ('k_str_empty', AttrString('')),
+        ('k_len', AttrLength(42.5)),
+        ('k_pt', AttrPoint3d(1.5, -2.5, 3.5)),
+        ('k_vec', AttrVector3d(0.0, 0.0, 1.0)),
+        (
+          'k_arr',
+          AttrArray([
+            AttrNull(),
+            AttrByte(7),
+            AttrShort(-9),
+            AttrInt32(42),
+            AttrFloat(0.5),
+            AttrDouble(3.0),
+            AttrBool(true),
+            AttrColor(1, 2, 3, 4),
+            AttrTimestamp(99),
+            AttrString('nested'),
+            AttrLength(12.0),
+            AttrPoint3d(4.0, 5.0, 6.0),
+            AttrVector3d(1.0, 0.0, 0.0),
+            AttrArray([AttrString('inner'), AttrArray([])]),
+          ]),
+        ),
+      ];
+
+      final tmpDir = Directory.systemTemp.createTempSync('openskp_edit_attrs_559_');
+      try {
+        final pngPath = '${tmpDir.path}/synth_tex.png';
+        File(pngPath).writeAsBytesSync([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+
+        final customDefaults = ClassicDefaults()
+          ..modelAttributeDicts = [
+            const TypedAttributeDict('SyntheticSuite', allThirteenEntries),
+            const TypedAttributeDict('', [('blank_dict_key', AttrString('kept'))]),
+            const TypedAttributeDict('EmptyBag', []),
+            const TypedAttributeDict('GeoReference', [
+              ('Latitude', AttrDouble(35.0)),
+              ('LocationSource', AttrString('SyntheticMap')),
+              ('UsesGeoReferencing', AttrBool(true)),
+            ]),
+          ]
+          ..layer0AttributeDicts = [
+            const TypedAttributeDict('Layer0Meta', [
+              ('builtin_tag', AttrBool(true)),
+              ('weight', AttrLength(1.5)),
+            ]),
+          ];
+
+        final src = SkpBuilder(buildBlankV17(customDefaults));
+        final solidMat = src.addMaterial(
+          'SynthSolid',
+          [80, 120, 160, 255],
+          typedAttributeDicts: const [
+            TypedAttributeDict('MatDictA', [
+              ('roughness', AttrFloat(0.375)),
+              ('tint', AttrColor(80, 120, 160, 255)),
+            ]),
+            TypedAttributeDict('MatEmpty', []),
+          ],
+        );
+        final texMat = src.addTextureMaterial(
+          'SynthTex',
+          pngPath,
+          filename: 'synth_tex.png',
+          typedAttributeDicts: const [
+            TypedAttributeDict('TexDict', [
+              ('uv_scale', AttrLength(18.0)),
+              ('repeat', AttrByte(4)),
+            ]),
+          ],
+        );
+        final customLayer = src.addLayer(
+          'SynthTag',
+          color: [220, 90, 40],
+          typedAttributeDicts: const [
+            TypedAttributeDict('TagDict', [
+              ('discipline', AttrString('structural')),
+              ('code', AttrShort(301)),
+            ]),
+          ],
+        );
+
+        final compDef = src.addComponentDefinition(
+          'SynthWidget',
+          (def) {
+            def.addFace(
+              square,
+              material: solidMat,
+              typedAttributeDicts: const [
+                TypedAttributeDict('DefFaceDict', [
+                  ('panel_id', AttrInt32(101)),
+                  ('normal_vec', AttrVector3d(0.0, 0.0, 1.0)),
+                ]),
+              ],
+            );
+          },
+          typedAttributeDicts: const [
+            TypedAttributeDict('DefDict', allThirteenEntries),
+            TypedAttributeDict('DefSecond', [('rev', AttrByte(2))]),
+          ],
+        );
+
+        src.addGroup(
+          (grp) {
+            grp.addFace(square, material: texMat);
+          },
+          name: 'SynthGroup',
+          translation: (150.0, 0.0, 0.0),
+          layer: customLayer,
+          typedAttributeDicts: const [
+            TypedAttributeDict('GroupDict', [
+              ('zone', AttrString('north')),
+              ('anchor', AttrPoint3d(150.0, 0.0, 0.0)),
+              ('locked_flag', AttrBool(false)),
+            ]),
+          ],
+        );
+
+        src.addInstance(
+          compDef,
+          name: 'SynthInst',
+          translation: (300.0, 0.0, 0.0),
+          layer: customLayer,
+          typedAttributeDicts: const [
+            TypedAttributeDict('InstDict', allThirteenEntries),
+            TypedAttributeDict('dynamic_attributes', [
+              ('_name', AttrString('SynthWidget')),
+              ('lenx', AttrLength(25.0)),
+            ]),
+          ],
+        );
+
+        src.addFace(
+          [(0.0, 200.0, 0.0), (80.0, 200.0, 0.0), (80.0, 280.0, 0.0), (0.0, 280.0, 0.0)],
+          material: solidMat,
+          typedAttributeDicts: const [
+            TypedAttributeDict('RootFaceDict', allThirteenEntries),
+          ],
+        );
+
+        final srcPath = saveToTempFile(src, tmpDir, 'attr_owners_src.skp');
+        final orig = SkpFile.open(srcPath).parse();
+        final reopened = openExisting(srcPath);
+        final rebuiltBytes = reopened.builder.toBytes();
+        final rebuilt = SkpFile.fromBuffer(rebuiltBytes).parse();
+
+        // 1. Model attribute dictionaries (all 13 typed values + "" name + 0-key EmptyBag + GeoReference)
+        expect(rebuilt.typedAttributeDictionaries, orig.typedAttributeDictionaries);
+        expect(rebuilt.typedAttributeDictionaries.map((d) => d.name).toList(), [
+          'SyntheticSuite',
+          '',
+          'EmptyBag',
+          'GeoReference',
+        ]);
+
+        // 2. Layers: Layer0 is not duplicated, and both Layer0 and SynthTag preserve their dictionaries
+        expect(rebuilt.layers.where((l) => l.name == 'Layer0'), hasLength(1));
+        final rebuiltLayer0 = rebuilt.layers.singleWhere((l) => l.name == 'Layer0');
+        final rebuiltTag = rebuilt.layers.singleWhere((l) => l.name == 'SynthTag');
+        expect(rebuiltLayer0.typedAttributeDictionaries, customDefaults.layer0AttributeDicts);
+        expect(
+          rebuiltTag.typedAttributeDictionaries,
+          orig.layers.singleWhere((l) => l.name == 'SynthTag').typedAttributeDictionaries,
+        );
+
+        // 3. Solid and textured materials preserve their attribute dictionaries
+        expect(
+          rebuilt.materials.singleWhere((m) => m.name == 'SynthSolid').typedAttributeDictionaries,
+          orig.materials.singleWhere((m) => m.name == 'SynthSolid').typedAttributeDictionaries,
+        );
+        expect(
+          rebuilt.materials.singleWhere((m) => m.name == 'SynthTex').typedAttributeDictionaries,
+          orig.materials.singleWhere((m) => m.name == 'SynthTex').typedAttributeDictionaries,
+        );
+
+        // 4. Component definition and its inner face preserve their attribute dictionaries
+        final origComp = orig.definitions.values.singleWhere((d) => d.name == 'SynthWidget');
+        final rebuiltComp = rebuilt.definitions.values.singleWhere((d) => d.name == 'SynthWidget');
+        expect(rebuiltComp.isGroup, isFalse);
+        expect(rebuiltComp.typedAttributeDictionaries, origComp.typedAttributeDictionaries);
+        expect(
+          rebuiltComp.faces.values.single.typedAttributeDictionaries,
+          origComp.faces.values.single.typedAttributeDictionaries,
+        );
+
+        // 5. Group remains a true CGroup (isGroup == true on both instance and backing definition)
+        final origGrp = orig.root.instances.singleWhere((i) => i.name == 'SynthGroup');
+        final rebuiltGrp = rebuilt.root.instances.singleWhere((i) => i.name == 'SynthGroup');
+        expect(rebuiltGrp.isGroup, isTrue);
+        expect(rebuilt.definitions[rebuiltGrp.refIdx]!.isGroup, isTrue);
+        expect(rebuiltGrp.typedAttributeDictionaries, origGrp.typedAttributeDictionaries);
+
+        // 6. Component instance preserves all 13 typed values and dynamic_attributes
+        final origInst = orig.root.instances.singleWhere((i) => i.name == 'SynthInst');
+        final rebuiltInst = rebuilt.root.instances.singleWhere((i) => i.name == 'SynthInst');
+        expect(rebuiltInst.isGroup, isFalse);
+        expect(rebuiltInst.typedAttributeDictionaries, origInst.typedAttributeDictionaries);
+
+        // 7. Root face preserves all 13 typed values
+        expect(
+          rebuilt.root.faces.values.single.typedAttributeDictionaries,
+          orig.root.faces.values.single.typedAttributeDictionaries,
         );
       } finally {
         tmpDir.deleteSync(recursive: true);

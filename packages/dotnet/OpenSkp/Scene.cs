@@ -73,6 +73,12 @@ namespace OpenSkp
 
         /// <summary>Slash-separated scene-graph path from the model root to this mesh.</summary>
         public string Path { get; set; } = "";
+
+        /// <summary>Per-mesh origin in world-space metres (Y-up, float64) that
+        /// the corresponding <see cref="GlbPrimitive.Positions"/> are stored
+        /// relative to; <c>(0, 0, 0)</c> for meshes within
+        /// <see cref="Scene.MeshOriginThresholdM"/> of the origin.</summary>
+        public (double X, double Y, double Z) Origin { get; set; }
     }
 
     /// <summary>One triangulated, world-space mesh: all faces sharing a
@@ -82,7 +88,8 @@ namespace OpenSkp
     public sealed class GlbPrimitive
     {
         /// <summary>Flat [x, y, z, x, y, z, ...] vertex positions, in
-        /// metres, Y-up.</summary>
+        /// metres, Y-up, relative to <see cref="Origin"/>. Add <see cref="Origin"/>
+        /// (or call <see cref="Scene.WorldPositions"/>) for world coordinates.</summary>
         public float[] Positions { get; set; } = Array.Empty<float>();
 
         /// <summary>Flat [x, y, z, ...] vertex normals, matching Positions
@@ -120,6 +127,13 @@ namespace OpenSkp
         /// <summary><c>true</c> for the back copies of faces with no paint on
         /// either side; see <see cref="Scene.SurfacePrimitives"/>.</summary>
         public bool UnpaintedBack { get; set; }
+
+        /// <summary>Per-mesh origin in world-space metres (Y-up, float64) that
+        /// <see cref="Positions"/> are stored relative to. Zero for meshes near
+        /// the world origin; non-zero when a mesh's bounds centre exceeds
+        /// <see cref="Scene.MeshOriginThresholdM"/> so float32 positions keep
+        /// millimetre precision.</summary>
+        public (double X, double Y, double Z) Origin { get; set; }
     }
 
     /// <summary>One texture image referenced by Scene.GltfMaterials.</summary>
@@ -174,6 +188,13 @@ namespace OpenSkp
         /// <summary>Baked world-space loose-edge polyline and arc runs.</summary>
         public List<CurveSetMetadata> CurveSets { get; set; } = new List<CurveSetMetadata>();
         /// <summary>glTF PBR material definitions indexed by <see cref="GlbPrimitive.MaterialIndex"/>.</summary>
+        /// <remarks>
+        /// <c>pbrMetallicRoughness.baseColorFactor</c> is the SketchUp colour divided by 255:
+        /// sRGB, 0 to 1, not glTF's linear values, although the key has glTF's name. Convert
+        /// red, green and blue to linear before handing them to a renderer that expects linear
+        /// colours; alpha stays as it is. The GLB exporters do that conversion themselves, so
+        /// the files they write hold linear colours.
+        /// </remarks>
         public List<object> GltfMaterials { get; set; } = new List<object>();
 
         /// <summary>Distinct texture images the placed materials use,
@@ -196,6 +217,35 @@ namespace OpenSkp
         /// the parsed file (<c>true</c> when hidden, <c>false</c> when visible).</summary>
         public Dictionary<string, bool> LayerHidden { get; set; } = new Dictionary<string, bool>();
 
+        /// <summary>Distance (metres along any axis) past which a mesh's
+        /// float32 positions are stored relative to a float64 per-mesh origin
+        /// so far-from-origin coordinates keep millimetre precision.</summary>
+        public const double MeshOriginThresholdM = 100.0;
+
+        /// <summary>Returns a primitive's vertex positions in float64 world
+        /// metres (Y-up), adding <see cref="GlbPrimitive.Origin"/> back to
+        /// <see cref="GlbPrimitive.Positions"/>.</summary>
+        public static double[] WorldPositions(GlbPrimitive primitive)
+        {
+            if (primitive == null) throw new ArgumentNullException(nameof(primitive));
+            var positions = primitive.Positions;
+            if (positions == null || positions.Length == 0) return Array.Empty<double>();
+            var (ox, oy, oz) = primitive.Origin;
+            var world = new double[positions.Length];
+            if (ox == 0.0 && oy == 0.0 && oz == 0.0)
+            {
+                for (int i = 0; i < positions.Length; i++) world[i] = positions[i];
+                return world;
+            }
+            for (int i = 0; i + 2 < positions.Length; i += 3)
+            {
+                world[i] = positions[i] + ox;
+                world[i + 1] = positions[i + 1] + oy;
+                world[i + 2] = positions[i + 2] + oz;
+            }
+            return world;
+        }
+
         /// <summary><see cref="GlbPrimitives"/> without the back copies of
         /// faces that have no paint on either side, for formats and callers
         /// that emit one surface per face.</summary>
@@ -214,6 +264,26 @@ namespace OpenSkp
     {
         private const double InchesToMm = 25.4;
         private const double InchesToM = 0.0254;
+
+        internal static bool IsNonZeroOrigin((double X, double Y, double Z) origin) =>
+            origin.X != 0.0 || origin.Y != 0.0 || origin.Z != 0.0;
+
+        internal static (double X, double Y, double Z) ComputeMeshOriginFromBounds(
+            double minX, double maxX, double minY, double maxY, double minZ, double maxZ)
+        {
+            if (double.IsPositiveInfinity(minX)) return (0.0, 0.0, 0.0);
+            double cx = (minX + maxX) * 0.5;
+            double cy = (minY + maxY) * 0.5;
+            double cz = (minZ + maxZ) * 0.5;
+            if (Math.Max(Math.Abs(cx), Math.Max(Math.Abs(cy), Math.Abs(cz))) <= Scene.MeshOriginThresholdM)
+            {
+                return (0.0, 0.0, 0.0);
+            }
+            double rx = Math.Round(cx, MidpointRounding.ToEven);
+            double ry = Math.Round(cy, MidpointRounding.ToEven);
+            double rz = Math.Round(cz, MidpointRounding.ToEven);
+            return (rx == 0.0 ? 0.0 : rx, ry == 0.0 ? 0.0 : ry, rz == 0.0 ? 0.0 : rz);
+        }
 
         public static Scene Build(Core.RawParsed parsed, SkpParseOptions? options = null)
         {
@@ -246,7 +316,7 @@ namespace OpenSkp
             var textures = new List<SceneTexture>();
             var textureIndexFor = FaceGroups.CreateTextureIndexFor(textures, options);
 
-            var colorToMaterialIndex = new Dictionary<((int, int, int) Color, bool DoubleSided, int? TextureIndex, double Transparency, bool Colorized, int ColorizeType, string MaterialName), int>();
+            var colorToMaterialIndex = new Dictionary<((int, int, int) Color, bool DoubleSided, int? TextureIndex, double Transparency, bool Colorized, int ColorizeType, (int, int, int)? AvgRgb, string MaterialName), int>();
             var gltfMaterials = new List<object>();
             var curveSets = new List<CurveSetMetadata>();
             var curveSeq = new Dictionary<string, int>();
@@ -275,7 +345,8 @@ namespace OpenSkp
                 double transparency = 1.0,
                 bool colorized = false,
                 int colorizeType = 0,
-                string? materialName = null)
+                string? materialName = null,
+                (int R, int G, int B)? avgRgb = null)
             {
                 // The texture is part of the identity, not just the color:
                 // two different images can average to the same RGB (real
@@ -283,8 +354,9 @@ namespace OpenSkp
                 // them into one material and lose one of the images.
                 bool effectiveColorized = colorized && textureIndex.HasValue;
                 int effectiveColorizeType = effectiveColorized ? colorizeType : 0;
+                (int R, int G, int B)? effectiveAvgRgb = effectiveColorized ? avgRgb : null;
                 string matNameKey = !string.IsNullOrEmpty(materialName) ? materialName! : "";
-                var key = (color, doubleSided, textureIndex, transparency, effectiveColorized, effectiveColorizeType, matNameKey);
+                var key = (color, doubleSided, textureIndex, transparency, effectiveColorized, effectiveColorizeType, effectiveAvgRgb, matNameKey);
                 if (colorToMaterialIndex.TryGetValue(key, out var existing)) return existing;
                 int idx = gltfMaterials.Count;
                 var pbr = new Dictionary<string, object>
@@ -308,13 +380,19 @@ namespace OpenSkp
                 }
                 if (effectiveColorized)
                 {
+                    var skpExtras = new Dictionary<string, object>
+                    {
+                        ["colorized"] = true,
+                        ["colorize_type"] = effectiveColorizeType,
+                    };
+                    if (effectiveAvgRgb.HasValue)
+                    {
+                        var ac = effectiveAvgRgb.Value;
+                        skpExtras["avg_color"] = new[] { ac.R, ac.G, ac.B };
+                    }
                     material["extras"] = new Dictionary<string, object>
                     {
-                        ["sketchup"] = new Dictionary<string, object>
-                        {
-                            ["colorized"] = true,
-                            ["colorize_type"] = effectiveColorizeType,
-                        },
+                        ["sketchup"] = skpExtras,
                     };
                 }
                 if (doubleSided) material["doubleSided"] = true;
@@ -464,6 +542,7 @@ namespace OpenSkp
                         FallbackBackColor = fallbackBackColor,
                         FaceTagColor = faceTagColor,
                         DefinitionId = defId,
+                        IncludeHidden = options?.IncludeHidden == true,
                     });
 
                     bool isRootPath = pathName == "ROOT";
@@ -486,6 +565,29 @@ namespace OpenSkp
                         string geomName = $"mesh_{meshCounter}_{safePath}_{meshLayer}{colorSuffix}";
                         meshCounter++;
 
+                        int vertCount = group.LocalVerts.Count;
+                        var worldX = new double[vertCount];
+                        var worldY = new double[vertCount];
+                        var worldZ = new double[vertCount];
+                        double minX = double.PositiveInfinity, minY = double.PositiveInfinity, minZ = double.PositiveInfinity;
+                        double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity, maxZ = double.NegativeInfinity;
+                        var currentMatrixArr = currentMatrix.ToArray();
+                        for (int i = 0; i < vertCount; i++)
+                        {
+                            var v = group.LocalVerts[i];
+                            var pt = Transforms.TransformPoint(currentMatrixArr, v);
+                            double wx = pt.X * InchesToM;
+                            double wy = pt.Z * InchesToM;
+                            double wz = -pt.Y * InchesToM;
+                            worldX[i] = wx;
+                            worldY[i] = wy;
+                            worldZ[i] = wz;
+                            if (wx < minX) minX = wx; if (wx > maxX) maxX = wx;
+                            if (wy < minY) minY = wy; if (wy > maxY) maxY = wy;
+                            if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
+                        }
+                        var origin = ComputeMeshOriginFromBounds(minX, maxX, minY, maxY, minZ, maxZ);
+
                         meshIndex[geomName] = new MeshMetadata
                         {
                             Name = isRootPath ? "ROOT" : (pathName.Split(new[] { " / " }, StringSplitOptions.None).LastOrDefault() ?? ""),
@@ -494,21 +596,26 @@ namespace OpenSkp
                             PositionMm = (Math.Round(tx, 2), Math.Round(ty, 2), Math.Round(tz, 2)),
                             Properties = new Dictionary<string, string>(),
                             Path = pathName,
+                            Origin = origin,
                         };
 
-                        int vertCount = group.LocalVerts.Count;
                         var positions = new float[vertCount * 3];
                         var normals = new float[vertCount * 3];
                         var uvs = new float[vertCount * 2];
                         var vertexNormalsAccum = group.NormalsAccum;
 
+                        double m0 = currentMatrix.Count > 0 ? currentMatrix[0] : 1, m1 = currentMatrix.Count > 1 ? currentMatrix[1] : 0, m2 = currentMatrix.Count > 2 ? currentMatrix[2] : 0;
+                        double m3 = currentMatrix.Count > 3 ? currentMatrix[3] : 0, m4 = currentMatrix.Count > 4 ? currentMatrix[4] : 1, m5 = currentMatrix.Count > 5 ? currentMatrix[5] : 0;
+                        double m6 = currentMatrix.Count > 6 ? currentMatrix[6] : 0, m7 = currentMatrix.Count > 7 ? currentMatrix[7] : 0, m8 = currentMatrix.Count > 8 ? currentMatrix[8] : 1;
+                        double matDet = m0 * (m4 * m8 - m5 * m7) - m1 * (m3 * m8 - m5 * m6) + m2 * (m3 * m7 - m4 * m6);
+                        bool mirrored = matDet < 0.0;
+                        double normSign = mirrored ? -1.0 : 1.0;
+
                         for (int i = 0; i < vertCount; i++)
                         {
-                            var v = group.LocalVerts[i];
-                            var pt = Transforms.TransformPoint(currentMatrix.ToArray(), v);
-                            positions[i * 3] = (float)(pt.X * InchesToM);
-                            positions[i * 3 + 1] = (float)(pt.Z * InchesToM);
-                            positions[i * 3 + 2] = (float)(-pt.Y * InchesToM);
+                            positions[i * 3] = (float)(worldX[i] - origin.X);
+                            positions[i * 3 + 1] = (float)(worldY[i] - origin.Y);
+                            positions[i * 3 + 2] = (float)(worldZ[i] - origin.Z);
 
                             uvs[i * 2] = (float)group.LocalUvs[i].U;
                             uvs[i * 2 + 1] = (float)group.LocalUvs[i].V;
@@ -525,13 +632,23 @@ namespace OpenSkp
                                 nx0 = 0; ny0 = 0; nz0 = 1;
                             }
 
-                            double m0 = currentMatrix.Count > 0 ? currentMatrix[0] : 1, m1 = currentMatrix.Count > 1 ? currentMatrix[1] : 0, m2 = currentMatrix.Count > 2 ? currentMatrix[2] : 0;
-                            double m3 = currentMatrix.Count > 3 ? currentMatrix[3] : 0, m4 = currentMatrix.Count > 4 ? currentMatrix[4] : 1, m5 = currentMatrix.Count > 5 ? currentMatrix[5] : 0;
-                            double m6 = currentMatrix.Count > 6 ? currentMatrix[6] : 0, m7 = currentMatrix.Count > 7 ? currentMatrix[7] : 0, m8 = currentMatrix.Count > 8 ? currentMatrix[8] : 1;
-
-                            double nx = m0 * nx0 + m1 * ny0 + m2 * nz0;
-                            double ny = m3 * nx0 + m4 * ny0 + m5 * nz0;
-                            double nz = m6 * nx0 + m7 * ny0 + m8 * nz0;
+                            // Use the cofactor matrix signed by det(M) (inverse-transpose,
+                            // matching C++ scene.cpp / Rust scene_build.rs / TypeScript
+                            // model.ts / Python scene.py) so non-uniformly scaled and
+                            // mirrored components keep outward surface normals.
+                            double nx, ny, nz;
+                            if (matDet != 0.0)
+                            {
+                                nx = normSign * ((m4 * m8 - m5 * m7) * nx0 + (m5 * m6 - m3 * m8) * ny0 + (m3 * m7 - m4 * m6) * nz0);
+                                ny = normSign * ((m2 * m7 - m1 * m8) * nx0 + (m0 * m8 - m2 * m6) * ny0 + (m1 * m6 - m0 * m7) * nz0);
+                                nz = normSign * ((m1 * m5 - m2 * m4) * nx0 + (m2 * m3 - m0 * m5) * ny0 + (m0 * m4 - m1 * m3) * nz0);
+                            }
+                            else
+                            {
+                                nx = m0 * nx0 + m1 * ny0 + m2 * nz0;
+                                ny = m3 * nx0 + m4 * ny0 + m5 * nz0;
+                                nz = m6 * nx0 + m7 * ny0 + m8 * nz0;
+                            }
                             double length = Math.Sqrt(nx * nx + ny * ny + nz * nz);
                             if (length > 1e-6)
                             {
@@ -545,12 +662,14 @@ namespace OpenSkp
                             }
                         }
 
+                        // Flip triangle winding for mirrored instances (det < 0) so
+                        // single-sided front faces stay CCW-outward after baking.
                         var indices = new uint[group.LocalFaces.Count * 3];
                         for (int i = 0; i < group.LocalFaces.Count; i++)
                         {
                             indices[i * 3] = (uint)group.LocalFaces[i][0];
-                            indices[i * 3 + 1] = (uint)group.LocalFaces[i][1];
-                            indices[i * 3 + 2] = (uint)group.LocalFaces[i][2];
+                            indices[i * 3 + 1] = (uint)group.LocalFaces[i][mirrored ? 2 : 1];
+                            indices[i * 3 + 2] = (uint)group.LocalFaces[i][mirrored ? 1 : 2];
                         }
 
                         int materialIndex = GetMaterialIndex(
@@ -560,7 +679,8 @@ namespace OpenSkp
                             group.Transparency,
                             group.Colorized,
                             group.ColorizeType,
-                            group.MaterialName);
+                            group.MaterialName,
+                            group.AvgRgb);
                         glbPrimitives.Add(new GlbPrimitive
                         {
                             Positions = positions,
@@ -571,6 +691,7 @@ namespace OpenSkp
                             MaterialIndex = materialIndex,
                             GeomName = geomName,
                             UnpaintedBack = group.UnpaintedBack,
+                            Origin = origin,
                         });
                     }
                 }
@@ -580,7 +701,8 @@ namespace OpenSkp
                     long prepKey = defId ?? -1L;
                     if (!preparedCurvesCache.TryGetValue(prepKey, out var prepared))
                     {
-                        prepared = Curves.PrepareDefinitionCurves(builder, layerIdToName);
+                        prepared = Curves.PrepareDefinitionCurves(
+                            builder, layerIdToName, includeHidden: options?.IncludeHidden == true);
                         preparedCurvesCache[prepKey] = prepared;
                     }
                     if (prepared.Runs.Count > 0)
@@ -655,6 +777,7 @@ namespace OpenSkp
                 var childInstancesInfo = new List<InstanceNode>();
                 foreach (var inst in builder.Instances)
                 {
+                    if (options?.IncludeHidden != true && inst.Hidden) continue;
                     long? refIdx = inst.RefIdx;
                     var newMatrix = Transforms.MultiplyMatrices(currentMatrix, inst.Matrix);
 
@@ -881,6 +1004,12 @@ namespace OpenSkp
                 AttributeDictionaries = new Dictionary<string, Dictionary<string, string>>(),
                 Children = rootChildren,
             };
+
+            (textures, gltfMaterials) = GlbTextures.BakeSceneTextures(
+                textures,
+                gltfMaterials,
+                options?.OnLog,
+                options?.ImageCodec);
 
             Observability.Log(
                 options, SkpLogLevel.Information,

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::bytes::{parse_varint, read_f64, u32_at};
+use super::geometry::{find_node, TlvView};
 use super::transforms::{multiply_matrices, transform_point};
 use super::{
     hex_upper, text, GeometryBuilder, RawCamera, RawDefinition, RawDimension, RawPage, RawParsed,
@@ -53,18 +54,6 @@ fn strip_de05(p: &[u8]) -> &[u8] {
         }
     }
     p
-}
-
-fn find_child_tag<'a>(nodes: &'a [TlvNode], target: &str) -> Option<&'a TlvNode> {
-    for n in nodes {
-        if n.tag == target {
-            return Some(n);
-        }
-        if let Some(r) = find_child_tag(&n.children, target) {
-            return Some(r);
-        }
-    }
-    None
 }
 
 fn vec3_of(p: Option<&[u8]>) -> Option<Vec3> {
@@ -284,39 +273,63 @@ fn flat_tlv_has_fields(buf: &[u8], begin: usize, end: usize, first: u16, second:
     has_first && has_second
 }
 
+// The material painted on a drawing element (07D1 of its 07D0 properties), or
+// None when it has none.
+fn drawing_material(props: &[FlatTlvItem]) -> Option<EntityId> {
+    let mat = tlv_find_int(props, 0x07d1)?;
+    if mat.is_empty() || mat.len() > 8 {
+        return None;
+    }
+    let id = parse_varint(mat, 0, mat.len()).ok()?;
+    (id != 0).then_some(id as EntityId)
+}
+
+/// Why a `5BCC` hit gave no dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DimensionSkip {
+    /// The bytes are not a dimension record.
+    NotADimension,
+    /// A dimension record with an end point that names nothing we can find.
+    Unresolved,
+}
+
 fn parse_one_5bcc<F>(
     model_dat: &[u8],
     j: usize,
     id2pos: &BTreeMap<String, Vec3>,
     mut resolve_path: F,
-) -> Option<RawDimension>
+) -> Result<RawDimension, DimensionSkip>
 where
     F: FnMut(&[String]) -> Option<Vec<f64>>,
 {
     let n = model_dat.len();
     if j + 6 > n {
-        return None;
+        return Err(DimensionSkip::NotADimension);
     }
     let ln = u32_at(model_dat, j + 2) as usize;
     if ln < 40 || j + 6 + ln > n {
-        return None;
+        return Err(DimensionSkip::NotADimension);
     }
     if !flat_tlv_has_fields(model_dat, j + 6, j + 6 + ln, 0x5bcd, 0x5bce) {
-        return None;
+        return Err(DimensionSkip::NotADimension);
     }
     let body = tlv_items_int(&model_dat[j + 6..j + 6 + ln]);
     if body.is_empty() {
-        return None;
+        return Err(DimensionSkip::NotADimension);
     }
-    let a = dimension_connection_point(tlv_find_int(&body, 0x5bcd), id2pos, &mut resolve_path)?;
-    let b = dimension_connection_point(tlv_find_int(&body, 0x5bce), id2pos, &mut resolve_path)?;
+    let a = dimension_connection_point(tlv_find_int(&body, 0x5bcd), id2pos, &mut resolve_path)
+        .ok_or(DimensionSkip::Unresolved)?;
+    let b = dimension_connection_point(tlv_find_int(&body, 0x5bce), id2pos, &mut resolve_path)
+        .ok_or(DimensionSkip::Unresolved)?;
     let mut layer = String::new();
+    let mut material_id = None;
     let mut hidden = false;
     // Dimension base (59D8) owns the drawing properties. Connection targets may
     // contain other entities: never search those for the dimension's tag/flags.
     if let Some(base) = tlv_find_int(&body, 0x59d8) {
         if let Some(draw) = tlv_find_int(&tlv_items_int(base), 0x07d0) {
             let props = tlv_items_int(draw);
+            material_id = drawing_material(&props);
             if let Some(l) = tlv_find_int(&props, 0x07d2).filter(|l| !l.is_empty()) {
                 if let Ok(lid) = parse_varint(l, 0, l.len()) {
                     layer = lid.to_string();
@@ -336,20 +349,23 @@ where
     // VFF 5BCF is the plane normal, 5BD0 its X axis, and 5BD1 the constrained
     // axis. Retain the historical public frame fields, but resolve placement
     // explicitly so clients need not guess the side from the endpoints.
-    let offset_vector = match (tlv_find_int(&body, 0x5bd1), plane_x, normal) {
-        (Some(axis), Some(plane_normal), Some(x)) if axis.len() == 4 => {
-            constrained_offset_vector(u32_at(axis, 0), plane_normal, x, offset)
-        }
+    let axis = tlv_find_int(&body, 0x5bd1)
+        .filter(|axis| axis.len() == 4)
+        .map_or(0, |axis| u32_at(axis, 0));
+    let offset_vector = match (plane_x, normal) {
+        (Some(plane_normal), Some(x)) => constrained_offset_vector(axis, plane_normal, x, offset),
         _ => None,
     };
-    Some(RawDimension {
+    Ok(RawDimension {
         a,
         b,
         offset,
         plane_x,
         normal,
         offset_vector,
+        axis,
         layer,
+        material_id,
         hidden,
         text: String::new(),
     })
@@ -368,10 +384,12 @@ fn parse_text(
     let fields = tlv_items_int(&model_dat[j + 6..j + 6 + size]);
     let value = tlv_find_int(&fields, 0x55f1)?;
     let connection = tlv_find_int(&fields, 0x55f4)?;
+    let stored_leader = vec3_of(tlv_find_int(&fields, 0x55f5));
     let mut out = TextEntity {
         text: text(value),
         point: text_connection_point(Some(connection), id2pos, resolver, root, definitions, owner),
-        label_point: vec3_of(tlv_find_int(&fields, 0x55f5)),
+        label_point: stored_leader,
+        leader: stored_leader,
         ..Default::default()
     };
     if let (Some(x), Some(y)) = (tlv_find_int(&fields, 0x55f2), tlv_find_int(&fields, 0x55f3)) {
@@ -392,6 +410,7 @@ fn parse_text(
     }
     if let Some(draw) = tlv_find_int(&fields, 0x07d0) {
         let props = tlv_items_int(draw);
+        out.material_id = drawing_material(&props);
         if let Some(l) = tlv_find_int(&props, 0x07d2).filter(|l| !l.is_empty()) {
             if let Ok(lid) = parse_varint(l, 0, l.len()) {
                 out.layer = lid.to_string();
@@ -414,7 +433,9 @@ fn public_dimension(d: &RawDimension) -> Dimension {
         plane_x: d.plane_x,
         normal: d.normal,
         offset_vector: d.offset_vector,
+        axis: d.axis,
         layer: d.layer.clone(),
+        material_id: d.material_id,
     }
 }
 
@@ -581,23 +602,55 @@ fn tlv_has_nonempty_tag(buf: &[u8], begin: usize, end: usize, tag: u16, depth: u
 /// Accumulates every vertex's persistent id (hex) -> (x, y, z) inches. A vertex
 /// is a C409 record: DC05 holds its persistent id (the DE05 var-int payload),
 /// C509 its 3xf64 position. Dimension connection points reference geometry by
-/// this id. Called once per top-level record.
-pub fn scan_vertex_positions(top: &TlvNode, id2pos: &mut BTreeMap<String, Vec3>) {
-    fn visit(el: &TlvNode, id2pos: &mut BTreeMap<String, Vec3>) {
-        if el.tag == "C409" {
-            let dc05 = find_child_tag(&el.children, "DC05");
-            let c509 = find_child_tag(&el.children, "C509");
+/// this id. Called once per top-level record, on the tree or on a model span.
+pub fn scan_vertex_positions<'a, N: TlvView<'a>>(
+    nodes: impl IntoIterator<Item = N>,
+    id2pos: &mut BTreeMap<String, Vec3>,
+) -> Result<()> {
+    for el in nodes {
+        if el.tag() == "C409" {
+            let dc05 = find_node(el.children()?, "DC05")?;
+            let c509 = find_node(el.children()?, "C509")?;
             if let (Some(dc05), Some(c509)) = (dc05, c509) {
-                if let Some(pos) = vec3_of(Some(&c509.payload)) {
-                    id2pos.insert(hex_upper(strip_de05(&dc05.payload)), pos);
+                if let Some(pos) = vec3_of(Some(c509.payload())) {
+                    id2pos.insert(hex_upper(strip_de05(dc05.payload())), pos);
                 }
             }
         }
-        for c in &el.children {
-            visit(c, id2pos);
+        scan_vertex_positions(el.children()?, id2pos)?;
+    }
+    Ok(())
+}
+
+/// True when the model holds at least one VFF dimension (`5BCC`) or text
+/// (`55F0`) record that [`assign_vff_annotations`] would visit, using the same
+/// header checks. A model without one needs no vertex-position index.
+pub fn has_vff_annotations(model_dat: &[u8]) -> bool {
+    let mut i = 0usize;
+    while let Some(k) = model_dat.get(i..).and_then(|s| {
+        s.windows(2)
+            .position(|w| w == [0xcc, 0x5b] || w == [0xf0, 0x55])
+    }) {
+        let j = i + k;
+        i = j + 1;
+        if j + 6 > model_dat.len() {
+            continue;
+        }
+        let ln = u32_at(model_dat, j + 2) as usize;
+        if ln < 40 || j + 6 + ln > model_dat.len() {
+            continue;
+        }
+        let is_text = model_dat[j] == 0xf0;
+        let (first, second) = if is_text {
+            (0x55f1, 0x55f4)
+        } else {
+            (0x5bcd, 0x5bce)
+        };
+        if flat_tlv_has_fields(model_dat, j + 6, j + 6 + ln, first, second) {
+            return true;
         }
     }
-    visit(top, id2pos);
+    false
 }
 
 /// Accumulates each instance's persistent id (hex) -> its WORLD transform (a
@@ -605,40 +658,10 @@ pub fn scan_vertex_positions(top: &TlvNode, id2pos: &mut BTreeMap<String, Vec3>)
 /// every 6419. A dimension connects to geometry INSIDE a placed component; the
 /// vertex position is definition-local, so it must be lifted to world by the
 /// instance's transform.
-pub fn scan_instance_transforms(top: &TlvNode, world: &mut BTreeMap<String, Vec<f64>>) {
-    fn visit(el: &TlvNode, parent: &[f64], world: &mut BTreeMap<String, Vec<f64>>) {
-        if el.tag == "6419" {
-            let d007 = find_child_tag(&el.children, "D007");
-            let dc05 = d007.and_then(|d| find_child_tag(&d.children, "DC05"));
-            let iid = dc05.map(|d| hex_upper(strip_de05(&d.payload)));
-            let mat = find_child_tag(&el.children, "6619")
-                .filter(|m| m.payload.len() == 104)
-                .map(|m| {
-                    (0..13)
-                        .map(|i| read_f64(&m.payload, i * 8).unwrap_or(0.0))
-                        .collect::<Vec<f64>>()
-                });
-            let here = match &mat {
-                Some(m) => multiply_matrices(parent, m),
-                None => parent.to_vec(),
-            };
-            if let Some(iid) = iid {
-                world.insert(iid, here.clone());
-            }
-            for c in &el.children {
-                visit(c, &here, world);
-            }
-        } else {
-            for c in &el.children {
-                visit(c, parent, world);
-            }
-        }
-    }
-    visit(top, &[], world);
-}
-
+#[cfg(test)]
 /// Composes parent x local transforms through the definition graph starting at
 /// `root`, populating `world` by each instance's `persistent_id`.
+#[cfg(test)]
 pub fn compose_instance_world(
     root: &RawDefinition,
     definitions: &BTreeMap<EntityId, RawDefinition>,
@@ -649,6 +672,7 @@ pub fn compose_instance_world(
 
 /// Bounded variant of [`compose_instance_world`] capping visited placements at
 /// `max_visits`.
+#[cfg(test)]
 pub fn compose_instance_world_with_limit(
     root: &RawDefinition,
     definitions: &BTreeMap<EntityId, RawDefinition>,
@@ -1123,6 +1147,7 @@ impl InstancePathResolver {
 /// definition are model-root (world space). See [`assign_vff_annotations`].
 /// `parse_dimensions` keeps the older "every 5BCC against one xf map" behaviour
 /// for unit tests and `SkpModel::dimensions`.
+#[cfg(test)]
 pub fn parse_dimensions(
     model_dat: &[u8],
     id2pos: &BTreeMap<String, Vec3>,
@@ -1141,7 +1166,7 @@ pub fn parse_dimensions(
                 .rev()
                 .find_map(|id| inst_world.get(id).filter(|w| !w.is_empty()).cloned())
         };
-        if let Some(d) = parse_one_5bcc(model_dat, j, id2pos, resolve) {
+        if let Ok(d) = parse_one_5bcc(model_dat, j, id2pos, resolve) {
             dims.push(d);
         }
     }
@@ -1215,7 +1240,7 @@ pub fn assign_vff_annotations_with_limit(
             }
             continue;
         }
-        let dim_opt = {
+        let dim = {
             let root = &parsed.root;
             let defs = &parsed.definitions;
             let resolve = |p: &[String]| resolver.resolve_path(root, defs, owner, p, None);
@@ -1226,20 +1251,23 @@ pub fn assign_vff_annotations_with_limit(
             let root = &parsed.root;
             let defs = &parsed.definitions;
             let resolve = |p: &[String]| resolver.resolve_path(root, defs, None, p, owner);
-            parse_one_5bcc(model_dat, j, id2pos, resolve)
+            parse_one_5bcc(model_dat, j, id2pos, resolve).ok()
         } else {
             None
         };
-        if let Some(d) = dim_opt {
-            let pub_dim = public_dimension(&d);
-            let builder = match owner.and_then(|oid| parsed.definitions.get_mut(&oid)) {
-                Some(def) => &mut def.builder,
-                None => &mut parsed.root.builder,
-            };
-            builder.dimensions.push(pub_dim);
-            if !has_53fe {
-                parsed.dimensions.push(d);
+        let builder = match owner.and_then(|oid| parsed.definitions.get_mut(&oid)) {
+            Some(def) => &mut def.builder,
+            None => &mut parsed.root.builder,
+        };
+        match dim {
+            Ok(d) => {
+                builder.dimensions.push(public_dimension(&d));
+                if !has_53fe {
+                    parsed.dimensions.push(d);
+                }
             }
+            Err(DimensionSkip::Unresolved) => builder.unresolved_dimension_count += 1,
+            Err(DimensionSkip::NotADimension) => {}
         }
         if let Some(wd) = world_dim_opt {
             parsed.dimensions.push(wd);
@@ -1248,12 +1276,12 @@ pub fn assign_vff_annotations_with_limit(
     resolver.visits
 }
 
-/// The 0702 scenes node inside `top`'s subtree (including `top` itself).
-pub fn find_page_node(top: &TlvNode) -> Option<&TlvNode> {
-    if top.tag == "0702" {
-        return Some(top);
+/// The 0702 scenes node inside `node`'s subtree (including `node` itself).
+pub fn find_page_node<'a, N: TlvView<'a>>(node: N) -> Result<Option<N>> {
+    if node.tag() == "0702" {
+        return Ok(Some(node));
     }
-    find_child_tag(&top.children, "0702")
+    find_node(node.children()?, "0702")
 }
 
 /// A view camera (34BC): 34BD eye, 34BE target, 34BF up (3xf64, inches), 34C4
@@ -1302,6 +1330,8 @@ fn parse_id_runs(runs: Option<&[u8]>) -> Result<Vec<EntityId>> {
 /// * 714A > 34BC - camera (see [`parse_camera`])
 /// * 714B - entities hidden in this page: (u8 length, var-int entity id) runs
 /// * 7150 - layers hidden in this page: (u8 length, var-int layer id) runs
+/// * 7151 - the section plane this page makes the active cut, one run in the
+///   same form (empty when it makes none)
 ///
 /// Each page's 6F54 also carries its entity id (DC05 > DE05), and 6D62 next to
 /// 6D61 holds the id of the scene selected when the model was saved.
@@ -1358,6 +1388,9 @@ pub fn parse_pages(node: Option<&TlvNode>) -> Result<Vec<RawPage>> {
                 }
                 page.hidden_layer_ids = parse_id_runs(tlv_find_int(&items, 0x7150))?;
                 page.hidden_entity_ids = parse_id_runs(tlv_find_int(&items, 0x714b))?;
+                page.active_section_plane_id = parse_id_runs(tlv_find_int(&items, 0x7151))?
+                    .first()
+                    .copied();
                 // A scene that doesn't save its camera is still a scene: it
                 // keeps its name and hidden layers, eye/target/up unset.
                 pages.push(page);

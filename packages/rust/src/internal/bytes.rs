@@ -64,7 +64,7 @@ pub(crate) fn u32_at(d: &[u8], o: usize) -> u32 {
 // contain nested sub-TLV nodes (definitions, drawing elements, component
 // instances, ...). This lists every tag the TLV parser must recursively
 // traverse.
-fn is_container(b0: u8, b1: u8) -> bool {
+pub(crate) fn is_container(b0: u8, b1: u8) -> bool {
     matches!(
         (b0, b1),
         (0xF4, 0x01)
@@ -108,6 +108,10 @@ fn is_container(b0: u8, b1: u8) -> bool {
             | (0x69, 0x42)
             | (0x6C, 0x42)
             | (0x68, 0x42)
+            // 2021+ section planes: pool 9313 -> 5C44, plane/name/symbol
+            // inside (Python's `_CONTAINER_TAGS`).
+            | (0x93, 0x13)
+            | (0x5C, 0x44)
     )
 }
 

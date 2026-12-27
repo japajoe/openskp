@@ -21,6 +21,8 @@ class GeometryBuilderFace {
   bool hidden = false;
   int persistentId = 0;
   int? layerId;
+  Map<String, Map<String, Object?>>? attributeDicts;
+  List<TypedAttributeDict>? typedAttributeDicts;
 }
 
 class GeometryBuilderInstance {
@@ -33,6 +35,7 @@ class GeometryBuilderInstance {
   List<double> matrix = [];
   int? materialId;
   bool hidden = false;
+  bool isGroup = false;
   List<TlvNode> children = const [];
   /// This instance's own explicit layer override (unresolved numeric
   /// TLV ID), or null when it has none - an instance without one
@@ -48,6 +51,7 @@ class GeometryBuilderInstance {
   /// Every attribute dictionary attached to this instance (populated for
   /// legacy MFC instances via legacy.dart's extractLegacyAttributeDictionaries).
   Map<String, Map<String, Object?>>? attributeDicts;
+  List<TypedAttributeDict>? typedAttributeDicts;
 }
 
 /// Accumulates the raw geometry extracted for one component definition (or
@@ -102,11 +106,13 @@ class RawTexture {
   double xScale;
   double yScale;
   Uint8List? data;
+  (int, int, int, int)? avgColor;
   RawTexture(
       {required this.filename,
       required this.xScale,
       required this.yScale,
-      this.data});
+      this.data,
+      this.avgColor});
 }
 
 class RawMaterial {
@@ -116,6 +122,8 @@ class RawMaterial {
   bool colorized;
   int colorizeType;
   RawTexture? texture;
+  Map<String, Map<String, Object?>> attributeDictionaries;
+  List<TypedAttributeDict> typedAttributeDictionaries;
   RawMaterial({
     required this.name,
     this.r = 128,
@@ -126,14 +134,33 @@ class RawMaterial {
     this.colorized = false,
     this.colorizeType = 0,
     this.texture,
-  });
+    Map<String, Map<String, Object?>>? attributeDictionaries,
+    List<TypedAttributeDict>? typedAttributeDictionaries,
+  })  : attributeDictionaries = attributeDictionaries ?? {},
+        typedAttributeDictionaries = typedAttributeDictionaries ?? const [];
 }
 
 class RawStyle {
   String name;
+  String description;
   (int, int, int)? frontColor;
   (int, int, int)? backColor;
-  RawStyle({required this.name, this.frontColor, this.backColor});
+  Map<int, StyleItem> items;
+  String folder;
+  bool active;
+  bool workingCopy;
+  bool modified;
+  RawStyle({
+    required this.name,
+    this.description = '',
+    this.frontColor,
+    this.backColor,
+    Map<int, StyleItem>? items,
+    this.folder = '',
+    this.active = false,
+    this.workingCopy = false,
+    this.modified = false,
+  }) : items = items ?? {};
 }
 
 class RawDefinition {
@@ -144,6 +171,7 @@ class RawDefinition {
   bool isImage;
   bool isGroup;
   Map<String, Map<String, Object?>> attributeDictionaries;
+  List<TypedAttributeDict> typedAttributeDictionaries;
   GeometryBuilder builder;
   RawDefinition({
     this.guid,
@@ -153,8 +181,10 @@ class RawDefinition {
     this.isImage = false,
     this.isGroup = false,
     Map<String, Map<String, Object?>>? attributeDictionaries,
+    List<TypedAttributeDict>? typedAttributeDictionaries,
     GeometryBuilder? builder,
   })  : attributeDictionaries = attributeDictionaries ?? {},
+        typedAttributeDictionaries = typedAttributeDictionaries ?? const [],
         builder = builder ?? GeometryBuilder();
 }
 
@@ -578,6 +608,7 @@ class Geometry {
           List<double>? uvFront;
           List<double>? uvBack;
           var faceHidden = false;
+          Map<String, Map<String, Object?>>? faceAttrDicts;
           final d007 = el.children.where((c) => c.tag == 'D007').firstOrNull;
           if (d007 != null) {
             final d107 =
@@ -597,6 +628,10 @@ class Geometry {
               final (f, b) = extractUvTransforms(dc05.payload);
               uvFront = f;
               uvBack = b;
+            }
+            final extractedFaceDicts = extractAttributeDictionaries(d007);
+            if (extractedFaceDicts.isNotEmpty) {
+              faceAttrDicts = extractedFaceDicts;
             }
             // D307 = display flags, same record edges already read (base
             // 0x06, +0x01 hidden) - faces carry the identical tag under
@@ -622,7 +657,8 @@ class Geometry {
             ..uvTransform = uvFront
             ..uvTransformBack = uvBack
             ..hidden = faceHidden
-            ..layerId = faceLayerId;
+            ..layerId = faceLayerId
+            ..attributeDicts = faceAttrDicts;
         }
       } else if (tag == '6419') {
         final nodesToSearch = el.children.isNotEmpty ? el.children : [el];
@@ -762,6 +798,35 @@ class Geometry {
             hidden: cpHidden,
           ));
         }
+      } else if (tag == '5C44') {
+        // VFF section plane (9313 -> 5C44 -> 5D44 plane, 5E44 name, 5F44 symbol, D007 drawbase).
+        final planeNode = findChildTag(el.children, '5D44');
+        final nameNode = findChildTag(el.children, '5E44');
+        final symbolNode = findChildTag(el.children, '5F44');
+        final flagsNode = findChildTag(el.children, 'D307');
+        final spHidden = flagsNode != null &&
+            flagsNode.payload.isNotEmpty &&
+            (flagsNode.payload[0] & 0x01) != 0;
+        final layerNode = findChildTag(el.children, 'D207');
+        final spLayer = layerNode != null && layerNode.payload.isNotEmpty
+            ? Tlv.parseVarInt(layerNode.payload, 0, layerNode.payload.length)
+                .toString()
+            : '';
+        final plane = planeNode != null && planeNode.payload.length == 32
+            ? <double>[
+                Tlv.readF64(planeNode.payload, 0),
+                Tlv.readF64(planeNode.payload, 8),
+                Tlv.readF64(planeNode.payload, 16),
+                Tlv.readF64(planeNode.payload, 24),
+              ]
+            : const <double>[0.0, 0.0, 1.0, 0.0];
+        builder.sectionPlanes.add(SectionPlane(
+          plane: plane,
+          name: nameNode != null ? Tlv.decodeUtf8(nameNode.payload) : '',
+          label: symbolNode != null ? Tlv.decodeUtf8(symbolNode.payload) : '',
+          hidden: spHidden,
+          layer: spLayer,
+        ));
       } else if (el.children.isNotEmpty) {
         extractGeometryFromNodes(el.children, builder);
       }
@@ -958,9 +1023,15 @@ class Geometry {
 
   static const _matNs =
       'http://sketchup.google.com/schemas/sketchup/1.0/material';
-  static const _styleNs =
-      'http://sketchup.google.com/schemas/sketchup/1.0/style';
-  static const _typesNs = 'http://sketchup.google.com/schemas/1.0/types';
+
+  static final RegExp _styleOpenTagRegex =
+      RegExp(r'<(?:[A-Za-z_][\w.-]*:)?style\b([^>]*)>', caseSensitive: false);
+  static final RegExp _styleItemRegex = RegExp(
+      r'<(?:[A-Za-z_][\w.-]*:)?item\b([^>]*)>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?item>',
+      caseSensitive: false);
+  static final RegExp _styleVariantRegex = RegExp(
+      r'<(?:[A-Za-z_][\w.-]*:)?variant\b([^>]*)>([\s\S]*?)</(?:[A-Za-z_][\w.-]*:)?variant>',
+      caseSensitive: false);
 
   static final RegExp _materialOpenTagRegex =
       RegExp(r'<(?:[A-Za-z_][\w.-]*:)?material\b([^>]*)>', caseSensitive: false);
@@ -1046,10 +1117,82 @@ class Geometry {
       transparency: trans,
       colorized: colorized,
       colorizeType: colorizeType,
+      attributeDictionaries: _parseMaterialXmlAttributeDictionaries(matElem),
     );
 
     mat.texture = _extractTexture(zip, xmlName, matElem);
     return mat;
+  }
+
+  static Object? _decodeMaterialXmlAttrValue(XmlElement el, int depth) {
+    if (depth > 64) return null;
+    final vtype = (el.getAttribute('type') ?? '').trim();
+    if (vtype == '0') return null;
+    if (vtype == '11') {
+      return [
+        for (final ch in el.childElements)
+          _decodeMaterialXmlAttrValue(ch, depth + 1),
+      ];
+    }
+    if (vtype == '17' || vtype == '18') {
+      for (final ch in el.childElements) {
+        final local = ch.name.local;
+        if (local == 'point' || local == 'vector') {
+          final x = double.tryParse(ch.getAttribute('x') ?? '0');
+          final y = double.tryParse(ch.getAttribute('y') ?? '0');
+          final z = double.tryParse(ch.getAttribute('z') ?? '0');
+          if (x == null || y == null || z == null) return null;
+          return <double>[x, y, z];
+        }
+      }
+      return null;
+    }
+    final txt = el.innerText;
+    if (vtype == '10' || vtype.isEmpty) return txt;
+    if (vtype == '7') {
+      final low = txt.trim().toLowerCase();
+      return low != '0' && low != 'false' && low.isNotEmpty;
+    }
+    if (vtype == '2' || vtype == '3' || vtype == '4' || vtype == '9') {
+      return int.tryParse(txt.trim());
+    }
+    if (vtype == '5' || vtype == '6' || vtype == '12') {
+      return double.tryParse(txt.trim());
+    }
+    if (vtype == '8') {
+      final parsed = int.tryParse(txt.trim());
+      if (parsed == null) return null;
+      final packed = parsed & 0xFFFFFFFF;
+      return <int>[
+        packed & 0xFF,
+        (packed >> 8) & 0xFF,
+        (packed >> 16) & 0xFF,
+        (packed >> 24) & 0xFF,
+      ];
+    }
+    return txt;
+  }
+
+  static Map<String, Map<String, Object?>>
+      _parseMaterialXmlAttributeDictionaries(XmlElement matElem) {
+    final out = <String, Map<String, Object?>>{};
+    for (final ch in matElem.childElements) {
+      if (ch.name.local != 'AttributeDictionaries') continue;
+      for (final ad in ch.childElements) {
+        if (ad.name.local != 'AttributeDictionary') continue;
+        final dname = ad.getAttribute('name');
+        if (dname == null) continue;
+        final entries = <String, Object?>{};
+        for (final attrEl in ad.childElements) {
+          if (attrEl.name.local != 'Attribute') continue;
+          final akey = attrEl.getAttribute('key');
+          if (akey == null) continue;
+          entries[akey] = _decodeMaterialXmlAttrValue(attrEl, 0);
+        }
+        out[dname] = entries;
+      }
+    }
+    return out;
   }
 
   static RawTexture? _extractTexture(
@@ -1060,6 +1203,19 @@ class Geometry {
     var filename = texElem.getAttribute('textureFilename') ?? '';
     final xScale = double.tryParse(texElem.getAttribute('xScale') ?? '') ?? 0.0;
     final yScale = double.tryParse(texElem.getAttribute('yScale') ?? '') ?? 0.0;
+    (int, int, int, int)? avgColor;
+    final avgRaw = (texElem.getAttribute('avgColor') ?? '').trim();
+    if (avgRaw.isNotEmpty && RegExp(r'^\d+$').hasMatch(avgRaw)) {
+      final packed = int.tryParse(avgRaw);
+      if (packed != null && packed >= 0 && packed <= 0xFFFFFFFF) {
+        avgColor = (
+          packed & 0xFF,
+          (packed >> 8) & 0xFF,
+          (packed >> 16) & 0xFF,
+          (packed >> 24) & 0xFF,
+        );
+      }
+    }
 
     final lastSlash = xmlName.lastIndexOf('/');
     final folder = lastSlash >= 0 ? xmlName.substring(0, lastSlash) : '';
@@ -1067,94 +1223,212 @@ class Geometry {
     Uint8List? data;
     final entryNames = zip.files.map((f) => f.name).toSet();
 
-    final candidate = filename.isNotEmpty ? '$folder/$filename' : null;
-    if (candidate != null && entryNames.contains(candidate)) {
-      final candEntry = zip.findFile(candidate);
-      if (candEntry != null) {
-        Vff.validateEntrySize(candEntry);
-        data = candEntry.content;
-      }
-    } else {
-      for (final entry in zip.files) {
-        if (entry.name.startsWith('$folder/') &&
-            entry.name != xmlName &&
-            !entry.name.toLowerCase().endsWith('.xml')) {
-          Vff.validateEntrySize(entry);
-          data = entry.content;
-          if (filename.isEmpty) {
-            final s = entry.name.lastIndexOf('/');
-            filename = s >= 0 ? entry.name.substring(s + 1) : entry.name;
-          }
-          break;
-        }
-      }
-    }
-
-    if (data == null) {
-      final imgElem = texElem
-          .getElement('images', namespaceUri: _matNs)
-          ?.getElement('image', namespaceUri: _matNs);
-      var imgPath = imgElem?.getAttribute('path') ?? '';
-      imgPath = _lstripChars(imgPath, './');
-      for (final cand in [imgPath, '$folder/$imgPath']) {
+    // 1. Image named by textureFilename.
+    if (filename.isNotEmpty) {
+      final fnClean = _stripLeadingRelPrefix(filename);
+      final fnCandidates = <String>[
+        folder.isNotEmpty ? '$folder/$filename' : filename,
+        folder.isNotEmpty && fnClean.isNotEmpty ? '$folder/$fnClean' : fnClean,
+        fnClean,
+      ];
+      for (final cand in fnCandidates) {
         if (cand.isNotEmpty && entryNames.contains(cand)) {
           final candEntry = zip.findFile(cand);
           if (candEntry != null) {
             Vff.validateEntrySize(candEntry);
             data = candEntry.content;
           }
-          if (filename.isEmpty) {
-            final s = cand.lastIndexOf('/');
-            filename = s >= 0 ? cand.substring(s + 1) : cand;
-          }
-          break;
+          if (data != null) break;
         }
       }
     }
 
+    // 2. <mat:images><mat:image path="..."> (same folder or another material's folder).
+    if (data == null) {
+      final imagesElem = texElem.getElement('images', namespaceUri: _matNs);
+      if (imagesElem != null) {
+        for (final imgElem
+            in imagesElem.findElements('image', namespaceUri: _matNs)) {
+          final imgPath =
+              _stripLeadingRelPrefix(imgElem.getAttribute('path') ?? '');
+          if (imgPath.isEmpty) continue;
+          final candidates = <String>[
+            folder.isNotEmpty ? '$folder/$imgPath' : imgPath,
+            imgPath,
+          ];
+          for (final cand in candidates) {
+            if (cand.isNotEmpty && entryNames.contains(cand)) {
+              final candEntry = zip.findFile(cand);
+              if (candEntry != null) {
+                Vff.validateEntrySize(candEntry);
+                data = candEntry.content;
+              }
+              if (data != null) {
+                if (filename.isEmpty) {
+                  final s = cand.lastIndexOf('/');
+                  filename = s >= 0 ? cand.substring(s + 1) : cand;
+                }
+                break;
+              }
+            }
+          }
+          if (data != null) break;
+        }
+      }
+    }
+
+    // 3. Folder fallback — never pick a file listed by <mat:pbrMR> or thumbnail.*.
+    if (data == null) {
+      final excluded = <String>{};
+      final pbrElem = matElem.getElement('pbrMR', namespaceUri: _matNs);
+      if (pbrElem != null) {
+        for (final sub in pbrElem.descendantElements) {
+          for (final attrName in const <String>['path', 'file_name']) {
+            final rel =
+                _stripLeadingRelPrefix(sub.getAttribute(attrName) ?? '');
+            if (rel.isNotEmpty) {
+              excluded.add(rel);
+              if (folder.isNotEmpty) excluded.add('$folder/$rel');
+            }
+          }
+        }
+      }
+
+      final prefix = folder.isNotEmpty ? '$folder/' : '';
+      for (final entry in zip.files) {
+        if (!entry.isFile ||
+            !entry.name.startsWith(prefix) ||
+            entry.name == xmlName ||
+            entry.name.endsWith('/')) {
+          continue;
+        }
+        final s = entry.name.lastIndexOf('/');
+        final base = s >= 0 ? entry.name.substring(s + 1) : entry.name;
+        final baseLow = base.toLowerCase();
+        if (baseLow.endsWith('.xml') ||
+            baseLow == 'thumbnail' ||
+            baseLow.startsWith('thumbnail.')) {
+          continue;
+        }
+        if (excluded.contains(entry.name) || excluded.contains(base)) {
+          continue;
+        }
+        Vff.validateEntrySize(entry);
+        data = entry.content;
+        if (filename.isEmpty) {
+          filename = base;
+        }
+        break;
+      }
+    }
+
     return RawTexture(
-        filename: filename, xScale: xScale, yScale: yScale, data: data);
+        filename: filename,
+        xScale: xScale,
+        yScale: yScale,
+        data: data,
+        avgColor: avgColor);
   }
 
-  /// Matches Python's str.lstrip(chars): repeatedly strips any leading
-  /// character found in [chars], NOT the literal prefix "./".
-  static String _lstripChars(String s, String chars) {
-    int i = 0;
-    while (i < s.length && chars.contains(s[i])) i++;
-    return s.substring(i);
+  /// Normalises backslashes and strips leading `./` or `/` prefixes without
+  /// consuming a dot-prefixed basename such as `.png`.
+  static String _stripLeadingRelPrefix(String raw) {
+    var s = raw.replaceAll('\\', '/').trim();
+    while (true) {
+      if (s.startsWith('./')) {
+        s = s.substring(2);
+      } else if (s.startsWith('/')) {
+        s = s.substring(1);
+      } else {
+        break;
+      }
+    }
+    return s;
+  }
+
+  static String _decodeXmlEntitiesRaw(String raw) {
+    return raw.replaceAllMapped(_xmlEntityRegex, (m) {
+      final ent = m.group(1)!;
+      switch (ent) {
+        case 'lt':
+          return '<';
+        case 'gt':
+          return '>';
+        case 'amp':
+          return '&';
+        case 'apos':
+          return "'";
+        case 'quot':
+          return '"';
+        default:
+          if (ent.startsWith('#')) {
+            final hex = ent.length > 2 && (ent[1] == 'x' || ent[1] == 'X');
+            final cp =
+                int.tryParse(ent.substring(hex ? 2 : 1), radix: hex ? 16 : 10);
+            if (cp != null && cp >= 0 && cp <= 0x10FFFF) {
+              return String.fromCharCode(cp);
+            }
+          }
+          return m.group(0)!;
+      }
+    });
+  }
+
+  static String _getXmlAttr(String attrs, String attrName) {
+    final re = RegExp(
+        '(?:^|\\s)${RegExp.escape(attrName)}\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\')',
+        caseSensitive: false);
+    final m = re.firstMatch(attrs);
+    if (m == null) return '';
+    return _decodeXmlEntitiesRaw(m.group(1) ?? m.group(2) ?? '');
   }
 
   static RawStyle? parseStyleXml(Uint8List xmlData, [String xmlName = '', ParseOptions? options]) {
-    XmlDocument doc;
+    String xmlText;
     try {
-      doc = XmlDocument.parse(utf8.decode(xmlData));
+      xmlText = utf8.decode(xmlData);
+      XmlDocument.parse(xmlText);
     } catch (e) {
       emitLog(options, SkpLogLevel.debug, 'Failed to parse style.xml $xmlName: $e');
       return null;
     }
 
-    final styleEl = doc.rootElement.getElement('style', namespaceUri: _styleNs);
-    if (styleEl == null) return null;
+    final sm = _styleOpenTagRegex.firstMatch(xmlText);
+    if (sm == null) return null;
+    final sAttrs = sm.group(1)!;
+    final name = _getXmlAttr(sAttrs, 'name');
+    final description = _getXmlAttr(sAttrs, 'desc');
+    final folder =
+        xmlName.length > 17 ? xmlName.substring(7, xmlName.length - 10) : '';
 
-    final colors = <String, (int, int, int)>{};
-    for (final item in styleEl.findElements('item', namespaceUri: _styleNs)) {
-      final iid = item.getAttribute('id');
-      final variant = item.getElement('variant', namespaceUri: _typesNs);
-      if ((iid == '2002' || iid == '2003') &&
-          variant != null &&
-          variant.innerText.isNotEmpty) {
-        final signed = int.tryParse(variant.innerText);
+    final colors = <int, (int, int, int)>{};
+    final items = <int, StyleItem>{};
+    for (final im in _styleItemRegex.allMatches(xmlText)) {
+      final idStr = _getXmlAttr(im.group(1)!, 'id');
+      final iid = int.tryParse(idStr);
+      if (iid == null || iid < 0) continue;
+      final vm = _styleVariantRegex.firstMatch(im.group(2)!);
+      if (vm == null) continue;
+      final typeStr = _getXmlAttr(vm.group(1)!, 'type');
+      final vtype = int.tryParse(typeStr) ?? 0;
+      final vval = vm.group(2)!.replaceAll(RegExp(r'^[ \t\r\n]+|[ \t\r\n]+$'), '');
+      if (iid == 2002 || iid == 2003) {
+        final signed = int.tryParse(vval);
         if (signed != null) {
           final v = signed & 0xFFFFFFFF;
-          colors[iid!] = (v & 255, (v >> 8) & 255, (v >> 16) & 255);
+          colors[iid] = (v & 255, (v >> 8) & 255, (v >> 16) & 255);
         }
       }
+      items[iid] = StyleItem(type: vtype, value: vval);
     }
 
     return RawStyle(
-      name: styleEl.getAttribute('name') ?? '',
-      frontColor: colors['2002'],
-      backColor: colors['2003'],
+      name: name,
+      description: description,
+      frontColor: colors[2002],
+      backColor: colors[2003],
+      items: items,
+      folder: folder,
     );
   }
 

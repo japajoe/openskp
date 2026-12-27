@@ -3,6 +3,7 @@
 #include <limits>
 #include <miniz.h>
 #include <regex>
+#include <set>
 
 #include "internal.hpp"
 
@@ -173,6 +174,30 @@ std::string basename(const std::string& s) {
   return p == std::string::npos ? s : s.substr(p + 1);
 }
 
+std::string strip_leading_rel_prefix(std::string s) {
+  std::replace(s.begin(), s.end(), '\\', '/');
+  std::size_t a = 0;
+  std::size_t b = s.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+  s = s.substr(a, b - a);
+  while (true) {
+    if (s.rfind("./", 0) == 0) {
+      s.erase(0, 2);
+    } else if (!s.empty() && s[0] == '/') {
+      s.erase(0, 1);
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+std::string ascii_lower(std::string s) {
+  for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
 std::shared_ptr<RawMaterial> material_xml(Zip& zip, const std::string& path,
                                           const ByteBuffer& bytes) {
   auto xml = str(bytes);
@@ -196,30 +221,111 @@ std::shared_ptr<RawMaterial> material_xml(Zip& zip, const std::string& path,
     t.filename = attr(ta, "textureFilename");
     t.x_scale = number(attr(ta, "xScale"), 0);
     t.y_scale = number(attr(ta, "yScale"), 0);
+    {
+      auto ac_str = attr(ta, "avgColor");
+      std::size_t s0 = 0;
+      std::size_t s1 = ac_str.size();
+      while (s0 < s1 && std::isspace(static_cast<unsigned char>(ac_str[s0]))) ++s0;
+      while (s1 > s0 && std::isspace(static_cast<unsigned char>(ac_str[s1 - 1]))) --s1;
+      if (s0 < s1) {
+        bool all_digits = true;
+        std::uint64_t val = 0;
+        for (std::size_t i = s0; i < s1; ++i) {
+          const char ch = ac_str[i];
+          if (ch < '0' || ch > '9') {
+            all_digits = false;
+            break;
+          }
+          val = val * 10u + static_cast<std::uint64_t>(ch - '0');
+          if (val > 0xFFFFFFFFULL) {
+            all_digits = false;
+            break;
+          }
+        }
+        if (all_digits) {
+          t.avg_color = Color4{static_cast<std::uint8_t>(val & 0xFFu),
+                               static_cast<std::uint8_t>((val >> 8) & 0xFFu),
+                               static_cast<std::uint8_t>((val >> 16) & 0xFFu),
+                               static_cast<std::uint8_t>((val >> 24) & 0xFFu)};
+        }
+      }
+    }
     auto slash = path.find_last_of('/');
     auto folder = slash == std::string::npos ? std::string{} : path.substr(0, slash);
-    auto candidate = folder + "/" + t.filename;
-    if (!t.filename.empty()) t.data = zip.get(candidate);
-    if (!t.data)
-      for (auto& n : zip.names)
-        if (n.rfind(folder + "/", 0) == 0 && n != path && n.size() > 4 &&
-            n.substr(n.size() - 4) != ".xml") {
-          t.data = zip.get(n);
-          if (t.filename.empty()) t.filename = basename(n);
-          break;
-        }
+
+    // 1. Image named by textureFilename.
+    if (!t.filename.empty()) {
+      auto fn_clean = strip_leading_rel_prefix(t.filename);
+      for (const auto& cand :
+           {folder.empty() ? t.filename : (folder + "/" + t.filename),
+            (folder.empty() || fn_clean.empty()) ? fn_clean : (folder + "/" + fn_clean),
+            fn_clean}) {
+        if (!cand.empty() && (t.data = zip.get(cand))) break;
+      }
+    }
+
+    // 2. <mat:images><mat:image path="..."> (same folder or another material's folder).
     if (!t.data) {
+      std::regex imgs_re(
+          "<(?:[A-Za-z_][\\w.-]*:)?images\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z_][\\w.-]*:)?images>",
+          std::regex::icase);
+      std::smatch imgs_m;
+      const std::string imgs_src = std::regex_search(xml, imgs_m, imgs_re) ? imgs_m[1].str() : xml;
       std::regex ir("<(?:[A-Za-z_][\\w.-]*:)?image\\b([^>]*)", std::regex::icase);
-      if (std::regex_search(xml, m, ir)) {
-        auto ip = attr(m[1].str(), "path");
-        while (!ip.empty() && (ip[0] == '.' || ip[0] == '/')) ip.erase(ip.begin());
-        for (auto& c : {ip, folder + "/" + ip})
+      for (auto it = std::sregex_iterator(imgs_src.begin(), imgs_src.end(), ir);
+           it != std::sregex_iterator() && !t.data; ++it) {
+        auto ip = strip_leading_rel_prefix(attr((*it)[1].str(), "path"));
+        if (ip.empty()) continue;
+        for (const auto& c : {folder.empty() ? ip : (folder + "/" + ip), ip}) {
           if (!c.empty() && (t.data = zip.get(c))) {
             if (t.filename.empty()) t.filename = basename(c);
             break;
           }
+        }
       }
     }
+
+    // 3. Folder fallback — never pick a file listed by <mat:pbrMR> or thumbnail.*.
+    if (!t.data) {
+      std::set<std::string> excluded;
+      std::regex pbr_re(
+          "<(?:[A-Za-z_][\\w.-]*:)?pbrMR\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z_][\\w.-]*:)?pbrMR>",
+          std::regex::icase);
+      std::smatch pbr_m;
+      if (std::regex_search(xml, pbr_m, pbr_re)) {
+        const std::string pbr_body = pbr_m[1].str();
+        std::regex sub_re("<(?!/)(?:[A-Za-z_][\\w.-]*:)?[A-Za-z_][\\w.-]*\\b([^>]*)>");
+        for (auto it = std::sregex_iterator(pbr_body.begin(), pbr_body.end(), sub_re);
+             it != std::sregex_iterator(); ++it) {
+          const std::string sub_attrs = (*it)[1].str();
+          for (const char* key : {"path", "file_name"}) {
+            auto rel = strip_leading_rel_prefix(attr(sub_attrs, key));
+            if (!rel.empty()) {
+              excluded.insert(rel);
+              if (!folder.empty()) excluded.insert(folder + "/" + rel);
+            }
+          }
+        }
+      }
+
+      const std::string prefix = folder.empty() ? std::string{} : (folder + "/");
+      for (const auto& n : zip.names) {
+        if (n.rfind(prefix, 0) != 0 || n == path || (!n.empty() && n.back() == '/')) continue;
+        const std::string base = basename(n);
+        const std::string base_low = ascii_lower(base);
+        if ((base_low.size() >= 4 && base_low.substr(base_low.size() - 4) == ".xml") ||
+            base_low == "thumbnail" || base_low.rfind("thumbnail.", 0) == 0) {
+          continue;
+        }
+        if (excluded.count(n) || excluded.count(base)) continue;
+        t.data = zip.get(n);
+        if (t.data) {
+          if (t.filename.empty()) t.filename = base;
+          break;
+        }
+      }
+    }
+
     out->texture = std::move(t);
   }
   return out;
@@ -365,6 +471,48 @@ struct CurrentStyle {
   std::string working_copy;
   bool modified{};
 };
+
+// Model Info > Units (model.dat record 0002 > A861 > A961). Each AA61 is an options provider:
+// AB61 its name, AC61 its options, each an AD61 key followed by an A438 value whose only record
+// tells the type: A738 an int32, A938 a double, AA38 a bool.
+std::optional<UnitsOptions> units_options(const ByteBuffer& manager) {
+  auto options_of = [](const ByteBuffer& provider) -> std::optional<ByteBuffer> {
+    bool units = false;
+    std::optional<ByteBuffer> options;
+    for (auto& [tag, value] : parse_flat(provider)) {
+      if (tag == "AB61") units = str(value) == "UnitsOptions";
+      if (tag == "AC61") options = value;
+    }
+    return units ? options : std::nullopt;
+  };
+  for (auto& [t1, providers] : parse_flat(manager)) {
+    if (t1 != "A861") continue;
+    for (auto& [t2, list] : parse_flat(providers)) {
+      if (t2 != "A961") continue;
+      for (auto& [t3, provider] : parse_flat(list)) {
+        if (t3 != "AA61") continue;
+        auto options = options_of(provider);
+        if (!options) continue;
+        std::optional<int> unit, format, precision;
+        std::string key;
+        for (auto& [tag, value] : parse_flat(*options)) {
+          if (tag == "AD61") key = str(value);
+          if (tag != "A438") continue;
+          for (auto& [type, number] : parse_flat(value)) {
+            if (type != "A738" || number.size() != 4) continue;
+            if (key == "LengthUnit") unit = read_i32(number, 0);
+            if (key == "LengthFormat") format = read_i32(number, 0);
+            if (key == "LengthPrecision") precision = read_i32(number, 0);
+          }
+          key.clear();
+        }
+        if (unit && format && precision) return UnitsOptions{*unit, *format, *precision};
+        return std::nullopt;
+      }
+    }
+  }
+  return std::nullopt;
+}
 
 CurrentStyle current_style(const ByteBuffer& catalog) {
   auto field = [](const ByteBuffer& entry, const char* tag) -> std::optional<ByteBuffer> {
@@ -597,6 +745,11 @@ RawParsed full_parse(const ByteBuffer& data, const ParseOptions& o) {
       if (tag == "FA01")
         for (auto& [t, record] : parse_flat(one[0].payload))
           if (t == "BC34") p.camera = view_camera(record);
+      // The model's shadow settings: 0402 > 9065.
+      if (tag == "0402")
+        for (auto& [t, record] : parse_flat(one[0].payload))
+          if (t == "9065") p.shadow_info = parse_shadow_info(record);
+      if (tag == "0002" && !p.units_options) p.units_options = units_options(one[0].payload);
       if (tag == "0E02")
         for (const auto& [t, behavior] : parse_flat(one[0].payload))
           if (t == "581B")

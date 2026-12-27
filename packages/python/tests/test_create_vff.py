@@ -7,8 +7,8 @@ plain translation, one translated and rotated 45 degrees about Z).  Every
 writer test re-parses the produced bytes with openskp's public reader; the
 fixtures it reuses are genuine SketchUp saves:
 
-* ``blank_vff.skp`` - the bundled empty SketchUp 2025 document (one default
-  tag, no geometry) used as the template.
+* ``build_blank_vff()`` - OpenSKP's code-built empty 2021+ VFF document (one
+  default tag, no geometry) used when no ``template=`` is supplied.
 * ``nesting_2021.skp`` - an unrelated SketchUp-saved 2021 model whose root
   already holds a group and whose file already has definitions, tags and
   materials; extending it proves there are no template-specific offsets.
@@ -365,6 +365,24 @@ def test_materials_and_tags_are_shared_handles(tmp_path):
     assert (tag_read.color_r, tag_read.color_g, tag_read.color_b) == (10, 20, 30)
     assert tag_read.hidden
 
+
+
+def test_material_rgba_alpha_becomes_opacity(tmp_path):
+    builder = create_vff()
+    glass = builder.add_material("Glass", (170, 205, 225, 90))
+    explicit = builder.add_material("Explicit", (170, 205, 225, 90), opacity=0.5)
+    solid = builder.add_material("Solid", (10, 20, 30))
+    for index, material in enumerate((glass, explicit, solid)):
+        x = index * 20
+        builder.add_face(
+            [(x, 0, 0), (x + 10, 0, 0), (x + 10, 10, 0), (x, 10, 0)],
+            material=material,
+        )
+    model = parse_bytes(tmp_path, builder.to_bytes())
+    read = {material.name: material.transparency for material in model.materials}
+    assert read["Glass"] == pytest.approx(90 / 255)
+    assert read["Explicit"] == pytest.approx(0.5)
+    assert read["Solid"] == pytest.approx(1.0)
 
 
 def test_material_and_tag_names_with_quotes_round_trip(tmp_path):
@@ -964,6 +982,23 @@ def test_texture_filename_override_and_special_names(tmp_path):
     assert texture.filename == "C:/Textures/tex.png"
     entries = [entry.name for entry in read_zip(builder.to_bytes(), builder.to_bytes().find(b"PK\x03\x04"))]
     assert any(entry.endswith("/té#xt ure.png") for entry in entries), entries
+
+
+def test_folder_of_a_texture_is_not_stored(tmp_path):
+    folder = tmp_path / "private-folder"
+    folder.mkdir()
+    png_path = folder / "tex.png"
+    png_path.write_bytes((WRITER_FIXTURES / "tex.png").read_bytes())
+    builder = create_vff()
+    handle = builder.add_texture_material("Tex", str(png_path))
+    builder.add_texture_material("Chosen", str(png_path), filename="C:/Textures/tex.png")
+    builder.add_face(SQUARE, material=handle)
+    data = builder.to_bytes()
+
+    names = [m.texture.filename for m in parse_bytes(tmp_path, data).materials]
+    assert names == ["tex.png", "C:/Textures/tex.png"]
+    for entry in read_zip(data, data.find(b"PK\x03\x04")):
+        assert b"private-folder" not in entry.data, entry.name
 
 
 def test_texture_read_errors_pass_through_like_create_py(tmp_path):
@@ -1845,10 +1880,190 @@ def test_huge_finite_camera_values_are_rejected_or_written_finite(tmp_path):
                 assert all(math.isfinite(value) for value in direction)
 
 
+def test_written_definitions_carry_valid_1585_thumbnail_records(tmp_path):
+    from openskp._vff_writer.template import (
+        T_CAMERA,
+        T_DEFINITION,
+        T_DEFINITION_LIST,
+        T_DEFINITION_NAME,
+        T_DEFINITION_SECTION,
+        T_DEFINITION_THUMBNAIL,
+        T_DEFINITIONS,
+        T_THUMBNAIL,
+        T_THUMBNAIL_CAMERA,
+    )
+    from openskp._vff_writer.tlv import parse_records
+    from openskp.vff import extract_skp_contents
+
+    def extract_def_thumbs(skp_bytes: bytes) -> dict[str, bytes]:
+        model_data = extract_skp_contents(skp_bytes)["model_data"]
+        doc = parse_records(
+            model_data,
+            {0x01F4, T_DEFINITIONS, T_DEFINITION_SECTION, T_DEFINITION_LIST, T_DEFINITION},
+        )[0]
+        f901 = next(c for c in doc.children if c.tag == T_DEFINITIONS)
+        sec = next(c for c in f901.children if c.tag == T_DEFINITION_SECTION)
+        lst = next(c for c in sec.children if c.tag == T_DEFINITION_LIST)
+        out: dict[str, bytes] = {}
+        for d in lst.children:
+            if d.tag != T_DEFINITION:
+                continue
+            name = next(c.payload.decode("utf-8") for c in d.children if c.tag == T_DEFINITION_NAME)
+            thumb = next((c for c in d.children if c.tag == T_DEFINITION_THUMBNAIL), None)
+            assert thumb is not None, f"definition {name!r} is missing 0x1585 thumbnail"
+            assert d.children[-1].tag == T_DEFINITION_THUMBNAIL
+            # Verify inner 0x251C -> 0x251D -> 0x34BC structure and 275-byte payload.
+            assert len(thumb.payload) == 275
+            parsed_thumb = parse_records(
+                thumb.payload, {T_THUMBNAIL, T_THUMBNAIL_CAMERA, T_CAMERA}
+            )
+            assert len(parsed_thumb) == 1 and parsed_thumb[0].tag == T_THUMBNAIL
+            assert [c.tag for c in parsed_thumb[0].children] == [T_THUMBNAIL_CAMERA]
+            cam = parsed_thumb[0].children[0].children[0]
+            assert cam.tag == T_CAMERA and len(cam.children) == 18
+            out[name] = thumb.payload
+        return out
+
+    # Reference ground truth from a genuine SketchUp 2025 save in tests/fixtures/vff_writer/:
+    # verify identical 275-byte 0x251C > 0x251D > 0x34BC 18-child record framing and
+    # format child payloads, while the 5 camera default rows carry OpenSKP's own values.
+    from openskp._blank_document_vff import (
+        T_CAMERA_EYE,
+        T_CAMERA_FOV,
+        T_CAMERA_HEIGHT,
+        T_CAMERA_TARGET,
+        T_CAMERA_UP,
+    )
+
+    ref_thumbs = extract_def_thumbs(
+        (WRITER_FIXTURES / "genuine_annotations_2025.skp").read_bytes()
+    )
+    ref_payload = next(iter(ref_thumbs.values()))
+    ref_cam = parse_records(
+        ref_payload, {T_THUMBNAIL, T_THUMBNAIL_CAMERA, T_CAMERA}
+    )[0].children[0].children[0]
+    ref_tags = [c.tag for c in ref_cam.children]
+
+    expected_defaults = {
+        T_CAMERA_EYE: struct.pack("<3d", 9.0, -12.0, 8.0),
+        T_CAMERA_TARGET: struct.pack("<3d", 0.0, 0.0, 0.0),
+        T_CAMERA_UP: struct.pack("<3d", -24.0 / 85.0, 32.0 / 85.0, 15.0 / 17.0),
+        T_CAMERA_FOV: struct.pack("<d", 35.0),
+        T_CAMERA_HEIGHT: struct.pack("<d", 15.0),
+    }
+
+    # Build a model with 3 nested component definitions + nested group + root group.
+    builder = create_vff()
+    with builder.add_component_definition("LeafComp") as leaf:
+        leaf.add_face(SQUARE)
+    with builder.add_component_definition("MidComp") as mid:
+        mid.add_face(SQUARE)
+        mid.add_instance(leaf, translation=(15.0, 0.0, 0.0))
+        with mid.add_group("NestedGroup", translation=(0.0, 15.0, 0.0)) as ngrp:
+            ngrp.add_face(SQUARE)
+    with builder.add_component_definition("TopComp") as top:
+        top.add_instance(mid, translation=(30.0, 0.0, 0.0))
+    builder.add_instance(top, translation=(0.0, 0.0, 0.0))
+    with builder.add_group("RootGroup", translation=(0.0, 40.0, 0.0)) as rgrp:
+        rgrp.add_face(SQUARE)
+
+    written = builder.to_bytes()
+    got_thumbs = extract_def_thumbs(written)
+    assert set(got_thumbs) == {
+        "LeafComp",
+        "MidComp",
+        "NestedGroup",
+        "TopComp",
+        "RootGroup",
+    }
+    for name, payload in got_thumbs.items():
+        assert len(payload) == len(ref_payload) == 275, name
+        got_cam = parse_records(
+            payload, {T_THUMBNAIL, T_THUMBNAIL_CAMERA, T_CAMERA}
+        )[0].children[0].children[0]
+        assert [c.tag for c in got_cam.children] == ref_tags, name
+        for got_child, ref_child in zip(got_cam.children, ref_cam.children):
+            if got_child.tag in expected_defaults:
+                assert got_child.payload == expected_defaults[got_child.tag], (name, hex(got_child.tag))
+                assert got_child.payload != ref_child.payload, (name, hex(got_child.tag))
+            else:
+                assert got_child.payload == ref_child.payload, (name, hex(got_child.tag))
+    model = parse_bytes(tmp_path, written)
+    assert len(model.definitions) == 5
+
+
+def test_user_template_existing_definition_thumbnails_are_preserved(tmp_path):
+    from openskp._vff_writer.archive import read_zip
+    from openskp._vff_writer.template import (
+        T_DEFINITION,
+        T_DEFINITION_LIST,
+        T_DEFINITION_NAME,
+        T_DEFINITION_SECTION,
+        T_DEFINITION_THUMBNAIL,
+        T_DEFINITIONS,
+    )
+    from openskp._vff_writer.tlv import parse_records
+    from openskp.vff import extract_skp_contents
+
+    def def_thumb_map(skp_bytes: bytes) -> dict[str, bytes]:
+        model_data = extract_skp_contents(skp_bytes)["model_data"]
+        doc = parse_records(
+            model_data,
+            {0x01F4, T_DEFINITIONS, T_DEFINITION_SECTION, T_DEFINITION_LIST, T_DEFINITION},
+        )[0]
+        f901 = next(c for c in doc.children if c.tag == T_DEFINITIONS)
+        sec = next(c for c in f901.children if c.tag == T_DEFINITION_SECTION)
+        lst = next(c for c in sec.children if c.tag == T_DEFINITION_LIST)
+        return {
+            next(c.payload.decode("utf-8") for c in d.children if c.tag == T_DEFINITION_NAME): next(
+                c.payload for c in d.children if c.tag == T_DEFINITION_THUMBNAIL
+            )
+            for d in lst.children
+            if d.tag == T_DEFINITION
+        }
+
+    # Template with a rendered JPEG definition thumbnail (0x251D + 0x251E + thumbnails/*.jpg).
+    tmpl_path = FIXTURES / "definition_attribute_dictionaries_2026.skp"
+    tmpl_bytes = tmpl_path.read_bytes()
+    orig_thumbs = def_thumb_map(tmpl_bytes)
+    assert "dc_fixture_box" in orig_thumbs
+    assert len(orig_thumbs["dc_fixture_box"]) == 342
+    orig_jpg = {
+        e.name: e.data for e in read_zip(tmpl_bytes, tmpl_bytes.find(b"PK\x03\x04"))
+    }["thumbnails/dc_fixture_box.jpg"]
+
+    builder = create_vff(template=tmpl_path)
+    with builder.add_component_definition("AddedComp") as added:
+        added.add_face(SQUARE)
+    builder.add_instance(added, translation=(25.0, 0.0, 0.0))
+    with builder.add_group("AddedGroup", translation=(0.0, 25.0, 0.0)) as agrp:
+        agrp.add_face(SQUARE)
+
+    out_bytes = builder.to_bytes()
+    assert check_integrity(out_bytes)
+    out_thumbs = def_thumb_map(out_bytes)
+    assert out_thumbs["dc_fixture_box"] == orig_thumbs["dc_fixture_box"]
+    assert len(out_thumbs["AddedComp"]) == 275
+    assert len(out_thumbs["AddedGroup"]) == 275
+    out_entries = {
+        e.name: e.data for e in read_zip(out_bytes, out_bytes.find(b"PK\x03\x04"))
+    }
+    assert out_entries["thumbnails/dc_fixture_box.jpg"] == orig_jpg
+    model = parse_bytes(tmp_path, out_bytes)
+    assert {d.name for d in model.definitions.values()} >= {
+        "dc_fixture_box",
+        "AddedComp",
+        "AddedGroup",
+    }
+
+
 def test_binary_format_section7_tags_are_in_file_byte_order():
     root = Path(__file__).resolve().parents[3]
     source = (
-        (root / "packages/python/src/openskp/_vff_writer/template.py").read_text(
+        (root / "packages/python/src/openskp/_blank_document_vff.py").read_text(
+            encoding="utf-8"
+        )
+        + (root / "packages/python/src/openskp/_vff_writer/template.py").read_text(
             encoding="utf-8"
         )
         + (root / "packages/python/src/openskp/_vff_writer/uv.py").read_text(
@@ -1872,3 +2087,175 @@ def test_binary_format_section7_tags_are_in_file_byte_order():
     )
     for tag in set(re.findall(r"`([0-9A-F]{4})`", section7)):
         assert tag in allowed, tag
+
+
+def test_16bit_greyscale_png_texture_average_color(tmp_path):
+    import importlib.util
+    import struct
+    import zlib
+
+    if importlib.util.find_spec("PIL") is None:
+        pytest.skip("Pillow not installed")
+
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 2, 2, 16, 0, 0, 0, 0)
+    scan = b"\x00" + struct.pack(">2H", 0x1020, 0x4080) + b"\x00" + struct.pack(">2H", 0x84FF, 0xF610)
+    png_g16 = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(scan))
+        + _chunk(b"IEND", b"")
+    )
+    builder = create_vff()
+    handle = builder.add_texture_material("Grey16", png_g16, image_name="grey16.png")
+    builder.add_face(SQUARE, material=handle)
+    model = parse_bytes(tmp_path, builder.to_bytes())
+    mat = next(m for m in model.materials if m.name == "Grey16")
+    assert mat.color == (114, 114, 114, 255)
+
+
+def test_seeded_vff_component_definition_guids_are_deterministic(tmp_path):
+    def build(options):
+        b = create_vff(options=options)
+        mat = b.add_material("Red", (200, 40, 40))
+        with b.add_component_definition("Widget") as widget:
+            widget.add_face(SQUARE, material=mat)
+        with b.add_component_definition("Assembly") as assembly:
+            assembly.add_instance(widget, translation=(10, 0, 0))
+            with assembly.add_group("SubGroup", translation=(0, 10, 0)) as grp:
+                grp.add_face(SQUARE, material=mat)
+        b.add_instance(widget, translation=(20, 0, 0))
+        b.add_instance(assembly, translation=(40, 0, 0))
+        return b.to_bytes()
+
+    seed_a = {"guid_seed": 0x12345678, "save_time": 1700000123, "definition_time": 1700000456}
+    seed_b = {"guid_seed": 0x87654321, "save_time": 1700000123, "definition_time": 1700000456}
+    run1 = build(seed_a)
+    run2 = build(seed_a)
+    run_other_seed = build(seed_b)
+    unseeded1 = build(None)
+    unseeded2 = build(None)
+
+    assert run1 == run2
+    assert check_integrity(run1)
+
+    m1 = parse_bytes(tmp_path, run1)
+    m_other = parse_bytes(tmp_path, run_other_seed)
+    mu1 = parse_bytes(tmp_path, unseeded1)
+    mu2 = parse_bytes(tmp_path, unseeded2)
+
+    guids_1 = {d.name: d.guid for d in m1.definitions.values()}
+    guids_other = {d.name: d.guid for d in m_other.definitions.values()}
+    guids_u1 = {d.name: d.guid for d in mu1.definitions.values()}
+    guids_u2 = {d.name: d.guid for d in mu2.definitions.values()}
+    assert guids_1["Widget"] != guids_other["Widget"]
+    assert guids_1["Assembly"] != guids_other["Assembly"]
+    assert guids_u1["Widget"] != guids_u2["Widget"]
+
+
+def test_material_attribute_dictionaries_roundtrip_via_material_xml(tmp_path):
+    from openskp._vff_writer.archive import read_zip
+    from openskp._vff_writer.template import (
+        MODEL_CONTAINERS,
+        T_ENTITY_BASE,
+        T_MATERIAL,
+        T_MATERIAL_LIST,
+        T_MATERIAL_SECTION,
+        T_MATERIALS,
+    )
+    from openskp._vff_writer.tlv import parse_records
+    from openskp.create import Length, Point3d, Timestamp, Vector3d
+
+    b = create_vff()
+    solid = b.add_material(
+        "AttrSolid",
+        (210, 120, 60),
+        attribute_dicts=[
+            (
+                "all_types",
+                {
+                    "null_v": None,
+                    "bool_t": True,
+                    "bool_f": False,
+                    "int_v": -42,
+                    "dbl_v": 1.2345678901234567,
+                    "len_v": Length(48.25),
+                    "time_v": Timestamp(1700000500),
+                    "str_v": 'before ]]> <mid> & "quotes" \'apos\' café',
+                    "pt_v": Point3d(1.5, -2.25, 3.75),
+                    "vec_v": Vector3d(0.0, 1.0, -0.5),
+                    "arr_v": ["x", 7, [True, None, Length(2.5), Point3d(1.0, 2.0, 3.0)]],
+                    "empty_arr": [],
+                },
+            ),
+            ('dict<&>"\'name', {'key<&>"\'name': "ok"}),
+            ("empty_dict", {}),
+        ],
+    )
+    textured = b.add_texture_material(
+        "AttrTex",
+        str(FIXTURES / "vff_writer" / "tex.png"),
+        12.0,
+        8.0,
+        attributes={"grade": "A", "tile_in": Length(12.0)},
+        attribute_dict_name="tex_meta",
+    )
+    b.add_face(SQUARE, material=solid, back_material=textured)
+    data = b.to_bytes()
+    assert check_integrity(data)
+
+    # Verify dictionaries are written to material.xml and NOT into model.dat 0x32C8
+    entries = {e.name: e.data for e in read_zip(data, data.find(b"PK\x03\x04"))}
+    solid_xml = entries["materials/AttrSolid/material.xml"].decode("utf-8")
+    tex_xml = entries["materials/AttrTex/material.xml"].decode("utf-8")
+    assert 'xmlns:n0="http://sketchup.google.com/schemas/1.0/types"' in solid_xml
+    assert "<n0:AttributeDictionaries " in solid_xml
+    assert "]]]]><![CDATA[>" in solid_xml
+    assert "<n0:AttributeDictionaries " in tex_xml
+
+    top = parse_records(
+        entries["model.dat"],
+        set(MODEL_CONTAINERS) | {T_MATERIAL, T_ENTITY_BASE},
+    )
+    mat_list = top[0].child(T_MATERIALS).child(T_MATERIAL_SECTION).child(T_MATERIAL_LIST)
+    for mrec in mat_list.children:
+        ebase = mrec.child(T_ENTITY_BASE)
+        assert ebase is not None
+        assert ebase.child(0x05DD) is None
+
+    # Verify OpenSKP's Python reader decodes every dictionary and typed value
+    model = parse_bytes(tmp_path, data)
+    by_name = {m.name: m for m in model.materials}
+    assert by_name["AttrSolid"].attribute_dictionaries == {
+        "all_types": {
+            "null_v": None,
+            "bool_t": True,
+            "bool_f": False,
+            "int_v": -42,
+            "dbl_v": 1.2345678901234567,
+            "len_v": 48.25,
+            "time_v": 1700000500,
+            "str_v": 'before ]]> <mid> & "quotes" \'apos\' café',
+            "pt_v": (1.5, -2.25, 3.75),
+            "vec_v": (0.0, 1.0, -0.5),
+            "arr_v": ["x", 7, [True, None, 2.5, (1.0, 2.0, 3.0)]],
+            "empty_arr": [],
+        },
+        'dict<&>"\'name': {'key<&>"\'name': "ok"},
+        "empty_dict": {},
+    }
+    assert by_name["AttrTex"].attribute_dictionaries == {
+        "tex_meta": {"grade": "A", "tile_in": 12.0},
+    }
+
+    # Invalid material attribute values fail cleanly without mutating the builder
+    bad = create_vff()
+    with pytest.raises(SkpWriteError):
+        bad.add_material("BadFloat", (10, 20, 30), attributes={"x": float("nan")})
+    with pytest.raises(SkpWriteError):
+        bad.add_material("BadCtrl", (10, 20, 30), attributes={"x": "bad\x00char"})
+    assert "BadFloat" not in bad.materials_by_name
+    assert "BadCtrl" not in bad.materials_by_name

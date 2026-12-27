@@ -32,13 +32,14 @@ class LocalFaceGroup {
   final bool unpaintedBack;
   final bool colorized;
   final int colorizeType;
+  final (int, int, int)? avgRgb;
   final String? materialName;
   final List<(double, double, double)> localVerts = [];
   final List<(double, double)> localUvs = [];
   final List<List<double>> normalsAccum = [];
   final List<List<int>> localFaces = [];
   final List<int> backTriangles = [];
-  final Map<(int, double, double), int> localVMap = {};
+  final Map<(int, double, double, int, int, int), int> localVMap = {};
 
   LocalFaceGroup(
     this.color,
@@ -49,6 +50,7 @@ class LocalFaceGroup {
     this.colorized = false,
     this.colorizeType = 0,
     this.materialName,
+    this.avgRgb,
   ]);
 }
 
@@ -89,6 +91,9 @@ class FaceGroupContext {
   /// Identifies the definition in a triangulation failure.
   final int? definitionId;
 
+  /// Whether faces carrying SketchUp's own "Hide" flag are emitted.
+  final bool includeHidden;
+
   FaceGroupContext({
     required this.resolveMaterial,
     required this.textureIndexFor,
@@ -96,7 +101,31 @@ class FaceGroupContext {
     this.fallbackBackColor,
     this.faceTagColor,
     this.definitionId,
+    this.includeHidden = false,
   });
+}
+
+int _quantizeNormal(double c) {
+  if (!c.isFinite || c.abs() > 1e12) return 0;
+  final scaled = c * 1e6;
+  final rounded = scaled.round();
+  if ((scaled - rounded).abs() == 0.5 && rounded.isOdd) {
+    return scaled > 0 ? rounded - 1 : rounded + 1;
+  }
+  return rounded;
+}
+
+const List<double> _identityUvTransform = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+bool _uvTransformsEqual(List<double>? a, List<double>? b) {
+  if (a == null && b == null) return true;
+  final va = a ?? _identityUvTransform;
+  final vb = b ?? _identityUvTransform;
+  if (va.length != vb.length) return false;
+  for (var i = 0; i < va.length; i++) {
+    if (va[i] != vb[i]) return false;
+  }
+  return true;
 }
 
 ((int, int, int), (int, int, int))? unpaintedStyleColors(
@@ -217,6 +246,8 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
     final texIndex = ctx.textureIndexFor(mat?.texture, mat?.name);
     final colorized = mat != null && texIndex != null && mat.colorized;
     final colorizeType = colorized ? mat.colorizeType : 0;
+    final rawAvg = colorized ? mat.texture?.avgColor : null;
+    final avgRgb = rawAvg != null ? (rawAvg.$1, rawAvg.$2, rawAvg.$3) : null;
     final transparency = resolveTransparency(mat);
     final materialName = (mat != null && mat.name.isNotEmpty) ? mat.name : null;
     final key = (
@@ -240,17 +271,22 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
               colorized,
               colorizeType,
               materialName,
+              avgRgb,
             ));
 
     final tex = mat?.texture;
     final tileW = (tex != null && tex.xScale > 1e-9) ? tex.xScale : 1.0;
     final tileH = (tex != null && tex.yScale > 1e-9) ? tex.yScale : 1.0;
     final sideNormal = reverse ? (-fn.$1, -fn.$2, -fn.$3) : fn;
+    final nx = _quantizeNormal(sideNormal.$1);
+    final ny = _quantizeNormal(sideNormal.$2);
+    final nz = _quantizeNormal(sideNormal.$3);
 
-    // Vertices are deduped per (vId, uv) rather than just vId: UVs are
-    // inherently per-face, so a vertex position shared by two faces that
-    // disagree on texture mapping must become two distinct output
-    // vertices (glTF requires position/normal/uv aligned per index).
+    // Vertices are deduped per (vId, uv, quantized normal): UVs and
+    // hard-edge normals are per-face, so a vertex position shared by two
+    // faces that disagree on texture mapping or face normal becomes two
+    // distinct output vertices instead of averaging normals across a hard
+    // edge (#850; glTF requires position/normal/uv aligned per index).
     final faceLocalMap = <int, int>{};
     for (final tri in triangles) {
       final triIds = reverse ? [tri[0], tri[2], tri[1]] : tri;
@@ -261,7 +297,7 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
         if (idx == null) {
           final p = builder.vertices[vId]!;
           final (u, v) = computeFaceUv(p, xr, yr, uvTransform, tileW, tileH);
-          final vkey = (vId, u, v);
+          final vkey = (vId, u, v, nx, ny, nz);
           idx = group.localVMap[vkey];
           if (idx == null) {
             group.localVerts.add(p);
@@ -290,6 +326,7 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
 
   for (final faceEntry in builder.faces.entries) {
     final fData = faceEntry.value;
+    if (!ctx.includeHidden && fData.hidden) continue;
 
     final frontMat = ctx.resolveMaterial(fData.materialId);
     final backMat = ctx.resolveMaterial(fData.backMaterialId);
@@ -323,9 +360,14 @@ Map<FaceGroupKey, LocalFaceGroup> buildLocalFaceGroups(GeometryBuilder builder, 
     final uvTransform = fData.uvTransform;
     final uvTransformBack = fData.uvTransformBack;
 
-    final sameSide = (frontMat == null && backMat == null)
+    var sameSide = (frontMat == null && backMat == null)
         ? frontColor == backColor
         : identical(frontMat, backMat);
+    if (sameSide &&
+        frontMat?.texture != null &&
+        !_uvTransformsEqual(uvTransform, uvTransformBack)) {
+      sameSide = false;
+    }
     if (sameSide) {
       addSide(triangles, fn, frontColor, true, false, frontMat, uvTransform, xr,
           yr);

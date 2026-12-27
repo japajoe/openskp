@@ -31,12 +31,13 @@ fn resolve_layer(layer: &mut String, names: &BTreeMap<EntityId, String>, o: &Par
     }
 }
 
-fn resolve_layers(d: &mut RawDefinition, names: &BTreeMap<EntityId, String>, o: &ParseOptions) {
+pub(super) fn resolve_layers(
+    d: &mut RawDefinition,
+    names: &BTreeMap<EntityId, String>,
+    o: &ParseOptions,
+) {
     for i in &mut d.builder.instances {
         resolve_layer(&mut i.layer, names, o);
-    }
-    for f in d.builder.faces.values_mut() {
-        resolve_layer(&mut f.layer, names, o);
     }
     for cl in &mut d.builder.construction_lines {
         resolve_layer(&mut cl.layer, names, o);
@@ -50,9 +51,12 @@ fn resolve_layers(d: &mut RawDefinition, names: &BTreeMap<EntityId, String>, o: 
     for text in &mut d.builder.texts {
         resolve_layer(&mut text.layer, names, o);
     }
+    for sp in &mut d.builder.section_planes {
+        resolve_layer(&mut sp.layer, names, o);
+    }
 }
 
-fn definition(
+pub(super) fn definition(
     id: EntityId,
     r: RawDefinition,
     layer_names: &BTreeMap<EntityId, String>,
@@ -62,12 +66,14 @@ fn definition(
         id,
         guid: r.guid,
         name: r.name,
+        description: r.description,
         always_faces_camera: r.always_faces_camera,
         shadows_face_sun: r.shadows_face_sun,
         no_scale_mask: r.no_scale_mask,
         is_image: r.is_image,
         is_group: r.is_group,
         parsed_dictionaries: r.parsed_dictionaries,
+        typed_attribute_dictionaries: r.typed_dictionaries,
         ..Default::default()
     };
     for (&vid, v) in &b.vertices {
@@ -83,7 +89,8 @@ fn definition(
     }
     let edge_pids = b.edge_pids.as_ref();
     for (&eid, &(v1, v2)) in &b.edges {
-        let flags = b.edge_flags.get(&eid).copied().unwrap_or(0);
+        let raw_flags = b.edge_flags.get(&eid).copied();
+        let flags = raw_flags.unwrap_or(0);
         let layer_id = b.edge_layers.get(&eid).copied();
         let layer = match layer_id {
             Some(l) => layer_names
@@ -105,6 +112,7 @@ fn definition(
                 soft: flags & 8 != 0,
                 smooth: flags & 16 != 0,
                 hidden: flags & 1 != 0,
+                casts_shadows: raw_flags.unwrap_or(2) & 2 != 0,
                 curve_id: b.edge_curves.get(&eid).copied(),
                 layer,
                 layer_id,
@@ -132,22 +140,41 @@ fn definition(
         } else {
             fid as u64
         };
+        let layer = if is_legacy {
+            // Classic Face::layer keeps the C++ contract: only the raw id
+            // surfaces, on layer_id.
+            String::new()
+        } else {
+            match f.layer_id {
+                Some(id) => layer_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| id.to_string()),
+                None => String::new(),
+            }
+        };
+        let uv = f.uv.map(|u| *u).unwrap_or_default();
+        let attrs = f.attribute.map(|a| *a).unwrap_or_default();
         d.faces.insert(
             fid,
             Face {
                 id: fid,
-                loops: f.loops,
+                loops: f.loops.into_vec(),
                 normal: Some(f.normal),
                 material_id: f.material_id,
                 back_material_id: f.back_material_id,
-                uv_transform: f.uv_transform,
-                uv_transform_back: f.uv_transform_back,
-                uv_projected: f.uv_projected,
-                uv_projected_back: f.uv_projected_back,
+                uv_transform: uv.transform,
+                uv_transform_back: uv.transform_back,
+                uv_projected: uv.projected,
+                uv_projected_back: uv.projected_back,
+                uv_projection: uv.projection,
+                uv_projection_back: uv.projection_back,
                 hidden: f.hidden,
-                layer: f.layer,
+                layer,
                 layer_id: f.layer_id,
                 persistent_id,
+                attribute_dictionaries: attrs.attribute_dicts,
+                typed_attribute_dictionaries: attrs.typed_attribute_dicts,
             },
         );
     }
@@ -165,11 +192,15 @@ fn definition(
             material_id: i.material_id,
             hidden: i.hidden,
             id: i.id,
+            is_group: i.is_group,
+            typed_attribute_dictionaries: i.typed_attribute_dicts,
         })
         .collect();
     d.section_planes = b.section_planes;
+    d.active_section_plane_id = b.active_section_plane_id;
     d.texts = b.texts;
     d.dimensions = b.dimensions;
+    d.unresolved_dimension_count = b.unresolved_dimension_count;
     d.construction_lines = b.construction_lines;
     d.construction_points = b.construction_points;
     d
@@ -179,9 +210,12 @@ fn definition(
 pub fn build_model(p: RawParsed, o: &ParseOptions) -> SkpModel {
     let mut p = p;
     let mut m = SkpModel {
+        name: std::mem::take(&mut p.model_name),
+        description: std::mem::take(&mut p.model_description),
         version: std::mem::take(&mut p.version),
         units: p.units.take(),
         attribute_dictionaries: std::mem::take(&mut p.model_attribute_dicts),
+        typed_attribute_dictionaries: std::mem::take(&mut p.model_typed_attribute_dicts),
         ..Default::default()
     };
     let layer_names = std::mem::take(&mut p.layer_id_to_name);
@@ -204,12 +238,63 @@ pub fn build_model(p: RawParsed, o: &ParseOptions) -> SkpModel {
             .get(name)
             .cloned()
             .unwrap_or_default();
+        let parsed_dictionaries = p
+            .layer_parsed_dictionaries
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        let typed_attribute_dictionaries = p
+            .layer_typed_dictionaries
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
         m.layers.push(Layer {
             name: name.clone(),
             color,
             hidden,
             line_style,
             attribute_dictionaries,
+            parsed_dictionaries,
+            typed_attribute_dictionaries,
+            id: None,
+        });
+    }
+    // Each layer id onto the layer it names, as Python's model does: the
+    // first id of a layer is its `id`, and a name that only the id table
+    // knows (no colour record) still becomes a layer.
+    let default_id = p.layer_default_id;
+    let ids = layer_names
+        .iter()
+        .filter(|(&id, _)| Some(id) != default_id)
+        .chain(layer_names.iter().filter(|(&id, _)| Some(id) == default_id));
+    for (&id, name) in ids {
+        if let Some(layer) = m.layers.iter_mut().find(|l| &l.name == name) {
+            if layer.id.is_none() {
+                layer.id = Some(id);
+            }
+            continue;
+        }
+        m.layers.push(Layer {
+            name: name.clone(),
+            hidden: p.layer_hidden.get(name).copied().unwrap_or(false),
+            line_style: p.layer_line_styles.get(name).cloned().unwrap_or_default(),
+            attribute_dictionaries: p
+                .layer_attribute_dictionaries
+                .get(name)
+                .cloned()
+                .unwrap_or_default(),
+            parsed_dictionaries: p
+                .layer_parsed_dictionaries
+                .get(name)
+                .cloned()
+                .unwrap_or_default(),
+            typed_attribute_dictionaries: p
+                .layer_typed_dictionaries
+                .get(name)
+                .cloned()
+                .unwrap_or_default(),
+            id: Some(id),
+            ..Default::default()
         });
     }
     // Pages (saved scenes): hidden layer ids resolve to names; unknown ids
@@ -230,14 +315,19 @@ pub fn build_model(p: RawParsed, o: &ParseOptions) -> SkpModel {
             plane_x: dm.plane_x,
             normal: dm.normal,
             offset_vector: dm.offset_vector,
+            axis: dm.axis,
             layer,
+            material_id: dm.material_id,
         });
     }
+    m.layer_names = layer_names;
 
-    // Materials in name order; an id resolves through the name map first,
+    // Materials in file order; an id resolves through the name map first,
     // then the folder map, and only to a material the name map holds.
-    let named: Vec<(String, Arc<RawMaterial>)> =
-        std::mem::take(&mut p.materials).into_iter().collect();
+    let named: Vec<(String, Arc<RawMaterial>)> = std::mem::take(&mut p.material_order)
+        .into_iter()
+        .filter_map(|name| p.materials.remove_entry(&name))
+        .collect();
     let raw_index: HashMap<*const RawMaterial, usize> = named
         .iter()
         .enumerate()
@@ -275,6 +365,8 @@ pub fn build_model(p: RawParsed, o: &ParseOptions) -> SkpModel {
             }),
             colorized: r.colorized,
             colorize_type: r.colorize_type,
+            attribute_dictionaries: r.attribute_dicts,
+            typed_attribute_dictionaries: r.typed_attribute_dicts,
         });
     }
     for s in std::mem::take(&mut p.styles) {
@@ -320,6 +412,7 @@ pub fn build_pages(pages: &[RawPage], layer_names: &BTreeMap<EntityId, String>) 
             hidden_entity_ids: pg.hidden_entity_ids.clone(),
             selected: pg.selected,
             capture_flags: pg.capture_flags,
+            active_section_plane_id: pg.active_section_plane_id,
         })
         .collect()
 }

@@ -17,11 +17,13 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <utility>
 
 #include <openskp/create.hpp>
 
 #include "blank_document.hpp"
+#include "glb_textures.hpp"
 
 namespace openskp {
 namespace detail {
@@ -34,39 +36,8 @@ const BlankDocument& blank_doc() {
   return kDoc;
 }
 
-struct IsoCameraOverrides {
-  std::size_t prefix_offset;
-  ByteBuffer prefix_patch;
-  std::array<std::uint8_t, 16> saved_style_guid;
-  std::array<std::uint8_t, 15> working_style_guid_prefix;
-};
-
-const IsoCameraOverrides& iso_overrides() {
-  static const IsoCameraOverrides kIso = [] {
-    const BlankDocument& doc = blank_doc();
-    CameraBodyParams params;
-    params.eye = {100.0, -100.0, 100.0};
-    params.target = {0.0, 0.0, 0.0};
-    params.up = {-0.4082482904638631, 0.4082482904638631, 0.8164965809277261};
-    params.clip_near = 1.0;
-    params.clip_far = 1000.0;
-    params.perspective = false;
-    params.fov = 30.0;
-    params.ortho_height = 92.82032302755093;
-    const ByteBuffer body = pack_camera_body(params);
-    const auto saved = uuid_to_bytes_le("6169a8d0-443c-472d-99a4-667d1adfa836");
-    const auto working_full = uuid_to_bytes_le("44c8534e-0277-4692-bba9-5827bba7e261");
-    std::array<std::uint8_t, 15> working_prefix{};
-    std::copy_n(working_full.begin(), 15, working_prefix.begin());
-    return IsoCameraOverrides{
-        doc.camera_body_offset + 6,
-        ByteBuffer(body.begin() + 6, body.begin() + 104),
-        saved,
-        working_prefix,
-    };
-  }();
-  return kIso;
-}
+thread_local std::optional<std::pair<BlankDocument, std::optional<std::array<std::uint8_t, 16>>>>
+    g_custom_blank_doc;
 
 constexpr int kLayerSchema = 3;
 constexpr int kMaterialSchema = 12;
@@ -100,47 +71,26 @@ constexpr int kConstructionPointSchema = 0;
 // Sketchup::ConstructionLine#start/#end returning nil for that side.
 constexpr double kClineInfinite = 1e30;
 
+constexpr std::uint8_t kAttrTypeNull = 0x00;
+constexpr std::uint8_t kAttrTypeByte = 0x02;
+constexpr std::uint8_t kAttrTypeShort = 0x03;
 constexpr std::uint8_t kAttrTypeInt32 = 0x04;
+constexpr std::uint8_t kAttrTypeFloat = 0x05;
 constexpr std::uint8_t kAttrTypeDouble = 0x06;
 constexpr std::uint8_t kAttrTypeBool = 0x07;
-constexpr std::uint8_t kAttrTypeLength = 0x0C;
+constexpr std::uint8_t kAttrTypeColor = 0x08;
+constexpr std::uint8_t kAttrTypeTime = 0x09;
 constexpr std::uint8_t kAttrTypeString = 0x0A;
-
-// Byte pattern found in one SDK-authored textured-material sample's "applied height" field,
-// decoding to ~1.29e-231 as an f64 - not a meaningful height value. Confirmed 2026-08-27 via
-// real SketchUp screenshots that a material written with this exact value renders as a
-// corrupted, vertically-smeared texture, so it was never a genuine "never scaled" default -
-// almost certainly uninitialized memory in the one sample file this was calibrated against,
-// given write_textured_material's applied WIDTH is unconditionally 1.0 (a clearly deliberate
-// value) with no equivalent garbage pattern. No longer used as this project's own default (see
-// write_textured_material, which now defaults to 1.0 instead) - kept only as a documented
-// historical artifact of what real SketchUp can apparently write here.
-[[maybe_unused]] constexpr std::uint8_t kTextureHSentinel[8] = {240, 255, 255, 255,
-                                                                255, 255, 255, 15};
+constexpr std::uint8_t kAttrTypeArray = 0x0B;
+constexpr std::uint8_t kAttrTypeLength = 0x0C;
+constexpr std::uint8_t kAttrTypePoint3d = 0x11;
+constexpr std::uint8_t kAttrTypeVector3d = 0x12;
 
 // The definition record's 22-byte "base block" (immediately after its own preamble, before the
 // embedded layer list) - all zero except offsets 3-4 (the same 1,1 padding convention drawbase
 // uses).
 constexpr std::uint8_t kDefinitionBaseBlock[22] = {0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0,
                                                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-
-// The 176 bytes (everything after CCamera's 2-byte class-ref tag) real SketchUp writes for a
-// definition's default thumbnail camera - copied verbatim, not decoded.
-constexpr std::uint8_t kCameraTemplate[176] = {
-    0,  0, 0,   0,  0, 0, 0, 0, 0, 0,   0,   0,   0,  0, 0, 0, 0, 0,  0,  0, 0, 0, 240, 63, 0, 0,
-    0,  0, 0,   0,  0, 0, 0, 0, 0, 0,   0,   0,   0,  0, 0, 0, 0, 0,  0,  0, 0, 0, 0,   64, 0, 0,
-    0,  0, 0,   0,  0, 0, 0, 0, 0, 0,   0,   240, 63, 0, 0, 0, 0, 0,  0,  0, 0, 0, 0,   0,  0, 0,
-    0,  0, 0,   0,  0, 0, 0, 0, 0, 0,   0,   1,   0,  0, 0, 0, 0, 62, 64, 0, 0, 0, 0,   0,  0, 240,
-    63, 0, 0,   0,  0, 0, 0, 0, 0, 0,   0,   0,   0,  0, 0, 0, 0, 0,  0,  0, 0, 0, 0,   0,  0, 0,
-    0,  0, 0,   0,  0, 0, 0, 1, 0, 255, 254, 255, 0,  0, 0, 0, 0, 0,  0,  0, 0, 0, 0,   0,  0, 0,
-    0,  0, 240, 63, 0, 0, 0, 0, 0, 0,   0,   0,   0,  0, 0, 0, 0, 0,  0,  0,
-};
-
-struct TailPatch {
-  std::size_t pos;
-  const std::uint8_t* data;
-  std::size_t size;
-};
 
 // A face with no explicit texture positioning stores no CFaceTextureCoords at all, so this
 // identity is only ever used to fill the *other* side's slot when just one of front/back is
@@ -156,11 +106,19 @@ void append_u16(ByteBuffer& buf, std::uint32_t v) {
   buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
 }
 
+void append_i16(ByteBuffer& buf, std::int16_t v) { append_u16(buf, static_cast<std::uint16_t>(v)); }
+
 void append_u32(ByteBuffer& buf, std::uint32_t v) {
   for (int i = 0; i < 4; ++i) buf.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF));
 }
 
 void append_i32(ByteBuffer& buf, std::int32_t v) { append_u32(buf, static_cast<std::uint32_t>(v)); }
+
+void append_f32(ByteBuffer& buf, float v) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  append_u32(buf, bits);
+}
 
 void append_f64(ByteBuffer& buf, double v) {
   std::uint64_t bits = 0;
@@ -173,29 +131,6 @@ void append_bytes(ByteBuffer& buf, const std::uint8_t* data, std::size_t n) {
 }
 
 void append_zeros(ByteBuffer& buf, std::size_t n) { buf.insert(buf.end(), n, 0); }
-
-// Parses a hex string into a ByteBuffer - used only for the handful of byte-exact templates
-// below, ported verbatim (same hex text) from create.py's own bytes.fromhex(...) constants.
-ByteBuffer from_hex(const std::string& hex) {
-  ByteBuffer out(hex.size() / 2);
-  for (std::size_t i = 0; i < out.size(); ++i) {
-    out[i] = static_cast<std::uint8_t>(std::stoul(hex.substr(i * 2, 2), nullptr, 16));
-  }
-  return out;
-}
-
-// Byte-exact templates harvested from a real SketchUp 2017 file (28 dimensions, capilla quiroz
-// corpus model); see docs/dimension-record-notes.md for the full layout. Ported verbatim from
-// create.py's own _DIM_FONT_PAYLOAD/_TEXT_DELIM.
-const ByteBuffer kDimFontPayload = from_hex(
-    "000000"                            // preamble: null attrs + pid mask 0
-    "fffeff065400610068006f006d006100"  // "Tahoma"
-    "0000"
-    "08000000"
-    "00"
-    "ecf57abd5eaf2340");  // height f64
-
-// Leader-text delimiter block: [u32 1][u8 flag=1][u8 0][u32 ARROW=3 closed][u8 1]
 
 std::uint16_t read_u16_le(const ByteBuffer& buf, std::size_t pos) {
   return static_cast<std::uint16_t>(buf[pos]) | static_cast<std::uint16_t>(buf[pos + 1] << 8);
@@ -249,6 +184,28 @@ void patch_style_items(ByteBuffer& tail, std::size_t pos, std::size_t item_count
 
 // Current rendering options are also stored outside the style manager, using the offsets recorded
 // while building the blank document's CRenderingOptions record.
+// The CShadowInfo fields scenes and the model share, ending with "Use sun for shading".
+ByteBuffer pack_shadow_fields(const ShadowInfo& s) {
+  ByteBuffer out;
+  append_u32(out, s.shadow_time);
+  out.push_back(s.daylight_savings);
+  for (const std::string& text : {s.city, s.country}) {
+    const ByteBuffer encoded = encode_utf16_ascii_or_utf8(text);
+    out.insert(out.end(), encoded.begin(), encoded.end());
+  }
+  constexpr double kRadians = 0.017453292519943295;
+  for (double v : {s.longitude, s.latitude, s.tz_offset, std::sin(s.north_angle * kRadians),
+                   std::cos(s.north_angle * kRadians), 0.0})
+    append_f64(out, v);
+  for (bool v :
+       {s.display_north, s.display_on_all_faces, s.display_on_ground_plane, s.edges_cast_shadows})
+    out.push_back(v);
+  append_u32(out, s.light);
+  append_u32(out, s.dark);
+  out.push_back(s.use_sun_for_all_shading);
+  return out;
+}
+
 void patch_rendering_options(ByteBuffer& prefix, const BlankDocument& doc,
                              const DocumentOptions& options) {
   for (const auto& field : doc.rendering_option_fields) {
@@ -310,6 +267,16 @@ std::u16string utf8_to_utf16(const std::string& s) {
   return out;
 }
 
+void check_shadow_info(const ShadowInfo& s) {
+  if (!std::isfinite(s.latitude) || std::abs(s.latitude) > 90.0 || !std::isfinite(s.longitude) ||
+      std::abs(s.longitude) > 180.0 || !std::isfinite(s.tz_offset) ||
+      std::abs(s.tz_offset) > 24.0 || !std::isfinite(s.north_angle) || s.light > 100 ||
+      s.dark > 100)
+    throw SkpWriteError("shadow settings are out of range");
+  utf8_to_utf16(s.city);  // throws when it isn't UTF-8
+  utf8_to_utf16(s.country);
+}
+
 std::array<std::uint8_t, 16> random_uuid_bytes() {
   static thread_local std::mt19937_64 rng{std::random_device{}()};
   std::uniform_int_distribution<int> dist(0, 255);
@@ -361,6 +328,13 @@ std::array<std::uint8_t, 16> archive_uuid(const std::string& value) {
 // Returns the number of bytes the field grew by (0 or 4).
 std::size_t shift_ref(ByteBuffer& buf, std::size_t pos, int shift) {
   std::uint16_t u16 = read_u16_le(buf, pos);
+  if (u16 == 0x7FFF) {
+    std::uint32_t raw32 = blank_read_u32_le(buf, pos + 2);
+    std::uint32_t tag_bit32 = raw32 & 0x80000000u;
+    int new_slot32 = static_cast<int>(raw32 & 0x7FFFFFFFu) + shift;
+    write_u32_at(buf, pos + 2, tag_bit32 | static_cast<std::uint32_t>(new_slot32));
+    return 0;
+  }
   std::uint16_t tag_bit = u16 & 0x8000;
   int slot = u16 & 0x7FFF;
   int new_slot = slot + shift;
@@ -390,8 +364,14 @@ int detect_image_subtype(const ByteBuffer& image_bytes) {
       image_bytes[2] == 0xFF) {
     return 1;
   }
+  if (image_bytes.size() >= 4 && ((image_bytes[0] == 0x49 && image_bytes[1] == 0x49 &&
+                                   image_bytes[2] == 0x2A && image_bytes[3] == 0x00) ||
+                                  (image_bytes[0] == 0x4D && image_bytes[1] == 0x4D &&
+                                   image_bytes[2] == 0x00 && image_bytes[3] == 0x2A))) {
+    return 3;
+  }
   throw SkpWriteError(
-      "unrecognized image format - only PNG and JPEG textures are supported for now "
+      "unrecognized image format - only PNG, JPEG, and TIFF textures are supported "
       "(detected from the file's own magic bytes, not its extension)");
 }
 
@@ -458,6 +438,65 @@ std::optional<Matrix3x3> resolve_matrix3x3(std::optional<Matrix3x3> matrix3x3,
   }
   if (rotation) return rotation_matrix3x3(rotation->first, rotation->second);
   return matrix3x3;
+}
+
+std::optional<Matrix3x3> resolve_placement(Point3 translation, std::optional<Matrix3x3> matrix3x3,
+                                           std::optional<Rotation> rotation) {
+  if (rotation) {
+    for (double v : rotation->first) {
+      if (!std::isfinite(v)) {
+        throw SkpWriteError("rotation axis and angle must contain only finite numbers");
+      }
+    }
+    if (!std::isfinite(rotation->second)) {
+      throw SkpWriteError("rotation axis and angle must contain only finite numbers");
+    }
+  }
+  auto resolved = resolve_matrix3x3(matrix3x3, rotation);
+  if (resolved) {
+    for (double v : *resolved) {
+      if (!std::isfinite(v)) {
+        throw SkpWriteError("matrix3x3 must contain only finite numbers");
+      }
+    }
+  }
+  for (double v : translation) {
+    if (!std::isfinite(v)) {
+      throw SkpWriteError("translation must contain only finite numbers");
+    }
+  }
+  return resolved;
+}
+
+void check_finite_points(const std::vector<Point3>& points, const char* label) {
+  for (const auto& p : points) {
+    for (double v : p) {
+      if (!std::isfinite(v)) {
+        throw SkpWriteError(std::string(label) + " point coordinate must be finite");
+      }
+    }
+  }
+}
+
+void check_finite_curve(Point3 center, Point3 normal, double radius,
+                        std::optional<double> start_angle = std::nullopt,
+                        std::optional<double> end_angle = std::nullopt) {
+  for (double v : center) {
+    if (!std::isfinite(v)) {
+      throw SkpWriteError("a curve centre must contain only finite numbers");
+    }
+  }
+  for (double v : normal) {
+    if (!std::isfinite(v)) {
+      throw SkpWriteError("a curve normal must contain only finite numbers");
+    }
+  }
+  if (!std::isfinite(radius)) {
+    throw SkpWriteError("a curve radius must be finite");
+  }
+  if ((start_angle && !std::isfinite(*start_angle)) || (end_angle && !std::isfinite(*end_angle))) {
+    throw SkpWriteError("arc angles must contain only finite numbers");
+  }
 }
 
 // Face-plane UV basis (xr, yr) from a unit face normal - the same recipe Python's
@@ -647,6 +686,22 @@ PlaneResult plane_from_polygon(const std::vector<Point3>& points) {
   return pr;
 }
 
+// `hole` in the order SketchUp saves it: reversed when its Newell normal points the same way as
+// `normal`, the outer boundary's.
+std::vector<Point3> wound_opposite(std::vector<Point3> hole, const Point3& normal) {
+  const std::size_t n = hole.size();
+  double hx = 0, hy = 0, hz = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const Point3& p0 = hole[i];
+    const Point3& p1 = hole[(i + 1) % n];
+    hx += (p0[1] - p1[1]) * (p0[2] + p1[2]);
+    hy += (p0[2] - p1[2]) * (p0[0] + p1[0]);
+    hz += (p0[0] - p1[0]) * (p0[1] + p1[1]);
+  }
+  if (hx * normal[0] + hy * normal[1] + hz * normal[2] > 0) std::reverse(hole.begin(), hole.end());
+  return hole;
+}
+
 // Same fit/tolerance as plane_from_polygon, but returns a bool for "not coplanar" instead of
 // raising - used by add_face's auto_triangulate to decide whether fan-triangulation is needed.
 // Still raises for a collinear/degenerate input.
@@ -659,8 +714,12 @@ bool is_coplanar(const std::vector<Point3>& points) {
   return true;
 }
 
+}  // namespace
+
 // ---------------------------------------------------------------------------------------------
 // ArchiveWriter - write-side mirror of legacy._Archive's slot/class-ref bookkeeping.
+// Kept in `openskp::detail` (not the anonymous namespace) so external-linkage `::Impl` structs
+// holding `ArchiveWriter` members do not trigger GCC `-Wsubobject-linkage` in unity builds.
 // ---------------------------------------------------------------------------------------------
 
 // Curve parameters shared by every edge a circle/arc's chain declares - see
@@ -676,40 +735,122 @@ struct ArcCurveParams {
   Point3 yaxis;
 };
 
-using AttributeDictList = std::vector<std::pair<std::string, AttributeDict>>;
 using EdgeRegistry = std::map<std::pair<int, int>, std::pair<int, int>>;
 
-AttributeDictList named_dicts(const std::map<std::string, AttributeDict>& dictionaries) {
-  AttributeDictList dicts;
+namespace {
+
+void validate_attribute_value(const AttributeValue& v, int depth = 0) {
+  if (depth > 64) throw SkpWriteError("attribute array nesting exceeds maximum depth");
+  if (const auto* sv = std::get_if<std::string>(&v)) {
+    const auto enc = utf8_to_utf16(*sv);
+    if (enc.size() >= 0xFFFFFFFFu) throw SkpWriteError("string too long to encode");
+  } else if (const auto* dv = std::get_if<double>(&v)) {
+    if (!std::isfinite(*dv)) throw SkpWriteError("attribute double must be finite");
+  } else if (const auto* fv = std::get_if<AttributeFloat>(&v)) {
+    if (!std::isfinite(fv->value)) throw SkpWriteError("attribute float must be finite");
+  } else if (const auto* lv = std::get_if<AttributeLength>(&v)) {
+    if (!std::isfinite(lv->value)) throw SkpWriteError("attribute Length must be finite");
+  } else if (const auto* pt = std::get_if<AttributePoint3d>(&v)) {
+    for (double c : pt->coords)
+      if (!std::isfinite(c)) throw SkpWriteError("attribute Point3d must be finite");
+  } else if (const auto* vec = std::get_if<AttributeVector3d>(&v)) {
+    for (double c : vec->coords)
+      if (!std::isfinite(c)) throw SkpWriteError("attribute Vector3d must be finite");
+  } else if (const auto* arr = std::get_if<AttributeArray>(&v)) {
+    for (const auto& item : arr->items) validate_attribute_value(item, depth + 1);
+  }
+}
+
+void validate_ordered_attribute_dicts(const OrderedAttributeDictList& dicts) {
+  for (const auto& d : dicts) {
+    const auto nenc = utf8_to_utf16(d.name);
+    if (nenc.size() >= 0xFFFFFFFFu) throw SkpWriteError("string too long to encode");
+    for (const auto& [k, val] : d.entries) {
+      if (k.empty()) throw SkpWriteError("attribute key must not be empty");
+      const auto kenc = utf8_to_utf16(k);
+      if (kenc.size() >= 0xFFFFFFFFu) throw SkpWriteError("string too long to encode");
+      validate_attribute_value(val);
+    }
+  }
+}
+
+OrderedAttributeDict to_ordered_dict(const std::string& name, const AttributeDict& entries) {
+  OrderedAttributeDict out{name, {}};
+  out.entries.reserve(entries.size());
+  for (const auto& kv : entries) out.entries.emplace_back(kv.first, kv.second);
+  return out;
+}
+
+OrderedAttributeDictList to_ordered_dicts(const AttributeDictList& attribute_dicts) {
+  OrderedAttributeDictList out;
+  out.reserve(attribute_dicts.size());
+  for (const auto& [dname, dentries] : attribute_dicts) {
+    out.push_back(to_ordered_dict(dname, dentries));
+  }
+  return out;
+}
+
+OrderedAttributeDictList named_dicts(const std::map<std::string, AttributeDict>& dictionaries) {
+  OrderedAttributeDictList dicts;
   dicts.reserve(dictionaries.size());
-  for (const auto& kv : dictionaries) dicts.emplace_back(kv.first, kv.second);
+  for (const auto& kv : dictionaries) dicts.push_back(to_ordered_dict(kv.first, kv.second));
+  validate_ordered_attribute_dicts(dicts);
   return dicts;
 }
 
-AttributeDictList resolve_attribute_dicts(const AttributeDict& attributes, const std::string& name,
-                                          const AttributeDictList& attribute_dicts) {
+OrderedAttributeDictList resolve_attribute_dicts(
+    const AttributeDict& attributes, const std::string& name,
+    const AttributeDictList& attribute_dicts,
+    const OrderedAttributeDictList& ordered_attribute_dicts = {}) {
+  if (!ordered_attribute_dicts.empty()) {
+    if (!attributes.empty() || !attribute_dicts.empty()) {
+      throw SkpWriteError(
+          "pass either attributes/attribute_dict_name, attribute_dicts, or "
+          "ordered_attribute_dicts");
+    }
+    validate_ordered_attribute_dicts(ordered_attribute_dicts);
+    return ordered_attribute_dicts;
+  }
   if (!attributes.empty() && !attribute_dicts.empty()) {
     throw SkpWriteError("pass either attributes/attribute_dict_name or attribute_dicts, not both");
   }
-  if (!attributes.empty()) return {{name, attributes}};
-  return attribute_dicts;
+  OrderedAttributeDictList out = !attributes.empty()
+                                     ? OrderedAttributeDictList{to_ordered_dict(name, attributes)}
+                                     : to_ordered_dicts(attribute_dicts);
+  validate_ordered_attribute_dicts(out);
+  return out;
 }
 
-AttributeDictList named_dicts(const std::map<std::string, AttributeDict>& dictionaries,
-                              const AttributeDict& attributes, const std::string& name,
-                              const AttributeDictList& attribute_dicts = {}) {
+OrderedAttributeDictList named_dicts(const std::map<std::string, AttributeDict>& dictionaries,
+                                     const AttributeDict& attributes, const std::string& name,
+                                     const AttributeDictList& attribute_dicts = {},
+                                     const OrderedAttributeDictList& ordered_attribute_dicts = {}) {
+  if (!ordered_attribute_dicts.empty()) {
+    if (!attributes.empty() || !dictionaries.empty() || !attribute_dicts.empty()) {
+      throw SkpWriteError(
+          "pass either attributes/attribute_dict_name, attribute_dicts, or "
+          "ordered_attribute_dicts");
+    }
+    validate_ordered_attribute_dicts(ordered_attribute_dicts);
+    return ordered_attribute_dicts;
+  }
   if (!attribute_dicts.empty()) {
     if (!attributes.empty() || !dictionaries.empty()) {
       throw SkpWriteError(
           "pass either attributes/attribute_dict_name or attribute_dicts, not both");
     }
-    return attribute_dicts;
+    OrderedAttributeDictList out = to_ordered_dicts(attribute_dicts);
+    validate_ordered_attribute_dicts(out);
+    return out;
   }
   if (!dictionaries.empty()) return named_dicts(dictionaries);
-  AttributeDictList dicts;
-  if (!attributes.empty()) dicts.emplace_back(name, attributes);
+  OrderedAttributeDictList dicts;
+  if (!attributes.empty()) dicts.push_back(to_ordered_dict(name, attributes));
+  validate_ordered_attribute_dicts(dicts);
   return dicts;
 }
+
+}  // namespace
 
 struct EdgeChainResult {
   std::vector<int> edge_slots;
@@ -737,6 +878,10 @@ class ArchiveWriter {
   int next_slot;
   std::map<std::string, int> class_slot;
   std::uint64_t next_pid;
+  int attr_container_slot;
+  int attribute_named_slot;
+  int ccamera_slot;
+  const ByteBuffer* dim_font_payload;
   std::shared_ptr<PersistentIds> identities = std::make_shared<PersistentIds>();
   std::string current_class;
   ByteBuffer buf;
@@ -744,8 +889,18 @@ class ArchiveWriter {
   std::optional<int> dim_font_slot;
 
   explicit ArchiveWriter(int next_slot_, std::map<std::string, int> class_slot_ = {},
-                         std::uint64_t next_pid_ = 1)
-      : next_slot(next_slot_), class_slot(std::move(class_slot_)), next_pid(next_pid_) {}
+                         std::uint64_t next_pid_ = 1, int attr_container_slot_ = 0,
+                         int attribute_named_slot_ = 0, int ccamera_slot_ = 0,
+                         const ByteBuffer* dim_font_payload_ = nullptr)
+      : next_slot(next_slot_),
+        class_slot(std::move(class_slot_)),
+        next_pid(next_pid_),
+        attr_container_slot(attr_container_slot_ ? attr_container_slot_
+                                                 : blank_doc().attr_container_slot),
+        attribute_named_slot(attribute_named_slot_ ? attribute_named_slot_
+                                                   : blank_doc().attribute_named_slot),
+        ccamera_slot(ccamera_slot_ ? ccamera_slot_ : blank_doc().ccamera_slot),
+        dim_font_payload(dim_font_payload_) {}
 
   int alloc() { return next_slot++; }
 
@@ -824,7 +979,7 @@ class ArchiveWriter {
     if (real_attrs) {
       // Ground truth: CComponentDefinition and CComponentInstance both reference a real (but
       // childless) CAttributeContainer here instead of the null pointer every other entity uses.
-      append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().attr_container_slot));
+      append_u16(buf, 0x8000u | static_cast<std::uint32_t>(attr_container_slot));
       alloc();  // a class-ref always allocates a new object slot, even a bookkeeping-only one
       append_bytes(buf, reinterpret_cast<const std::uint8_t*>("\0\0\0"), 3);
       append_u16(buf, 0);  // empty children-list terminator
@@ -838,21 +993,22 @@ class ArchiveWriter {
 
   void write_face_texture_coords(std::optional<Matrix3x3> front_matrix,
                                  std::optional<Matrix3x3> back_matrix);
-  void write_attribute_dict(const std::string& dict_name, const AttributeDict& entries);
+  void write_attribute_value(const AttributeValue& value);
+  void write_attribute_dict(const std::string& dict_name,
+                            const std::vector<OrderedAttributeEntry>& entries);
 
   // Like preamble(real_attrs=true), but the attribute container's children list holds real
   // content instead of closing immediately: an optional CFaceTextureCoords followed by zero or
   // more named CAttributeNamed dictionaries.
   void preamble_with_real_attrs(std::optional<Matrix3x3> front_matrix,
                                 std::optional<Matrix3x3> back_matrix,
-                                const AttributeDictList& attribute_dicts,
+                                const OrderedAttributeDictList& attribute_dicts,
                                 std::optional<std::uint64_t> pid = std::nullopt) {
     const auto entity_class = current_class;
-    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().attr_container_slot));
+    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(attr_container_slot));
     alloc();
     append_bytes(buf, reinterpret_cast<const std::uint8_t*>("\0\0\0"), 3);
-    for (const auto& [dict_name, entries] : attribute_dicts)
-      write_attribute_dict(dict_name, entries);
+    for (const auto& dict : attribute_dicts) write_attribute_dict(dict.name, dict.entries);
     if (front_matrix || back_matrix) write_face_texture_coords(front_matrix, back_matrix);
     write_null();  // children-list terminator
     std::uint64_t p = entity_pid(entity_class, pid);
@@ -893,7 +1049,7 @@ class ArchiveWriter {
   // 0-angle reference direction (a unit vector times radius); start_angle/end_angle are offsets
   // from it. The last three doubles preserve the affine y-axis vector independently.
   int write_arc_curve(Point3 center, Point3 normal, Point3 xaxis, double start_angle,
-                      double end_angle, double radius, int num_segments, Point3 yaxis) {
+                      double end_angle, double /*radius*/, int num_segments, Point3 yaxis) {
     if (num_segments < 0 || num_segments > 0xFF) {
       throw SkpWriteError("num_segments must be between 0 and 255, got " +
                           std::to_string(num_segments));
@@ -953,7 +1109,12 @@ class ArchiveWriter {
   void write_dim_font_ref() {
     if (!dim_font_slot) {
       dim_font_slot = new_of_known_class("CSkFont", kSkFontSchema);
-      buf.insert(buf.end(), kDimFontPayload.begin(), kDimFontPayload.end());
+      if (dim_font_payload) {
+        buf.insert(buf.end(), dim_font_payload->begin(), dim_font_payload->end());
+      } else {
+        const ByteBuffer fallback = pack_skfont_body();
+        buf.insert(buf.end(), fallback.begin(), fallback.end());
+      }
     } else {
       backref(*dim_font_slot);
     }
@@ -966,24 +1127,42 @@ class ArchiveWriter {
   // (generated via SketchUpAPI and harvested - see docs/dimension-record-notes.md): connection
   // type 1 with the point stored inline in each connection block and null object refs. Free
   // dimensions render in any orientation; anchored (type 2) dimensions are a future refinement.
+  //
+  // `measure_axis` (with an offset vector) is the direction the dimension measures along, as
+  // SketchUp's X/Y/Z dimensions do: it becomes the frame X axis, which the plane-X constraint
+  // makes the measured direction, so the line runs that way and shows the span's component.
   static std::tuple<Point3, Point3, double> prepare_dimension(
-      Point3 p1, Point3 p2, double offset, std::optional<Point3> offset_vector = std::nullopt) {
+      Point3 p1, Point3 p2, double offset, std::optional<Point3> offset_vector = std::nullopt,
+      std::optional<Point3> measure_axis = std::nullopt) {
     for (int i = 0; i < 3; ++i) {
       if (!std::isfinite(p1[i]) || !std::isfinite(p2[i]))
         throw SkpWriteError("add_dimension coordinates must be finite");
     }
     if (p1 == p2) throw SkpWriteError("add_dimension endpoints coincide");
+    if (measure_axis && !offset_vector)
+      throw SkpWriteError("add_dimension measure axis needs an offset vector");
     Point3 normal{0, 0, 1}, xaxis{1, 0, 0};
     if (offset_vector) {
+      Point3 span{};
       for (int i = 0; i < 3; ++i) {
         if (!std::isfinite((*offset_vector)[i]))
           throw SkpWriteError("add_dimension coordinates must be finite");
-        xaxis[i] = p2[i] - p1[i];
+        span[i] = p2[i] - p1[i];
+      }
+      xaxis = span;
+      if (measure_axis) {
+        for (double v : *measure_axis)
+          if (!std::isfinite(v)) throw SkpWriteError("add_dimension measure axis must be finite");
+        xaxis = *measure_axis;
       }
       const double length = std::hypot(xaxis[0], xaxis[1], xaxis[2]);
       if (!std::isfinite(length) || length == 0)
-        throw SkpWriteError("add_dimension segment length must be finite and nonzero");
+        throw SkpWriteError(measure_axis
+                                ? "add_dimension measure axis must be nonzero"
+                                : "add_dimension segment length must be finite and nonzero");
       for (double& v : xaxis) v /= length;
+      if (measure_axis && span[0] * xaxis[0] + span[1] * xaxis[1] + span[2] * xaxis[2] == 0)
+        throw SkpWriteError("add_dimension measured length along the axis is zero");
       // Only the component perpendicular to the measured segment places the line.
       normal = cross3(xaxis, *offset_vector);
       offset = std::hypot(normal[0], normal[1], normal[2]);
@@ -1004,12 +1183,13 @@ class ArchiveWriter {
   void write_dimension(Point3 p1, Point3 p2, double offset,
                        std::optional<Point3> offset_vector = std::nullopt,
                        const DimensionOptions& options = {}) {
-    auto [normal, xaxis, resolved_offset] = prepare_dimension(p1, p2, offset, offset_vector);
+    auto [normal, xaxis, resolved_offset] =
+        prepare_dimension(p1, p2, offset, offset_vector, options.measure_axis);
     offset = resolved_offset;
     new_of_known_class("CDimensionLinear", kDimensionLinearSchema);
     preamble();
     drawbase(0, options.layer.value_or(0), options.hidden);
-    write_str("");  // auto-computed measurement text
+    write_str(options.text);  // empty = auto-computed measurement text
     write_dim_font_ref();
     // connection 1: [u8 0][u32 0][u32 type=1][u32 4][point A], null ref
     append_zeros(buf, 5);
@@ -1050,10 +1230,8 @@ class ArchiveWriter {
                              const TextOptions& options) {
     const std::u16string encoded = utf8_to_utf16(text);
     if (encoded.size() >= 0xFFFFFFFFu) throw SkpWriteError("string too long to encode");
-    Point3 label{};
     for (int i = 0; i < 3; ++i) {
-      label[i] = point[i] + leader[i];
-      if (!std::isfinite(point[i]) || !std::isfinite(leader[i]) || !std::isfinite(label[i]))
+      if (!std::isfinite(point[i]) || !std::isfinite(leader[i]))
         throw SkpWriteError("add_text coordinates must be finite");
     }
     if (options.leader_type < 0 || options.leader_type > 2 || options.arrow_type < 0 ||
@@ -1063,7 +1241,7 @@ class ArchiveWriter {
       for (double value : *options.screen_position)
         if (!std::isfinite(value) || value < 0 || value > 1)
           throw SkpWriteError("add_text screen position must be between zero and one");
-    return label;
+    return leader;
   }
 
   void write_text(const std::string& text, Point3 point, Point3 leader,
@@ -1175,14 +1353,14 @@ class ArchiveWriter {
   // name/short-label pair can follow on v18+ saves per the reader (legacy.cpp's
   // read_section_plane) - omitted here since this writer only ever produces v17-tagged files,
   // same scope as write_dimension/write_text/write_construction_line.
-  void write_section_plane(Point3 point, Point3 normal) {
+  void write_section_plane(Point3 point, Point3 normal, const SectionPlaneOptions& options = {}) {
     double nlen = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
     if (nlen == 0.0) throw SkpWriteError("add_section_plane: normal must be nonzero");
     double a = normal[0] / nlen, b = normal[1] / nlen, c = normal[2] / nlen;
     double d = -(a * point[0] + b * point[1] + c * point[2]);
     new_of_known_class("CSectionPlane", kSectionPlaneSchema);
     preamble();
-    drawbase();
+    drawbase(0, options.layer.value_or(0), options.hidden, false, false, options.locked);
     append_f64(buf, a);
     append_f64(buf, b);
     append_f64(buf, c);
@@ -1190,9 +1368,17 @@ class ArchiveWriter {
   }
 
   int write_material(const std::string& name, Color4 rgba,
-                     std::optional<double> opacity = std::nullopt) {
+                     std::optional<double> opacity = std::nullopt,
+                     const OrderedAttributeDictList& attribute_dicts = {}) {
+    if (opacity.has_value() && !std::isfinite(*opacity)) {
+      throw SkpWriteError("material opacity must be finite");
+    }
     int slot = new_of_known_class("CMaterial", kMaterialSchema);
-    preamble();
+    if (!attribute_dicts.empty()) {
+      preamble_with_real_attrs(std::nullopt, std::nullopt, attribute_dicts);
+    } else {
+      preamble();
+    }
     write_str(name);
     append_u16(buf, 0);  // texflag: solid color, no texture
     buf.insert(buf.end(), rgba.begin(), rgba.end());
@@ -1204,6 +1390,31 @@ class ArchiveWriter {
     return slot;
   }
 
+  static Color4 average_texture_rgba(const ByteBuffer& image_bytes, int subtype) {
+    if (subtype != 1 && subtype != 4) return {255, 255, 255, 255};
+    const auto decoded = decode_texture_rgba(image_bytes);
+    if (!decoded || decoded->width <= 0 || decoded->height <= 0 || !decoded->pixels) {
+      return {255, 255, 255, 255};
+    }
+    const std::uint64_t count =
+        static_cast<std::uint64_t>(decoded->width) * static_cast<std::uint64_t>(decoded->height);
+    const unsigned char* px = decoded->pixels.get();
+    std::uint64_t sr = 0, sg = 0, sb = 0, sa = 0;
+    const std::size_t total_bytes = static_cast<std::size_t>(count) * 4u;
+    for (std::size_t i = 0; i < total_bytes; i += 4u) {
+      sr += px[i];
+      sg += px[i + 1u];
+      sb += px[i + 2u];
+      sa += px[i + 3u];
+    }
+    return {
+        static_cast<std::uint8_t>(sr / count),
+        static_cast<std::uint8_t>(sg / count),
+        static_cast<std::uint8_t>(sb / count),
+        static_cast<std::uint8_t>(sa / count),
+    };
+  }
+
   // `subtype` is CDib's image format tag (4 for PNG, 1 for JPEG - see detect_image_subtype).
   //
   // Tile width/height default to 1 inch. Pass the material's actual tile size for
@@ -1211,8 +1422,18 @@ class ArchiveWriter {
   int write_textured_material(const std::string& name, const ByteBuffer& image_bytes,
                               const std::string& texture_path, int subtype,
                               const TextureMaterialOptions& options = {}) {
+    if (!std::isfinite(options.transparency)) {
+      throw SkpWriteError("texture opacity must be finite");
+    }
+    OrderedAttributeDictList dicts =
+        resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                options.attribute_dicts, options.ordered_attribute_dicts);
     int slot = new_of_known_class("CMaterial", kMaterialSchema);
-    preamble();
+    if (!dicts.empty()) {
+      preamble_with_real_attrs(std::nullopt, std::nullopt, dicts);
+    } else {
+      preamble();
+    }
     write_str(name);
     append_u16(buf, 1);  // texflag: textured
     buf.insert(buf.end(), 2, 0);
@@ -1228,9 +1449,13 @@ class ArchiveWriter {
     append_f64(buf, options.width > 0.0 ? options.width : 1.0);
     append_f64(buf, options.height.value_or(1.0));
     write_str(texture_path);
-    // The first color is the image average; the second is the material's paint/tint color.
-    const std::uint8_t avg[9] = {options.color[0], options.color[1], options.color[2], 255, 0,
-                                 options.color[0], options.color[1], options.color[2], 255};
+    // The first color is the image average RGBA; the second is the material's paint/tint RGB
+    // with alpha 255 (equal to the image average RGB unless colorized).
+    const Color4 img_avg = average_texture_rgba(image_bytes, subtype);
+    const Color3 paint_rgb =
+        options.colorized ? options.color : Color3{img_avg[0], img_avg[1], img_avg[2]};
+    const std::uint8_t avg[9] = {img_avg[0],   img_avg[1],   img_avg[2],   img_avg[3], 0,
+                                 paint_rgb[0], paint_rgb[1], paint_rgb[2], 255};
     append_bytes(buf, avg, sizeof(avg));
     write_str("");  // second name field - empty in ground truth
     // Native CMaterial stores material type (1=textured, 2=colorized texture), then
@@ -1247,7 +1472,7 @@ class ArchiveWriter {
   // visible name, so each layer consumes 2 pids, not 1. `with_pids=false` (used only for the
   // layer a component definition embeds internally) omits both.
   int write_layer(const std::string& name, bool with_pids = true, bool hidden = false,
-                  std::optional<Color4> rgba = std::nullopt, AttributeDictList dicts = {}) {
+                  std::optional<Color4> rgba = std::nullopt, OrderedAttributeDictList dicts = {}) {
     int slot = new_of_known_class("CLayer", kLayerSchema);
     const auto pid =
         with_pids ? std::optional<std::uint64_t>(std::nullopt) : std::optional<std::uint64_t>(0);
@@ -1280,34 +1505,19 @@ class ArchiveWriter {
   void write_thumbnail(const std::optional<ThumbnailCamera>& camera) {
     new_of_known_class("CThumbnail", kThumbnailSchema);
     preamble(0);  // structural container: ground truth carries no pid
-    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().ccamera_slot));
+    append_u16(buf, 0x8000u | static_cast<std::uint32_t>(ccamera_slot));
     alloc();
-    if (!camera) {
-      append_bytes(buf, kCameraTemplate, sizeof(kCameraTemplate));
-    } else {
-      std::uint8_t payload[sizeof(kCameraTemplate)];
-      std::memcpy(payload, kCameraTemplate, sizeof(payload));
-      auto put = [&](std::size_t off, double v) {
-        std::uint64_t bits = 0;
-        std::memcpy(&bits, &v, sizeof(bits));
-        for (int i = 0; i < 8; ++i)
-          payload[off + static_cast<std::size_t>(i)] =
-              static_cast<std::uint8_t>((bits >> (8 * i)) & 0xFF);
-      };
-      put(0, (*camera).eye[0]);
-      put(8, (*camera).eye[1]);
-      put(16, (*camera).eye[2]);
-      put(24, (*camera).target[0]);
-      put(32, (*camera).target[1]);
-      put(40, (*camera).target[2]);
-      put(48, (*camera).up[0]);
-      put(56, (*camera).up[1]);
-      put(64, (*camera).up[2]);
-      put(89, (*camera).fov_y_deg);
-      payload[88] = (*camera).perspective ? 1 : 0;
-      put(97, (*camera).ortho_height);
-      append_bytes(buf, payload, sizeof(payload));
-    }
+    CameraBodyParams params;
+    params.eye = camera ? camera->eye : Point3{0.0, 0.0, 1.0};
+    params.target = camera ? camera->target : Point3{0.0, 0.0, 0.0};
+    params.up = camera ? camera->up : Point3{0.0, 1.0, 0.0};
+    params.clip_near = 0.0;
+    params.clip_far = 0.0;
+    params.perspective = camera ? camera->perspective : true;
+    params.fov = camera ? camera->fov_y_deg : 35.0;
+    params.ortho_height = camera ? camera->ortho_height : 1.0;
+    const ByteBuffer body = pack_camera_body(params);
+    buf.insert(buf.end(), body.begin(), body.end());
     write_null();  // no thumbnail image
   }
 
@@ -1315,8 +1525,8 @@ class ArchiveWriter {
   // list. Returns (definition_slot, count_patch_pos): the caller writes the definition's
   // geometry, then patches a u32 entity count at count_patch_pos and calls
   // write_definition_tail to close it out.
-  std::pair<int, std::size_t> write_definition_header(const AttributeDictList& attribute_dicts,
-                                                      bool hidden) {
+  std::pair<int, std::size_t> write_definition_header(
+      const OrderedAttributeDictList& attribute_dicts, bool hidden) {
     int slot = new_of_known_class("CComponentDefinition", kDefinitionSchema);
     if (!attribute_dicts.empty()) {
       preamble_with_real_attrs(std::nullopt, std::nullopt, attribute_dicts);
@@ -1382,7 +1592,7 @@ class ArchiveWriter {
   void write_instance_like(const std::string& class_name, int schema, bool real_attrs,
                            int definition_slot, const std::string& name, Point3 translation,
                            std::optional<Matrix3x3> matrix3x3, int mat, int layer,
-                           const AttributeDictList& attribute_dicts, bool hidden,
+                           const OrderedAttributeDictList& attribute_dicts, bool hidden,
                            bool locked = false, bool casts_shadows = true,
                            bool receives_shadows = true) {
     new_of_known_class(class_name, schema);
@@ -1406,8 +1616,8 @@ class ArchiveWriter {
   // (always 1).
   int write_instance(int definition_slot, const std::string& name, Point3 translation,
                      std::optional<Matrix3x3> matrix3x3, int instance_material, int instance_layer,
-                     const AttributeDictList& attribute_dicts, bool hidden, bool locked = false,
-                     bool casts_shadows = true, bool receives_shadows = true) {
+                     const OrderedAttributeDictList& attribute_dicts, bool hidden,
+                     bool locked = false, bool casts_shadows = true, bool receives_shadows = true) {
     // ground truth: instances also carry a real (empty) attr container, unlike CGroup
     write_instance_like("CComponentInstance", kInstanceSchema, true, definition_slot, name,
                         translation, matrix3x3, instance_material, instance_layer, attribute_dicts,
@@ -1424,7 +1634,7 @@ class ArchiveWriter {
   // group still correctly gets a null pointer either way (openskp#261).
   int write_group(int definition_slot, const std::string& name, Point3 translation,
                   std::optional<Matrix3x3> matrix3x3, int group_material, int group_layer,
-                  const AttributeDictList& attribute_dicts, bool hidden, bool locked = false,
+                  const OrderedAttributeDictList& attribute_dicts, bool hidden, bool locked = false,
                   bool casts_shadows = true, bool receives_shadows = true) {
     write_instance_like("CGroup", kGroupSchema, !attribute_dicts.empty(), definition_slot, name,
                         translation, matrix3x3, group_material, group_layer, attribute_dicts,
@@ -1460,7 +1670,8 @@ class ArchiveWriter {
                                    bool smooth_edges, std::optional<ArcCurveParams> curve_params,
                                    std::optional<int> polyline_num_edges, bool locked = false,
                                    bool casts_shadows = true, bool receives_shadows = true,
-                                   const AttributeDictList& attribute_dicts = {}) {
+                                   const OrderedAttributeDictList& attribute_dicts = {},
+                                   int layer = 0) {
     auto points = input_points;
     int n = static_cast<int>(points.size());
     int pair_count = closed ? n : n - 1;
@@ -1473,11 +1684,10 @@ class ArchiveWriter {
     };
 
     std::vector<std::optional<SegCurveSpec>> curve_for_seg(static_cast<std::size_t>(pair_count));
-    if (curve_params || polyline_num_edges) {
+    if ((curve_params || polyline_num_edges) && pair_count >= 2) {
       std::map<Point3, int> temp_slots;
       int next_temp = -1;
-      std::set<std::pair<int, int>> sim_edges;
-      for (const auto& kv : edge_registry) sim_edges.insert(kv.first);
+      std::set<std::pair<int, int>> added_edges;
       std::vector<bool> seg_is_new(static_cast<std::size_t>(pair_count), false);
       for (int i = 0; i < pair_count; ++i) {
         const auto& p1 = points[static_cast<std::size_t>(i)];
@@ -1494,7 +1704,8 @@ class ArchiveWriter {
         };
         int s1 = resolve_sim(p1);
         int s2 = resolve_sim(p2);
-        if (sim_edges.insert(std::minmax(s1, s2)).second) {
+        const auto ek = std::minmax(s1, s2);
+        if (edge_registry.find(ek) == edge_registry.end() && added_edges.insert(ek).second) {
           seg_is_new[static_cast<std::size_t>(i)] = true;
         }
       }
@@ -1583,7 +1794,7 @@ class ArchiveWriter {
       } else {
         preamble();
       }
-      drawbase(0, 0, hidden_edges, soft_edges, smooth_edges, locked, casts_shadows,
+      drawbase(0, layer, hidden_edges, soft_edges, smooth_edges, locked, casts_shadows,
                receives_shadows);
       for (const Point3* pt : {&p1, &p2}) {
         auto vit = vertex_slots.find(*pt);
@@ -1636,7 +1847,8 @@ class ArchiveWriter {
   int write_polyline(const std::vector<Point3>& points, std::map<Point3, int>& vertex_slots,
                      EdgeRegistry& edge_registry, bool closed, bool hidden_edges, bool soft_edges,
                      bool smooth_edges, bool locked = false, bool casts_shadows = true,
-                     bool receives_shadows = true, const AttributeDictList& attribute_dicts = {}) {
+                     bool receives_shadows = true,
+                     const OrderedAttributeDictList& attribute_dicts = {}, int layer = 0) {
     int n = static_cast<int>(points.size());
     int pair_count = closed ? n : n - 1;
     // A 2-point open polyline is a lone CEdge. Passing pair_count as CCurve length
@@ -1645,7 +1857,7 @@ class ArchiveWriter {
     if (closed || pair_count > 1) curve_edges = pair_count;
     auto res = write_edge_chain(points, vertex_slots, edge_registry, closed, hidden_edges,
                                 soft_edges, smooth_edges, std::nullopt, curve_edges, locked,
-                                casts_shadows, receives_shadows, attribute_dicts);
+                                casts_shadows, receives_shadows, attribute_dicts, layer);
     return res.new_entities;
   }
 
@@ -1675,7 +1887,7 @@ class ArchiveWriter {
                  bool hidden, bool soft_edges, bool smooth_edges, bool hidden_edges,
                  const std::optional<UvCorrespondence>& front_uv,
                  const std::optional<UvCorrespondence>& back_uv,
-                 const AttributeDictList& attribute_dicts,
+                 const OrderedAttributeDictList& attribute_dicts,
                  std::optional<ArcCurveParams> curve_params = std::nullopt,
                  const std::vector<std::vector<Point3>>& holes = {}, bool locked = false,
                  bool casts_shadows = true, bool receives_shadows = true) {
@@ -1704,7 +1916,8 @@ class ArchiveWriter {
                                   casts_shadows, receives_shadows);
     int new_entities = chain.new_entities;
     std::vector<std::pair<std::vector<int>, std::vector<int>>> hole_loops;
-    for (const auto& hole : holes) {
+    for (const auto& passed : holes) {
+      const auto hole = wound_opposite(passed, {plane.nx, plane.ny, plane.nz});
       auto h_chain = write_edge_chain(hole, vertex_slots, edge_registry, true, hidden_edges,
                                       soft_edges, smooth_edges, std::nullopt, std::nullopt, locked,
                                       casts_shadows, receives_shadows);
@@ -1781,40 +1994,71 @@ void ArchiveWriter::write_face_texture_coords(std::optional<Matrix3x3> front_mat
   append_u32(buf, back_matrix ? 1 : 0);   // bflags bit 0: back painted/positioned
 }
 
+void ArchiveWriter::write_attribute_value(const AttributeValue& value) {
+  if (std::holds_alternative<AttributeNull>(value)) {
+    buf.push_back(kAttrTypeNull);
+  } else if (const auto* bv = std::get_if<AttributeByte>(&value)) {
+    buf.push_back(kAttrTypeByte);
+    buf.push_back(bv->value);
+  } else if (const auto* sv = std::get_if<AttributeShort>(&value)) {
+    buf.push_back(kAttrTypeShort);
+    append_i16(buf, sv->value);
+  } else if (const auto* i = std::get_if<std::int32_t>(&value)) {
+    buf.push_back(kAttrTypeInt32);
+    append_i32(buf, *i);
+  } else if (const auto* fv = std::get_if<AttributeFloat>(&value)) {
+    buf.push_back(kAttrTypeFloat);
+    append_f32(buf, fv->value);
+  } else if (const auto* dv = std::get_if<double>(&value)) {
+    buf.push_back(kAttrTypeDouble);
+    append_f64(buf, *dv);
+  } else if (const auto* b = std::get_if<AttributeBool>(&value)) {
+    buf.push_back(kAttrTypeBool);
+    buf.push_back(b->value ? 1 : 0);
+  } else if (const auto* cv = std::get_if<AttributeColor>(&value)) {
+    buf.push_back(kAttrTypeColor);
+    buf.insert(buf.end(), cv->rgba.begin(), cv->rgba.end());
+  } else if (const auto* tv = std::get_if<AttributeTimestamp>(&value)) {
+    buf.push_back(kAttrTypeTime);
+    append_u32(buf, tv->value);
+  } else if (const auto* s = std::get_if<std::string>(&value)) {
+    buf.push_back(kAttrTypeString);
+    write_str(*s);
+  } else if (const auto* arr = std::get_if<AttributeArray>(&value)) {
+    buf.push_back(kAttrTypeArray);
+    append_u32(buf, static_cast<std::uint32_t>(arr->items.size()));
+    for (const auto& item : arr->items) write_attribute_value(item);
+  } else if (const auto* l = std::get_if<AttributeLength>(&value)) {
+    buf.push_back(kAttrTypeLength);
+    append_f64(buf, l->value);
+  } else if (const auto* pt = std::get_if<AttributePoint3d>(&value)) {
+    buf.push_back(kAttrTypePoint3d);
+    for (double c : pt->coords) append_f64(buf, c);
+  } else if (const auto* vec = std::get_if<AttributeVector3d>(&value)) {
+    buf.push_back(kAttrTypeVector3d);
+    for (double c : vec->coords) append_f64(buf, c);
+  }
+}
+
 void ArchiveWriter::write_attribute_dict(const std::string& dict_name,
-                                         const AttributeDict& entries) {
+                                         const std::vector<OrderedAttributeEntry>& entries) {
   // Unlike every other class this project declares, CAttributeNamed is already pre-declared in
   // the scaffold's own prefix - always a short class-ref, never a fresh 0xFFFF declaration.
-  append_u16(buf, 0x8000u | static_cast<std::uint32_t>(blank_doc().attribute_named_slot));
+  append_u16(buf, 0x8000u | static_cast<std::uint32_t>(attribute_named_slot));
   alloc();
   append_bytes(buf, reinterpret_cast<const std::uint8_t*>("\0\0\0"),
                3);     // null attrs (2) + mask=0 (1), pid=0
   append_u32(buf, 0);  // ground truth: read and discarded by the reader too
   write_str(dict_name);
-  // Each AttributeValue alternative maps to one CAttributeNamed type the legacy reader keeps;
-  // std::int32_t is already range-bounded by its type, so no extra validation is needed here.
   for (const auto& [key, value] : entries) {
     write_str(key);
-    if (const auto* s = std::get_if<std::string>(&value)) {
-      buf.push_back(kAttrTypeString);
-      write_str(*s);
-    } else if (const auto* i = std::get_if<std::int32_t>(&value)) {
-      buf.push_back(kAttrTypeInt32);
-      append_i32(buf, *i);
-    } else if (const auto* b = std::get_if<AttributeBool>(&value)) {
-      buf.push_back(kAttrTypeBool);
-      buf.push_back(b->value ? 1 : 0);
-    } else if (const auto* l = std::get_if<AttributeLength>(&value)) {
-      buf.push_back(kAttrTypeLength);
-      append_f64(buf, l->value);
-    } else {
-      buf.push_back(kAttrTypeDouble);
-      append_f64(buf, std::get<double>(value));
-    }
+    write_attribute_value(value);
   }
   write_str("");  // empty-key terminator
   append_u32(buf, 0);
 }
+
+namespace {
 
 // ---------------------------------------------------------------------------------------------
 // Shared face-writing helper (SkpBuilder::add_face and ComponentDefinitionBuilder::add_face).
@@ -1826,9 +2070,10 @@ int write_face_or_triangulate(ArchiveWriter& writer, const std::vector<Point3>& 
                               bool soft_edges, bool smooth_edges, bool hidden_edges,
                               const std::optional<UvCorrespondence>& front_uv,
                               const std::optional<UvCorrespondence>& back_uv,
-                              const AttributeDictList& attribute_dicts, bool auto_triangulate,
-                              const std::vector<std::vector<Point3>>& holes, bool locked = false,
-                              bool casts_shadows = true, bool receives_shadows = true) {
+                              const OrderedAttributeDictList& attribute_dicts,
+                              bool auto_triangulate, const std::vector<std::vector<Point3>>& holes,
+                              bool locked = false, bool casts_shadows = true,
+                              bool receives_shadows = true) {
   if (!holes.empty() || !auto_triangulate || points.size() == 3 || is_coplanar(points)) {
     return writer.write_face(points, vertex_slots, edge_registry, material, layer, back_material,
                              hidden, soft_edges, smooth_edges, hidden_edges, front_uv, back_uv,
@@ -1870,6 +2115,15 @@ std::optional<UvCorrespondence> scale_pins(const std::optional<UvCorrespondence>
                                            const std::map<int, std::pair<double, double>>& sizes,
                                            int slot);
 
+double positive_radius(double radius) {
+  if (radius <= 0.0) {
+    std::ostringstream msg;
+    msg << "a curve radius must be positive, got " << radius;
+    throw SkpWriteError(msg.str());
+  }
+  return radius;
+}
+
 int do_add_circle(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
                   EdgeRegistry& edge_registry,
                   const std::map<int, std::pair<double, double>>& applied_sizes, Point3 center,
@@ -1879,6 +2133,8 @@ int do_add_circle(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
                         std::to_string(options.num_segments));
   }
   Point3 n = normalize3(normal);
+  radius = positive_radius(radius);
+  check_finite_curve(center, n, radius);
   auto [u, w] = arc_frame(n, options.xaxis);
   w = arc_yaxis(n, u, w, options.yaxis);
   Point3 xaxis = {radius * u[0], radius * u[1], radius * u[2]};
@@ -1896,8 +2152,9 @@ int do_add_circle(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
       throw SkpWriteError("circle tessellation must have num_segments vertices");
     points = options.vertices;
   }
-  AttributeDictList dicts = resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
-                                                    options.attribute_dicts);
+  OrderedAttributeDictList dicts =
+      resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                              options.attribute_dicts, options.ordered_attribute_dicts);
   auto front_uv = scale_pins(options.front_uv, applied_sizes, options.material.value_or(0));
   auto back_uv = scale_pins(options.back_uv, applied_sizes, options.back_material.value_or(0));
   return writer.write_face(
@@ -1917,6 +2174,8 @@ int do_add_arc(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
     throw SkpWriteError("start_angle and end_angle must differ - use add_circle for a full circle");
   }
   Point3 n = normalize3(normal);
+  radius = positive_radius(radius);
+  check_finite_curve(center, n, radius, start_angle, end_angle);
   auto [u, w] = arc_frame(n, options.xaxis);
   w = arc_yaxis(n, u, w, options.yaxis);
   Point3 xaxis = {radius * u[0], radius * u[1], radius * u[2]};
@@ -1945,12 +2204,14 @@ int do_add_arc(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
 int do_add_polyline(ArchiveWriter& writer, std::map<Point3, int>& vertex_slots,
                     EdgeRegistry& edge_registry, const std::vector<Point3>& points,
                     const PolylineOptions& options) {
+  check_finite_points(points, "polyline");
   if (points.size() < 2) throw SkpWriteError("a polyline needs at least 2 points");
-  return writer.write_polyline(points, vertex_slots, edge_registry, options.closed,
-                               options.hidden_edges, options.soft_edges, options.smooth_edges,
-                               options.locked, options.casts_shadows, options.receives_shadows,
-                               named_dicts(options.dictionaries, options.attributes,
-                                           options.attribute_dict_name, options.attribute_dicts));
+  return writer.write_polyline(
+      points, vertex_slots, edge_registry, options.closed, options.hidden_edges, options.soft_edges,
+      options.smooth_edges, options.locked, options.casts_shadows, options.receives_shadows,
+      named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
+                  options.attribute_dicts, options.ordered_attribute_dicts),
+      options.layer.value_or(0));
 }
 
 // A caller's front_uv/back_uv pins are in TILES of the image ((1, 0) = one full repeat
@@ -2045,7 +2306,7 @@ struct ComponentDefinitionBuilder::Impl {
     std::optional<Matrix3x3> matrix3x3;
     int material;
     int layer;
-    detail::AttributeDictList attribute_dicts;
+    OrderedAttributeDictList attribute_dicts;
     bool hidden;
     bool locked = false;
     bool casts_shadows = true;
@@ -2059,8 +2320,10 @@ struct ComponentDefinitionBuilder::Impl {
 };
 
 struct SkpBuilder::Impl {
+  detail::BlankDocument doc;
+  ByteBuffer dim_font_payload;
   std::optional<DocumentOptions> document_options;
-  std::array<std::uint8_t, 16> model_guid = detail::archive_uuid({});
+  std::array<std::uint8_t, 16> model_guid;
   detail::ArchiveWriter material_writer;
   int material_count = 0;
   // Applied size (inches) each TEXTURED material slot was written with - add_face scales
@@ -2087,17 +2350,41 @@ struct SkpBuilder::Impl {
   int new_entity_count = 0;
   int face_count = 0;
 
-  Impl()
-      : material_writer(detail::blank_doc().material_base_slot, {}, detail::blank_doc().next_pid) {}
+  struct StoredScene {
+    std::string name;
+    Point3 eye;
+    Point3 target;
+    Point3 up;
+    bool perspective = true;
+    double fov = 35.0;
+    double ortho_height = 200.0;
+    std::vector<int> hidden_layers;
+    std::optional<ShadowInfo> shadow_info;
+  };
 
-  int material_shift() const {
-    return material_writer.next_slot - detail::blank_doc().material_base_slot;
+  std::optional<detail::CameraBodyParams> custom_camera;
+  std::vector<StoredScene> scenes;
+
+  Impl()
+      : doc(detail::g_custom_blank_doc ? std::move(detail::g_custom_blank_doc->first)
+                                       : detail::blank_doc()),
+        dim_font_payload(detail::pack_skfont_body(doc.dim_font_name, doc.dim_font_point_size,
+                                                  doc.dim_font_flags, doc.dim_font_use_world_size,
+                                                  doc.dim_font_world_size)),
+        model_guid(detail::g_custom_blank_doc && detail::g_custom_blank_doc->second
+                       ? *detail::g_custom_blank_doc->second
+                       : detail::archive_uuid({})),
+        material_writer(doc.material_base_slot, {}, doc.next_pid, doc.attr_container_slot,
+                        doc.attribute_named_slot, doc.ccamera_slot, &dim_font_payload) {
+    detail::g_custom_blank_doc.reset();
   }
+
+  int material_shift() const { return material_writer.next_slot - doc.material_base_slot; }
 
   std::map<std::string, int> material_shifted_class_slot() const {
     int shift = material_shift();
     std::map<std::string, int> out;
-    for (const auto& [cls, slot] : detail::blank_doc().scaffold_class_slot) {
+    for (const auto& [cls, slot] : doc.scaffold_class_slot) {
       out[cls] = slot + shift;
     }
     return out;
@@ -2134,10 +2421,11 @@ struct SkpBuilder::Impl {
     const auto next_pid = definition_writer ? definition_writer->next_pid
                           : layer_writer    ? layer_writer->next_pid
                                             : material_writer.next_pid;
-    geometry_writer.emplace(
-        detail::blank_doc().scaffold_next_slot + mshift + layer_shift() + definition_shift(),
-        post_definition_class_slot(), next_pid);
+    geometry_writer.emplace(doc.scaffold_next_slot + mshift + layer_shift() + definition_shift(),
+                            post_definition_class_slot(), next_pid, doc.attr_container_slot,
+                            doc.attribute_named_slot, doc.ccamera_slot, &dim_font_payload);
     geometry_writer->identities = material_writer.identities;
+    if (definition_writer) geometry_writer->dim_font_slot = definition_writer->dim_font_slot;
     // Flush any groups that closed earlier, in the order they were created - deferred until now
     // so closing one group doesn't lock in root-level slot numbering before a later
     // add_group/add_component_definition call has had a chance to run.
@@ -2157,7 +2445,7 @@ struct SkpBuilder::Impl {
   // friendships), only to SkpBuilder's own member function bodies. See add_component_definition/
   // add_group below, which do the actual construction.
   std::pair<int, std::size_t> begin_definition_header(
-      const char* caller, const detail::AttributeDictList& attribute_dicts, bool hidden) {
+      const char* caller, const OrderedAttributeDictList& attribute_dicts, bool hidden) {
     if (geometry_writer) {
       throw SkpWriteError(std::string(caller) +
                           " must be called before any add_face/add_instance calls");
@@ -2167,10 +2455,11 @@ struct SkpBuilder::Impl {
                           "' is still open - call close() on it before starting another");
     }
     if (!definition_writer) {
-      definition_writer_start =
-          detail::blank_doc().scaffold_next_slot + material_shift() + layer_shift();
+      definition_writer_start = doc.scaffold_next_slot + material_shift() + layer_shift();
       definition_writer.emplace(definition_writer_start, post_layer_class_slot(),
-                                layer_writer ? layer_writer->next_pid : material_writer.next_pid);
+                                layer_writer ? layer_writer->next_pid : material_writer.next_pid,
+                                doc.attr_container_slot, doc.attribute_named_slot, doc.ccamera_slot,
+                                &dim_font_payload);
     }
     definition_writer->identities = material_writer.identities;
     auto header = definition_writer->write_definition_header(attribute_dicts, hidden);
@@ -2187,14 +2476,14 @@ struct SkpBuilder::Impl {
     if (face_count == 0)
       throw SkpWriteError("no geometry added - call add_face at least once before saving");
 
-    const detail::BlankDocument& doc = detail::blank_doc();
-    const detail::IsoCameraOverrides& iso = detail::iso_overrides();
     int mshift = material_shift();
     int lshift = layer_shift();
     int dshift = definition_shift();
     int geometry_initial_slot = doc.scaffold_next_slot + mshift + lshift + dshift;
     int geometry_shift = geometry_writer->next_slot - geometry_initial_slot;
     int new_root_count = doc.orig_root_count + new_entity_count;
+
+    int total_tail_shift = mshift + lshift + dshift + geometry_shift;
 
     ByteBuffer out;
     const std::uint8_t* data = doc.data.data();
@@ -2211,12 +2500,134 @@ struct SkpBuilder::Impl {
       detail::write_u32_at(prefix, u.at("AreaUnit"), document_options->length_unit);
       detail::write_u32_at(prefix, u.at("VolumeUnit"), document_options->length_unit);
       detail::patch_rendering_options(prefix, doc, *document_options);
+      if (document_options->shadow_info)
+        prefix[doc.display_shadows_offset] = document_options->shadow_info->display_shadows;
     }
+    if (custom_camera) {
+      const ByteBuffer cam_body = detail::pack_camera_body(*custom_camera);
+      if (cam_body.size() != doc.camera_body_len) {
+        throw SkpWriteError("packed camera body size (" + std::to_string(cam_body.size()) +
+                            ") does not match blank document (" +
+                            std::to_string(doc.camera_body_len) + ")");
+      }
+      std::copy(cam_body.begin(), cam_body.end(),
+                prefix.begin() + static_cast<std::ptrdiff_t>(doc.camera_body_offset));
+    }
+
+    struct SceneBlock {
+      ByteBuffer data;
+      int slots_used = 0;
+      int first_scene_slot = 0;
+      int style_slot = 0;
+      int style_class_slot = 0;
+      std::uint64_t next_pid = 0;
+    };
+
+    std::optional<SceneBlock> scene_block;
+    if (!scenes.empty()) {
+      ByteBuffer patched_tail(data + doc.tail_pos, data + doc.data.size());
+      if (document_options) {
+        detail::patch_style_items(patched_tail, doc.saved_style_items_tail_rel,
+                                  doc.style_item_count, *document_options);
+        detail::patch_style_items(patched_tail, doc.working_style_items_tail_rel,
+                                  doc.style_item_count, *document_options);
+      }
+
+      const std::uint8_t* rendering_ptr = prefix.data() + doc.rendering_options_offset;
+      const std::size_t rendering_len = doc.rendering_options_len;
+      const std::uint8_t* shadow_ptr = patched_tail.data() + doc.shadow_info_tail_rel;
+      const std::size_t shadow_len = doc.shadow_info_len;
+      const std::uint8_t* style_ptr = patched_tail.data() + doc.style_object_tail_rel;
+      const std::size_t style_len = doc.style_tail_refs[0] - doc.style_object_tail_rel;
+
+      // 64x32 plain light-grey RGB PNG matching Python's create._scene_thumbnail_png().
+      // SketchUp re-renders scene thumbnails itself; it only needs a valid PNG here.
+      static constexpr std::uint8_t kSceneThumbPng[120] = {
+          0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+          0x52, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x2D,
+          0xFF, 0xE9, 0xD3, 0x00, 0x00, 0x00, 0x3F, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0xED, 0xCF,
+          0x31, 0x0D, 0x00, 0x30, 0x0C, 0xC0, 0xB0, 0xF2, 0x47, 0x36, 0x58, 0x05, 0xB1, 0xC3, 0xAA,
+          0x14, 0x23, 0x48, 0xE6, 0x1D, 0x37, 0x3A, 0xE0, 0x57, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A,
+          0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03,
+          0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0x5A, 0x03, 0xDA, 0x02, 0x59, 0x77, 0xC1, 0x0F, 0xFB,
+          0x62, 0x1F, 0x32, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+
+      const int first_slot = doc.scaffold_next_slot + total_tail_shift;
+      detail::ArchiveWriter sw(first_slot, {}, geometry_writer->next_pid, doc.attr_container_slot,
+                               doc.attribute_named_slot, doc.ccamera_slot, &dim_font_payload);
+      SceneBlock sb;
+      for (std::size_t si = 0; si < scenes.size(); ++si) {
+        const auto& sc = scenes[si];
+        const int sc_slot = sw.new_of_known_class("CViewPage", 13);
+        if (si == 0) sb.first_scene_slot = sc_slot;
+        sw.preamble();
+        sw.write_str(sc.name);
+        sw.write_str("");
+        detail::append_u32(sw.buf, 0x7Fu);  // capture all flags
+        detail::append_u16(sw.buf, 0x8000u | static_cast<std::uint32_t>(doc.ccamera_slot));
+        sw.alloc();
+        detail::CameraBodyParams cp;
+        cp.eye = sc.eye;
+        cp.target = sc.target;
+        cp.up = sc.up;
+        cp.clip_near = 1.0;
+        cp.clip_far = 1000.0;
+        cp.perspective = sc.perspective;
+        cp.fov = sc.fov;
+        cp.ortho_height = sc.ortho_height;
+        const ByteBuffer cbody = detail::pack_camera_body(cp);
+        sw.buf.insert(sw.buf.end(), cbody.begin(), cbody.end());
+        sw.write_null();  // no thumbnail CDib
+        sw.buf.push_back(0);
+        sw.buf.insert(sw.buf.end(), rendering_ptr, rendering_ptr + rendering_len);
+        if (si == 0) {
+          sw.buf.insert(sw.buf.end(), style_ptr, style_ptr + style_len);
+          sb.style_class_slot = sw.alloc();
+          sb.style_slot = sw.alloc();
+        } else {
+          sw.backref(sb.style_slot);
+        }
+        sw.buf.insert(sw.buf.end(), 3, 0);
+        const auto& shadow =
+            sc.shadow_info || !document_options ? sc.shadow_info : document_options->shadow_info;
+        if (shadow) {
+          const ByteBuffer fields = detail::pack_shadow_fields(*shadow);
+          sw.buf.insert(sw.buf.end(), fields.begin(), fields.end());
+          sw.buf.push_back(shadow->display_shadows);
+        } else {
+          sw.buf.insert(sw.buf.end(), shadow_ptr, shadow_ptr + shadow_len);
+          sw.buf.push_back(0x01);  // use sun for shading
+          sw.buf.push_back(0x00);  // display shadows
+        }
+        static constexpr std::uint8_t kAxesHeader[13] = {0,    0, 0, 0, 0, 0, 0x01,
+                                                         0x01, 0, 0, 0, 0, 0};
+        sw.buf.insert(sw.buf.end(), kAxesHeader, kAxesHeader + 13);
+        static constexpr double kAxesDoubles[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+        for (double v : kAxesDoubles) detail::append_f64(sw.buf, v);
+        sw.buf.push_back(0);
+        detail::append_u32(sw.buf, 0);  // no hidden entities
+        detail::append_u32(sw.buf, static_cast<std::uint32_t>(sc.hidden_layers.size()));
+        for (int lh : sc.hidden_layers) sw.backref(lh);
+        detail::append_u32(sw.buf, 0);  // no section planes
+        sw.buf.push_back(0x01);
+        detail::append_f64(sw.buf, -1.0);
+        detail::append_f64(sw.buf, -1.0);
+        static constexpr std::uint8_t kPageFlags[5] = {0x00, 0x00, 0x01, 0x01, 0x01};
+        sw.buf.insert(sw.buf.end(), kPageFlags, kPageFlags + 5);
+        detail::append_u32(sw.buf, static_cast<std::uint32_t>(sizeof(kSceneThumbPng)));
+        sw.buf.insert(sw.buf.end(), kSceneThumbPng, kSceneThumbPng + sizeof(kSceneThumbPng));
+      }
+      sb.slots_used = sw.next_slot - first_slot;
+      sb.next_pid = sw.next_pid;
+      sb.data = std::move(sw.buf);
+      scene_block = std::move(sb);
+    }
+
+    const std::uint64_t final_next_pid =
+        scene_block ? scene_block->next_pid : geometry_writer->next_pid;
     for (int i = 0; i < 8; ++i)
       prefix[doc.pid_counter_offset + static_cast<std::size_t>(i)] =
-          static_cast<std::uint8_t>(geometry_writer->next_pid >> (8 * i));
-    std::copy(iso.prefix_patch.begin(), iso.prefix_patch.end(),
-              prefix.begin() + static_cast<std::ptrdiff_t>(iso.prefix_offset));
+          static_cast<std::uint8_t>(final_next_pid >> (8 * i));
     out.insert(out.end(), prefix.begin(), prefix.end());
     detail::append_u32(out, static_cast<std::uint32_t>(material_count));
     out.insert(out.end(), material_writer.buf.begin(), material_writer.buf.end());
@@ -2270,51 +2681,99 @@ struct SkpBuilder::Impl {
       detail::patch_style_items(tail, doc.working_style_items_tail_rel, doc.style_item_count,
                                 *document_options);
     }
-    int total_tail_shift = mshift + lshift + dshift + geometry_shift;
 
-    // tail_ref_positions and the iso-camera tail patches both index into this same tail buffer.
-    // A ref-shift that widens to the 6-byte escape form grows the buffer at that point, pushing
-    // every later position forward - so every action is applied in ascending original-offset
-    // order, tracking that growth, rather than at its original hardcoded offset.
-    const detail::TailPatch iso_tail_patches[2] = {
-        {doc.saved_style_guid_tail_rel, iso.saved_style_guid.data(), iso.saved_style_guid.size()},
-        {doc.working_style_guid_tail_rel, iso.working_style_guid_prefix.data(),
-         iso.working_style_guid_prefix.size()},
-    };
-
+    // A ref-shift that widens to the 6-byte escape form or a multi-byte PID patch grows the tail
+    // buffer at that point, pushing every later position forward - so every action is applied in
+    // ascending original-offset order, tracking that growth.
     struct Action {
       std::size_t pos;
       bool is_ref;
-      const detail::TailPatch* patch;
       std::optional<std::uint64_t> pid;
     };
 
+    std::map<std::size_t, int> tail_shifts;
+    for (std::size_t pos : doc.tail_ref_positions) tail_shifts[pos] = total_tail_shift;
+    if (scene_block) {
+      for (std::size_t pos : doc.font_tail_refs) tail_shifts[pos] += scene_block->slots_used;
+      const std::uint16_t raw_style0 =
+          static_cast<std::uint16_t>(data[doc.tail_pos + doc.style_tail_refs[0]]) |
+          (static_cast<std::uint16_t>(data[doc.tail_pos + doc.style_tail_refs[0] + 1]) << 8);
+      const std::uint16_t raw_style1 =
+          static_cast<std::uint16_t>(data[doc.tail_pos + doc.style_tail_refs[1]]) |
+          (static_cast<std::uint16_t>(data[doc.tail_pos + doc.style_tail_refs[1] + 1]) << 8);
+      tail_shifts[doc.style_tail_refs[0]] = scene_block->style_slot - static_cast<int>(raw_style0);
+      tail_shifts[doc.style_tail_refs[1]] =
+          scene_block->style_class_slot - static_cast<int>(raw_style1 & 0x7FFFu);
+    }
+
     std::vector<Action> actions;
-    for (std::size_t pos : doc.tail_ref_positions) actions.push_back({pos, true, nullptr});
-    for (const auto& p : iso_tail_patches) actions.push_back({p.pos, false, &p});
+    for (std::size_t pos : doc.tail_ref_positions) actions.push_back({pos, true, std::nullopt});
     if (document_options && document_options->next_persistent_id) {
       const auto base = std::max<std::uint64_t>(doc.next_pid, document_options->next_persistent_id);
-      actions.push_back({doc.arial_font_pid_tail_rel, false, nullptr, base + 1});   // Arial
-      actions.push_back({doc.tahoma_font_pid_tail_rel, false, nullptr, base + 2});  // Tahoma
-      actions.push_back({doc.saved_style_pid_tail_rel, false, nullptr, base});      // saved style
+      actions.push_back({doc.arial_font_pid_tail_rel, false, base + 1});   // dim style font
+      actions.push_back({doc.tahoma_font_pid_tail_rel, false, base + 2});  // text style font
+      actions.push_back({doc.saved_style_pid_tail_rel, false, base});      // saved style
     }
     std::sort(actions.begin(), actions.end(),
               [](const Action& a, const Action& b) { return a.pos < b.pos; });
 
     std::size_t growth = 0;
+    std::size_t style_start = doc.style_object_tail_rel;
+    std::size_t style_end = 0;
     for (const auto& act : actions) {
       std::size_t here = act.pos + growth;
+      if (act.pos == doc.style_tail_refs[0]) style_end = here;
       if (act.pid) {
         auto encoded = geometry_writer->encode_pid(*act.pid);
         tail.erase(tail.begin() + here, tail.begin() + here + 2);
         tail.insert(tail.begin() + here, encoded.begin(), encoded.end());
         growth += encoded.size() - 2;
       } else if (act.is_ref) {
-        growth += detail::shift_ref(tail, here, total_tail_shift);
-      } else {
-        std::copy(act.patch->data, act.patch->data + act.patch->size,
-                  tail.begin() + static_cast<std::ptrdiff_t>(here));
+        growth += detail::shift_ref(tail, here, tail_shifts[act.pos]);
       }
+      if (act.pos < doc.style_object_tail_rel) style_start = doc.style_object_tail_rel + growth;
+    }
+
+    if (scene_block) {
+      auto encode_backref = [](int slot) -> ByteBuffer {
+        ByteBuffer b;
+        if (slot < 0x7FFF) {
+          detail::append_u16(b, static_cast<std::uint32_t>(slot));
+        } else {
+          detail::append_u16(b, 0x7FFF);
+          detail::append_u32(b, static_cast<std::uint32_t>(slot));
+        }
+        return b;
+      };
+      if (!(doc.page_list_tail_rel < style_start && style_start < style_end &&
+            tail[style_start] == 0xFF && tail[style_start + 1] == 0xFF)) {
+        throw SkpWriteError("scaffold style object not where expected");
+      }
+      const ByteBuffer style_ref = encode_backref(scene_block->style_slot);
+      tail.erase(tail.begin() + static_cast<std::ptrdiff_t>(style_start),
+                 tail.begin() + static_cast<std::ptrdiff_t>(style_end));
+      tail.insert(tail.begin() + static_cast<std::ptrdiff_t>(style_start), style_ref.begin(),
+                  style_ref.end());
+
+      const std::size_t count_pos = doc.page_list_tail_rel + 4;
+      detail::write_u32_at(tail, count_pos, static_cast<std::uint32_t>(scenes.size()));
+      const ByteBuffer first_ref = encode_backref(scene_block->first_scene_slot);
+      ByteBuffer splice_buf;
+      splice_buf.reserve(scene_block->data.size() + first_ref.size());
+      splice_buf.insert(splice_buf.end(), scene_block->data.begin(), scene_block->data.end());
+      splice_buf.insert(splice_buf.end(), first_ref.begin(), first_ref.end());
+      tail.erase(tail.begin() + static_cast<std::ptrdiff_t>(count_pos + 4),
+                 tail.begin() + static_cast<std::ptrdiff_t>(count_pos + 6));
+      tail.insert(tail.begin() + static_cast<std::ptrdiff_t>(count_pos + 4), splice_buf.begin(),
+                  splice_buf.end());
+    }
+    // Last, as the strings change its length; nothing patched above comes before it.
+    if (document_options && document_options->shadow_info) {
+      const auto at = tail.begin() + static_cast<std::ptrdiff_t>(doc.shadow_info_tail_rel);
+      const auto next =
+          tail.erase(at, at + static_cast<std::ptrdiff_t>(doc.shadow_info_len + 1));  // + use sun
+      const ByteBuffer fields = detail::pack_shadow_fields(*document_options->shadow_info);
+      tail.insert(next, fields.begin(), fields.end());
     }
     out.insert(out.end(), tail.begin(), tail.end());
     return out;
@@ -2348,10 +2807,12 @@ void ComponentDefinitionBuilder::add_face(const std::vector<Point3>& points,
   detail::check_material_handle(*impl_->skp, options.material, "material");
   detail::check_material_handle(*impl_->skp, options.back_material, "back_material");
   detail::check_layer_handle(*impl_->skp, options.layer);
+  detail::check_finite_points(points, "face");
   if (points.size() < 3) throw SkpWriteError("a face needs at least 3 points");
-  detail::AttributeDictList dicts =
+  for (const auto& hole : options.holes) detail::check_finite_points(hole, "face hole");
+  OrderedAttributeDictList dicts =
       detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
-                          options.attribute_dicts);
+                          options.attribute_dicts, options.ordered_attribute_dicts);
   auto front_uv = detail::scale_pins(options.front_uv, impl_->skp->impl_->applied_sizes,
                                      options.material.value_or(0));
   auto back_uv = detail::scale_pins(options.back_uv, impl_->skp->impl_->applied_sizes,
@@ -2387,6 +2848,7 @@ void ComponentDefinitionBuilder::add_arc(Point3 center, Point3 normal, double ra
 void ComponentDefinitionBuilder::add_polyline(const std::vector<Point3>& points,
                                               const PolylineOptions& options) {
   check_writable("polylines");
+  detail::check_layer_handle(*impl_->skp, options.layer);
   impl_->new_entity_count += detail::do_add_polyline(*impl_->writer, impl_->vertex_slots,
                                                      impl_->edge_registry, points, options);
 }
@@ -2434,6 +2896,14 @@ void ComponentDefinitionBuilder::add_construction_point(Point3 position,
   impl_->new_entity_count += 1;
 }
 
+void ComponentDefinitionBuilder::add_section_plane(Point3 point, Point3 normal,
+                                                   const SectionPlaneOptions& options) {
+  check_writable("section planes");
+  detail::check_layer_handle(*impl_->skp, options.layer);
+  impl_->writer->write_section_plane(point, normal, options);
+  impl_->new_entity_count += 1;
+}
+
 void ComponentDefinitionBuilder::add_instance(const ComponentDefinitionBuilder& definition,
                                               const InstanceOptions& options) {
   check_writable("instances");
@@ -2448,9 +2918,10 @@ void ComponentDefinitionBuilder::add_instance(const ComponentDefinitionBuilder& 
     throw SkpWriteError("component definition '" + impl_->name +
                         "' cannot nest an instance of itself");
   }
-  auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
-  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
-      options.attributes, options.attribute_dict_name, options.attribute_dicts);
+  auto matrix = detail::resolve_placement(options.translation, options.matrix3x3, options.rotation);
+  OrderedAttributeDictList dicts =
+      detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                      options.attribute_dicts, options.ordered_attribute_dicts);
   impl_->new_entity_count += impl_->writer->write_instance(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
       options.material.value_or(0), options.layer.value_or(0), dicts, options.hidden,
@@ -2471,9 +2942,10 @@ void ComponentDefinitionBuilder::add_group_instance(const ComponentDefinitionBui
     throw SkpWriteError("component definition '" + impl_->name +
                         "' cannot nest a group instance of itself");
   }
-  auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
-  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
-      options.attributes, options.attribute_dict_name, options.attribute_dicts);
+  auto matrix = detail::resolve_placement(options.translation, options.matrix3x3, options.rotation);
+  OrderedAttributeDictList dicts =
+      detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                      options.attribute_dicts, options.ordered_attribute_dicts);
   definition.impl_->mark_as_group();
   impl_->new_entity_count += impl_->writer->write_group(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
@@ -2516,7 +2988,119 @@ void SkpBuilder::set_guid(const std::string& guid) {
   impl_->model_guid = detail::archive_uuid(guid);
 }
 
+namespace {
+Point3 default_camera_up(const Point3& eye, const Point3& target) {
+  const double dx = target[0] - eye[0];
+  const double dy = target[1] - eye[1];
+  const double dz = target[2] - eye[2];
+  const double len = std::hypot(dx, dy, dz);
+  if (!(len > 0.0) || !std::isfinite(len)) {
+    throw SkpWriteError("camera eye and target coincide");
+  }
+  const double nx = dx / len, ny = dy / len, nz = dz / len;
+  const double ux = -nz * nx, uy = -nz * ny, uz = 1.0 - nz * nz;
+  const double ulen = std::hypot(ux, uy, uz);
+  if (ulen < 1e-9) return {0.0, 1.0, 0.0};
+  return {ux / ulen, uy / ulen, uz / ulen};
+}
+
+detail::CameraBodyParams validate_camera(const Point3& eye, const Point3& target,
+                                         const std::optional<Point3>& up_opt, bool perspective,
+                                         double fov, double ortho_height) {
+  for (double v : eye) {
+    if (!std::isfinite(v)) throw SkpWriteError("camera values must be finite numbers");
+  }
+  for (double v : target) {
+    if (!std::isfinite(v)) throw SkpWriteError("camera values must be finite numbers");
+  }
+  if (!std::isfinite(fov) || !std::isfinite(ortho_height)) {
+    throw SkpWriteError("camera values must be finite numbers");
+  }
+  if (up_opt) {
+    for (double v : *up_opt) {
+      if (!std::isfinite(v)) throw SkpWriteError("camera values must be finite numbers");
+    }
+  }
+  const double dx = target[0] - eye[0];
+  const double dy = target[1] - eye[1];
+  const double dz = target[2] - eye[2];
+  const double dlen = std::hypot(dx, dy, dz);
+  if (!(dlen > 0.0)) throw SkpWriteError("camera eye and target coincide");
+
+  const Point3 up = up_opt ? *up_opt : default_camera_up(eye, target);
+  const double ulen = std::hypot(up[0], up[1], up[2]);
+  const double cx = dy * up[2] - dz * up[1];
+  const double cy = dz * up[0] - dx * up[2];
+  const double cz = dx * up[1] - dy * up[0];
+  if (std::hypot(cx, cy, cz) <= 1e-9 * dlen * std::max(ulen, 1e-300)) {
+    throw SkpWriteError("camera up vector is zero or parallel to the view direction");
+  }
+  if (!(fov > 0.0 && fov < 180.0)) {
+    throw SkpWriteError("camera field of view must be between 0 and 180 degrees");
+  }
+  if (!(ortho_height > 0.0)) {
+    throw SkpWriteError("camera ortho_height must be positive");
+  }
+
+  detail::CameraBodyParams cp;
+  cp.eye = eye;
+  cp.target = target;
+  cp.up = up;
+  cp.clip_near = 1.0;
+  cp.clip_far = 1000.0;
+  cp.perspective = perspective;
+  cp.fov = fov;
+  cp.ortho_height = ortho_height;
+  return cp;
+}
+}  // namespace
+
+void SkpBuilder::set_camera(const CameraOptions& options) {
+  impl_->custom_camera = validate_camera(options.eye, options.target, options.up,
+                                         options.perspective, options.fov, options.ortho_height);
+}
+
+void SkpBuilder::add_scene(const std::string& name, const SceneOptions& options) {
+  if (name.empty()) throw SkpWriteError("a scene needs a name");
+  if (detail::utf8_to_utf16(name).size() >= 0xFFu) {
+    throw SkpWriteError("scene name too long to encode (255 char limit)");
+  }
+  for (const auto& existing : impl_->scenes) {
+    if (existing.name == name) throw SkpWriteError("a scene named '" + name + "' already exists");
+  }
+  const detail::CameraBodyParams cp =
+      validate_camera(options.eye, options.target, options.up, options.perspective, options.fov,
+                      options.ortho_height);
+  if (options.shadow_info) detail::check_shadow_info(*options.shadow_info);
+  Impl::StoredScene sc;
+  sc.shadow_info = options.shadow_info;
+  sc.name = name;
+  sc.eye = cp.eye;
+  sc.target = cp.target;
+  sc.up = cp.up;
+  sc.perspective = cp.perspective;
+  sc.fov = cp.fov;
+  sc.ortho_height = cp.ortho_height;
+  std::set<int> seen_layers;
+  for (int lh : options.hidden_layers) {
+    if (lh <= 0) {
+      throw SkpWriteError("hidden_layers has handles add_layer never returned");
+    }
+    detail::check_layer_handle(*this, lh, "hidden_layers");
+    if (seen_layers.insert(lh).second) {
+      sc.hidden_layers.push_back(lh);
+    }
+  }
+  impl_->scenes.push_back(std::move(sc));
+}
+
 int SkpBuilder::add_material(const std::string& name, Color4 rgba, std::optional<double> opacity) {
+  MaterialOptions opts;
+  opts.opacity = opacity;
+  return add_material(name, rgba, opts);
+}
+
+int SkpBuilder::add_material(const std::string& name, Color4 rgba, const MaterialOptions& options) {
   if (impl_->geometry_writer)
     throw SkpWriteError("add_material must be called before any add_face calls");
   if (impl_->layer_writer)
@@ -2526,7 +3110,15 @@ int SkpBuilder::add_material(const std::string& name, Color4 rgba, std::optional
   }
   auto it = materials_by_name.find(name);
   if (it != materials_by_name.end()) return it->second;
-  int slot = impl_->material_writer.write_material(name, rgba, opacity);
+  OrderedAttributeDictList dicts =
+      detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                      options.attribute_dicts, options.ordered_attribute_dicts);
+  std::optional<double> opacity = options.opacity;
+  if (rgba[3] < 255) {
+    if (!opacity.has_value()) opacity = static_cast<double>(rgba[3]) / 255.0;
+    rgba[3] = 255;
+  }
+  int slot = impl_->material_writer.write_material(name, rgba, opacity, dicts);
   materials_by_name[name] = slot;
   impl_->material_count += 1;
   return slot;
@@ -2560,7 +3152,7 @@ int SkpBuilder::add_texture_material(const std::string& name,
   options.width = applied_width.value_or(1.0);
   options.height = applied_height.value_or(1.0);
   if (opacity) options.transparency = *opacity;
-  const std::string stored = filename.has_value() ? *filename : image_path.string();
+  const std::string stored = filename.has_value() ? *filename : image_path.filename().string();
   int slot =
       impl_->material_writer.write_textured_material(name, image_bytes, stored, subtype, options);
   materials_by_name[name] = slot;
@@ -2588,7 +3180,8 @@ int SkpBuilder::add_texture_material(const std::string& name,
   if (!f) throw SkpWriteError("cannot open texture image file: " + image_path.string());
   ByteBuffer image_bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   int subtype = detail::detect_image_subtype(image_bytes);
-  const std::string stored = options.filename.empty() ? image_path.string() : options.filename;
+  const std::string stored =
+      options.filename.empty() ? image_path.filename().string() : options.filename;
   int slot =
       impl_->material_writer.write_textured_material(name, image_bytes, stored, subtype, options);
   materials_by_name[name] = slot;
@@ -2596,6 +3189,61 @@ int SkpBuilder::add_texture_material(const std::string& name,
   const double applied_h = options.height.value_or(1.0);
   impl_->applied_sizes[slot] = {applied_w, applied_h};
   impl_->material_count += 1;
+  return slot;
+}
+
+int SkpBuilder::add_texture_material_bytes(const std::string& name, const ByteBuffer& image_bytes,
+                                           const TextureMaterialOptions& options) {
+  if (impl_->geometry_writer)
+    throw SkpWriteError("add_texture_material_bytes must be called before any add_face calls");
+  if (impl_->layer_writer)
+    throw SkpWriteError("add_texture_material_bytes must be called before any add_layer calls");
+  if (impl_->definition_writer) {
+    throw SkpWriteError(
+        "add_texture_material_bytes must be called before any add_component_definition calls");
+  }
+  auto it = materials_by_name.find(name);
+  if (it != materials_by_name.end()) return it->second;
+  if (image_bytes.empty()) throw SkpWriteError("empty texture image bytes for material: " + name);
+  int subtype = detail::detect_image_subtype(image_bytes);
+  const std::string stored =
+      options.stored_filename.has_value()
+          ? *options.stored_filename
+          : (options.filename.empty()
+                 ? name + (subtype == 1 ? ".jpg" : (subtype == 3 ? ".tif" : ".png"))
+                 : options.filename);
+  int slot =
+      impl_->material_writer.write_textured_material(name, image_bytes, stored, subtype, options);
+  materials_by_name[name] = slot;
+  const double applied_w = options.width > 0.0 ? options.width : 1.0;
+  const double applied_h = options.height.value_or(1.0);
+  impl_->applied_sizes[slot] = {applied_w, applied_h};
+  impl_->material_count += 1;
+  return slot;
+}
+
+int SkpBuilder::register_builtin_layer0() {
+  if (impl_->geometry_writer)
+    throw SkpWriteError("register_builtin_layer0 must be called before any add_face calls");
+  if (impl_->layer_writer)
+    throw SkpWriteError("register_builtin_layer0 must be called before any add_layer calls");
+  if (impl_->definition_writer) {
+    throw SkpWriteError(
+        "register_builtin_layer0 must be called before any add_component_definition calls");
+  }
+  auto it = layers_by_name.find("Layer0");
+  if (it != layers_by_name.end()) return it->second;
+  const std::uint16_t raw_tag =
+      detail::read_u16_le(impl_->doc.data, impl_->doc.active_layer_ref_pos);
+  int base_slot = 0;
+  if (raw_tag == 0x7FFFu) {
+    base_slot = static_cast<int>(
+        detail::blank_read_u32_le(impl_->doc.data, impl_->doc.active_layer_ref_pos + 2u));
+  } else {
+    base_slot = static_cast<int>(raw_tag & 0x7FFFu);
+  }
+  int slot = base_slot + impl_->material_shift();
+  layers_by_name["Layer0"] = slot;
   return slot;
 }
 
@@ -2607,15 +3255,18 @@ int SkpBuilder::add_layer(const std::string& name, const LayerOptions& options) 
   }
   auto it = layers_by_name.find(name);
   if (it != layers_by_name.end()) return it->second;
+  OrderedAttributeDictList dicts = detail::named_dicts(
+      options.extra_dictionaries, options.attributes, options.attribute_dict_name,
+      options.attribute_dicts, options.ordered_attribute_dicts);
   if (!impl_->layer_writer) {
-    impl_->layer_writer_start =
-        detail::blank_doc().layer_writer_base_slot + impl_->material_shift();
+    impl_->layer_writer_start = impl_->doc.layer_writer_base_slot + impl_->material_shift();
     impl_->layer_writer.emplace(impl_->layer_writer_start, impl_->material_shifted_class_slot(),
-                                impl_->material_writer.next_pid);
+                                impl_->material_writer.next_pid, impl_->doc.attr_container_slot,
+                                impl_->doc.attribute_named_slot, impl_->doc.ccamera_slot,
+                                &impl_->dim_font_payload);
   }
   impl_->layer_writer->identities = impl_->material_writer.identities;
-  int slot = impl_->layer_writer->write_layer(name, true, options.hidden, options.color,
-                                              detail::named_dicts(options.extra_dictionaries));
+  int slot = impl_->layer_writer->write_layer(name, true, options.hidden, options.color, dicts);
   layers_by_name[name] = slot;
   impl_->layer_count += 1;
   return slot;
@@ -2632,9 +3283,9 @@ int SkpBuilder::add_layer(const std::string& name, const LayerOptions& options) 
 ComponentDefinitionBuilder& SkpBuilder::add_component_definition(const std::string& name,
                                                                  const DefinitionOptions& options) {
   detail::archive_uuid(options.guid);
-  detail::AttributeDictList dicts =
+  OrderedAttributeDictList dicts =
       detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
-                          options.attribute_dicts);
+                          options.attribute_dicts, options.ordered_attribute_dicts);
   auto [slot, count_patch_pos] =
       impl_->begin_definition_header("add_component_definition", dicts, options.hidden);
   auto cdb_impl = std::make_unique<ComponentDefinitionBuilder::Impl>();
@@ -2646,6 +3297,7 @@ ComponentDefinitionBuilder& SkpBuilder::add_component_definition(const std::stri
   cdb_impl->options = options;
   cdb_impl->options.attributes.clear();
   cdb_impl->options.attribute_dicts.clear();
+  cdb_impl->options.ordered_attribute_dicts.clear();
   cdb_impl->options.dictionaries.clear();
   impl_->definitions.push_back(std::unique_ptr<ComponentDefinitionBuilder>(
       new ComponentDefinitionBuilder(std::move(cdb_impl))));
@@ -2657,9 +3309,10 @@ ComponentDefinitionBuilder& SkpBuilder::add_component_definition(const std::stri
 ComponentDefinitionBuilder& SkpBuilder::add_group(const GroupOptions& options) {
   detail::check_material_handle(*this, options.material, "material");
   detail::check_layer_handle(*this, options.layer);
-  auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
-  detail::AttributeDictList group_dicts = detail::resolve_attribute_dicts(
-      options.attributes, options.attribute_dict_name, options.attribute_dicts);
+  auto matrix = detail::resolve_placement(options.translation, options.matrix3x3, options.rotation);
+  OrderedAttributeDictList group_dicts =
+      detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                      options.attribute_dicts, options.ordered_attribute_dicts);
   auto [slot, count_patch_pos] = impl_->begin_definition_header("add_group", {}, false);
   auto cdb_impl = std::make_unique<ComponentDefinitionBuilder::Impl>();
   cdb_impl->skp = this;
@@ -2698,9 +3351,10 @@ void SkpBuilder::add_instance(const ComponentDefinitionBuilder& definition,
     throw SkpWriteError("component definition '" + definition.name() +
                         "' is still open - call close() on it before calling add_instance");
   }
-  auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
-  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
-      options.attributes, options.attribute_dict_name, options.attribute_dicts);
+  auto matrix = detail::resolve_placement(options.translation, options.matrix3x3, options.rotation);
+  OrderedAttributeDictList dicts =
+      detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                      options.attribute_dicts, options.ordered_attribute_dicts);
   impl_->ensure_geometry_writer();
   impl_->new_entity_count += impl_->geometry_writer->write_instance(
       definition.slot(), options.name.value_or(definition.name()), options.translation, matrix,
@@ -2722,9 +3376,10 @@ void SkpBuilder::add_group_instance(const ComponentDefinitionBuilder& definition
     throw SkpWriteError("component definition '" + definition.name() +
                         "' is still open - call close() on it before calling add_group_instance");
   }
-  auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
-  detail::AttributeDictList dicts = detail::resolve_attribute_dicts(
-      options.attributes, options.attribute_dict_name, options.attribute_dicts);
+  auto matrix = detail::resolve_placement(options.translation, options.matrix3x3, options.rotation);
+  OrderedAttributeDictList dicts =
+      detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
+                                      options.attribute_dicts, options.ordered_attribute_dicts);
   impl_->ensure_geometry_writer();
   definition.impl_->mark_as_group();
   impl_->new_entity_count += impl_->geometry_writer->write_group(
@@ -2737,6 +3392,7 @@ void SkpBuilder::add_group_instance(const ComponentDefinitionBuilder& definition
 void SkpBuilder::add_image(const std::filesystem::path& image_path, double width, double height,
                            const ImageOptions& options) {
   detail::check_layer_handle(*this, options.layer);
+  auto matrix = detail::resolve_placement(options.translation, options.matrix3x3, options.rotation);
   int mat =
       add_texture_material("__openskp_image_" + std::to_string(impl_->material_count), image_path,
                            std::nullopt, std::nullopt, std::nullopt, options.filename);
@@ -2755,7 +3411,6 @@ void SkpBuilder::add_image(const std::filesystem::path& image_path, double width
   image_def.add_face({{0.0, 0.0, 0.0}, {width, 0.0, 0.0}, {width, height, 0.0}, {0.0, height, 0.0}},
                      face_opts);
   image_def.close();
-  auto matrix = detail::resolve_matrix3x3(options.matrix3x3, options.rotation);
   impl_->ensure_geometry_writer();
   impl_->new_entity_count += impl_->geometry_writer->write_image(
       image_def.slot(), options.translation, matrix, options.layer.value_or(0), options.hidden);
@@ -2766,10 +3421,12 @@ void SkpBuilder::add_face(const std::vector<Point3>& points, const FaceOptions& 
   detail::check_material_handle(*this, options.material, "material");
   detail::check_material_handle(*this, options.back_material, "back_material");
   detail::check_layer_handle(*this, options.layer);
+  detail::check_finite_points(points, "face");
   if (points.size() < 3) throw SkpWriteError("a face needs at least 3 points");
-  detail::AttributeDictList dicts =
+  for (const auto& hole : options.holes) detail::check_finite_points(hole, "face hole");
+  OrderedAttributeDictList dicts =
       detail::named_dicts(options.dictionaries, options.attributes, options.attribute_dict_name,
-                          options.attribute_dicts);
+                          options.attribute_dicts, options.ordered_attribute_dicts);
   impl_->ensure_geometry_writer();
   auto front_uv =
       detail::scale_pins(options.front_uv, impl_->applied_sizes, options.material.value_or(0));
@@ -2790,7 +3447,10 @@ void SkpBuilder::add_circle(Point3 center, Point3 normal, double radius,
   detail::check_material_handle(*this, options.back_material, "back_material");
   detail::check_layer_handle(*this, options.layer);
   detail::resolve_attribute_dicts(options.attributes, options.attribute_dict_name,
-                                  options.attribute_dicts);
+                                  options.attribute_dicts, options.ordered_attribute_dicts);
+  Point3 n = detail::normalize3(normal);
+  detail::positive_radius(radius);
+  detail::check_finite_curve(center, n, radius);
   impl_->ensure_geometry_writer();
   impl_->new_entity_count +=
       detail::do_add_circle(*impl_->geometry_writer, impl_->vertex_slots, impl_->edge_registry,
@@ -2800,6 +3460,9 @@ void SkpBuilder::add_circle(Point3 center, Point3 normal, double radius,
 
 void SkpBuilder::add_arc(Point3 center, Point3 normal, double radius, double start_angle,
                          double end_angle, const ArcOptions& options) {
+  Point3 n = detail::normalize3(normal);
+  detail::positive_radius(radius);
+  detail::check_finite_curve(center, n, radius, start_angle, end_angle);
   impl_->ensure_geometry_writer();
   impl_->new_entity_count +=
       detail::do_add_arc(*impl_->geometry_writer, impl_->vertex_slots, impl_->edge_registry, center,
@@ -2808,6 +3471,9 @@ void SkpBuilder::add_arc(Point3 center, Point3 normal, double radius, double sta
 }
 
 void SkpBuilder::add_polyline(const std::vector<Point3>& points, const PolylineOptions& options) {
+  detail::check_layer_handle(*this, options.layer);
+  detail::check_finite_points(points, "polyline");
+  if (points.size() < 2) throw SkpWriteError("a polyline needs at least 2 points");
   impl_->ensure_geometry_writer();
   impl_->new_entity_count += detail::do_add_polyline(*impl_->geometry_writer, impl_->vertex_slots,
                                                      impl_->edge_registry, points, options);
@@ -2829,7 +3495,7 @@ void SkpBuilder::add_dimension(Point3 p1, Point3 p2, Point3 offset_vector) {
 void SkpBuilder::add_dimension(Point3 p1, Point3 p2, Point3 offset_vector,
                                const DimensionOptions& options) {
   detail::check_layer_handle(*this, options.layer);
-  detail::ArchiveWriter::prepare_dimension(p1, p2, 0.0, offset_vector);
+  detail::ArchiveWriter::prepare_dimension(p1, p2, 0.0, offset_vector, options.measure_axis);
   impl_->ensure_geometry_writer();
   impl_->geometry_writer->write_dimension(p1, p2, 0.0, offset_vector, options);
   impl_->new_entity_count += 1;
@@ -2870,9 +3536,11 @@ void SkpBuilder::add_construction_point(Point3 position, const GuideOptions& opt
   impl_->face_count += 1;  // reuses the "at least one root entity" check in to_bytes
 }
 
-void SkpBuilder::add_section_plane(Point3 point, Point3 normal) {
+void SkpBuilder::add_section_plane(Point3 point, Point3 normal,
+                                   const SectionPlaneOptions& options) {
+  detail::check_layer_handle(*this, options.layer);
   impl_->ensure_geometry_writer();
-  impl_->geometry_writer->write_section_plane(point, normal);
+  impl_->geometry_writer->write_section_plane(point, normal, options);
   impl_->new_entity_count += 1;
   impl_->face_count += 1;  // reuses the "at least one root entity" check in to_bytes
 }
@@ -2926,6 +3594,7 @@ void SkpBuilder::set_document_options(const DocumentOptions& options) {
   for (const auto& item : options.style_items)
     if (!std::isfinite(item.second) || item.second < -2147483648.0 || item.second > 4294967295.0)
       throw SkpWriteError("style scalar is out of range");
+  if (options.shadow_info) detail::check_shadow_info(*options.shadow_info);
   if (options.next_persistent_id && (impl_->material_count || impl_->layer_writer ||
                                      impl_->definition_writer || impl_->geometry_writer))
     throw SkpWriteError("configure persistent IDs before adding entities");
@@ -2935,7 +3604,8 @@ void SkpBuilder::set_document_options(const DocumentOptions& options) {
   impl_->document_options = options;
   impl_->material_writer.identities->reserved_end = options.next_persistent_id;
   if (options.next_persistent_id)
-    impl_->material_writer.next_pid = std::max<std::uint64_t>(18, options.next_persistent_id) + 5;
+    impl_->material_writer.next_pid =
+        std::max<std::uint64_t>(impl_->doc.next_pid, options.next_persistent_id) + 5;
 }
 
 void SkpBuilder::save(const std::filesystem::path& path) {
@@ -2947,6 +3617,26 @@ void SkpBuilder::save(const std::filesystem::path& path) {
 }
 
 std::unique_ptr<SkpBuilder> create() { return std::make_unique<SkpBuilder>(); }
+
+std::unique_ptr<SkpBuilder> create(const OrderedAttributeDictList& model_attribute_dicts) {
+  if (model_attribute_dicts.empty()) return create();
+  detail::validate_ordered_attribute_dicts(model_attribute_dicts);
+  detail::ClassicDefaults defaults;
+  defaults.model_attribute_dicts = model_attribute_dicts;
+  return detail::create_with_blank_document(detail::build_blank_v17(defaults), std::nullopt);
+}
+
+namespace detail {
+std::unique_ptr<SkpBuilder> create_with_blank_document(
+    BlankDocument doc, std::optional<std::array<std::uint8_t, 16>> model_guid) {
+  struct Reset {
+    ~Reset() { g_custom_blank_doc.reset(); }
+  } reset;
+
+  g_custom_blank_doc.emplace(std::move(doc), model_guid);
+  return std::make_unique<SkpBuilder>();
+}
+}  // namespace detail
 
 void ComponentDefinitionBuilder::add_construction_line(Point3 point, Point3 direction,
                                                        double start_param, double end_param,

@@ -175,6 +175,31 @@ def test_hidden_layers_any_iterable_once_each(tmp_path):
     assert _parse(tmp_path, builder.to_bytes()).pages[0].hidden_layers == ["Plan", "Roof"]
 
 
+def test_scene_thumbnail_uses_fixed_120_byte_png():
+    """The classic scene thumbnail is carried as fixed bytes so output does not
+    vary across zlib implementations (e.g. zlib-ng on Python 3.14 Windows)."""
+    import hashlib
+    import zlib
+    from openskp.create import _SCENE_THUMBNAIL_PNG, _scene_thumbnail_png
+
+    thumb = _scene_thumbnail_png()
+    assert thumb == _SCENE_THUMBNAIL_PNG
+    assert len(thumb) == 120
+    assert (
+        hashlib.sha256(thumb).hexdigest()
+        == "5889a4b3973bc3ee5d84bc22354f7ddf4229122610aa60fc1275d88b474a6f3c"
+    )
+    assert thumb[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">IIBBBBB", thumb[16:29]) == (64, 32, 8, 2, 0, 0, 0)
+    idat_len = struct.unpack(">I", thumb[33:37])[0]
+    assert zlib.decompress(thumb[41 : 41 + idat_len]) == (b"\x00" + b"\xc8\xc8\xc8" * 64) * 32
+
+    builder, _, _ = _two_layer_model()
+    builder.add_scene("FixedThumb", (0.0, -100.0, 50.0), (0.0, 0.0, 0.0))
+    raw = builder.to_bytes()
+    assert struct.pack("<I", 120) + thumb in raw
+
+
 # ── reader: a real SketchUp 2020 scene ───────────────────────────────────
 
 def test_reads_the_scene_of_a_real_sketchup_2020_file():
@@ -189,6 +214,93 @@ def test_reads_the_scene_of_a_real_sketchup_2020_file():
     assert scene.up == pytest.approx((-0.23570226, -0.23570226, 0.94280904))
     assert scene.parallel is True and scene.ortho_height == pytest.approx(180.650233)
     assert scene.hidden_layers == []
+    assert scene.selected is True
+
+
+def _expect_the_three_classic_scenes(model):
+    assert [p.name for p in model.pages] == ["Side", "Top", "Corner"]
+    assert model.pages[0].eye == pytest.approx((50.0, -300.0, 20.0))
+    assert model.pages[0].parallel is True
+    assert model.pages[0].ortho_height == pytest.approx(120.0)
+    assert model.pages[2].eye == pytest.approx((300.0, -250.0, 200.0))
+    assert model.pages[2].parallel is False
+    assert model.pages[0].hidden_layers == ["Notes", "Plans"]
+    assert model.pages[1].hidden_layers == []
+    assert model.pages[2].hidden_layers == ["Plans"]
+    assert [p.selected for p in model.pages] == [False, True, False]
+
+
+def test_the_selected_scene_is_marked():
+    skp = SkpFile.open(str(FIXTURES / "classic_scenes_2018.skp"))
+    model = skp.parse()
+    _expect_the_three_classic_scenes(model)
+    assert model.unread_root_entities == 0
+    assert len(model.root.faces) == 6
+    assert len(model.root.edges) == 12
+    assert len(model.root.construction_lines) == 1
+    gl = model.root.construction_lines[0]
+    assert gl.point == pytest.approx((0.0, 0.0, 0.0))
+    assert gl.direction == pytest.approx((1.0, 0.0, 0.0))
+    assert gl.start == pytest.approx((0.0, 0.0, 0.0))
+    assert gl.end == pytest.approx((1.0, 0.0, 0.0))
+    assert skp.build_scene().unread_root_entities == 0
+    assert skp.build_instanced_scene().unread_root_entities == 0
+
+
+def test_a_schema12_list_in_the_compact_layout_is_read(tmp_path):
+    raw = bytearray((FIXTURES / "classic_scenes_2018.skp").read_bytes())
+    decl = b"\xff\xff\x0f\x00\x09\x00CViewPage"
+    pos = raw.find(decl)
+    assert pos >= 0
+    raw[pos + 2] = 0x0C
+    _expect_the_three_classic_scenes(_parse(tmp_path, bytes(raw)))
+
+
+def test_vff_selected_scene_is_marked():
+    from openskp import _core
+
+    def tlv(tag: int, body: bytes) -> bytes:
+        return struct.pack("<HI", tag, len(body)) + body
+
+    def page_rec(name: str, eid: bytes) -> bytes:
+        head = tlv(0x6F54, tlv(0x05DC, tlv(0x05DE, eid)) + tlv(0x6F55, name.encode("utf-8")))
+        return tlv(0x7148, head)
+
+    payload = tlv(
+        0x6D60,
+        tlv(0x6D61, page_rec("Plan", b"\x38\x02") + page_rec("3D", b"\x39\x02"))
+        + tlv(0x6D62, b"\x39\x02"),
+    )
+    pages = _core._parse_pages({"tag": "0702", "payload": payload, "children": []})
+    assert [(p["name"], p["selected"]) for p in pages] == [("Plan", False), ("3D", True)]
+
+
+def test_scenes_saved_by_sketchup_2017_itself_are_read(tmp_path):
+    """SketchUp 2017 writes the layout the writer does, but declares schema 12
+    for CViewPage and 1 for CSkpStyle; scenes an extension made carry every
+    bit of PAGE_USE_ALL (ingelibre/ingetrazo#1951)."""
+    builder, roof, plan = _two_layer_model()
+    builder.add_scene("Front", (-200.0, -400.0, 150.0), (50.0, 50.0, 0.0), hidden_layers=[plan])
+    builder.add_scene("Back", (0.0, -500.0, 300.0), (150.0, 50.0, 0.0), hidden_layers=[roof])
+    data = builder.to_bytes()
+    for old, new in (
+        (PAGE_DECL, PAGE_DECL.replace(b"\x0d", b"\x0c", 1)),
+        (STYLE_DECL, STYLE_DECL.replace(b"\x02", b"\x01", 1)),
+    ):
+        assert data.count(old) == 1
+        data = data.replace(old, new)
+    for name in ("Front", "Back"):
+        head = (legacy._STR_MARKER + bytes([len(name)]) + name.encode("utf-16-le")
+                + legacy._STR_MARKER + b"\x00")
+        assert data.count(head + struct.pack("<I", 0x7F)) == 1
+        data = data.replace(head + struct.pack("<I", 0x7F), head + struct.pack("<I", 0xFFF))
+
+    pages = _parse(tmp_path, data).pages
+
+    assert [(p.name, p.eye, p.hidden_layers, p.capture_flags, p.selected) for p in pages] == [
+        ("Front", (-200.0, -400.0, 150.0), ["Plan"], 0xFFF, True),
+        ("Back", (0.0, -500.0, 300.0), ["Roof"], 0xFFF, False),
+    ]
 
 
 # ── reader: schema 12 (SketchUp 2015 and older) ──────────────────────────
@@ -250,8 +362,9 @@ def test_read_page_list_without_scenes_is_empty():
 
 
 def test_read_page_list_gives_up_on_unknown_capture_flags():
+    # Bit 0x1000 sits above _PAGE_RECORD_FLAGS (0xFFF, SketchUp's PAGE_USE_ALL).
     data = (bytes(8) + struct.pack("<I", 1)
-            + _schema12_record("Front", 0x221, (10.0, -20.0, 5.0), [5], True) + b"\x00\x00")
+            + _schema12_record("Front", 0x1021, (10.0, -20.0, 5.0), [5], True) + b"\x00\x00")
     ar = legacy._Archive(data, 17)
     ar.r.pos = 0
     assert legacy._read_page_list(data, ar) is None

@@ -86,6 +86,9 @@ void main() {
       final uvOffset = uvBufferView['byteOffset'] as int;
       final bd = ByteData.sublistView(parsed.binary);
       expect(bd.getFloat32(uvOffset + 2 * 4, Endian.little), 1.0);
+      // glTF's V runs down from the image's top-left corner, SketchUp's up (#954).
+      expect(bd.getFloat32(uvOffset + 1 * 4, Endian.little), 1.0);
+      expect(bd.getFloat32(uvOffset + 5 * 4, Endian.little), 0.0);
 
       final materials = json['materials'] as List;
       final pbr = materials[0]['pbrMetallicRoughness'] as Map<String, dynamic>;
@@ -190,8 +193,10 @@ void main() {
             final decoded = bd.getFloat32(uvOffset + j * 4, Endian.little);
             // prim.uvs is double (64-bit); the accessor stores float32,
             // so compare against the same round-trip precision.
+            // V is written as 1 - V for glTF.
+            final want = j.isOdd ? 1.0 - prim.uvs[j] : prim.uvs[j];
             final expectedRounded = (ByteData(4)
-                  ..setFloat32(0, prim.uvs[j], Endian.little))
+                  ..setFloat32(0, want, Endian.little))
                 .getFloat32(0, Endian.little);
             expect(decoded, expectedRounded);
           }
@@ -331,22 +336,17 @@ void main() {
       );
       final bothBaked = bothSkp.buildScene();
       final bothInstanced = bothSkp.buildInstancedScene();
-      for (final mats in [
-        bothBaked.gltfMaterials,
-        bothInstanced.gltfMaterials
+      for (final (mats, sceneTexs) in [
+        (bothBaked.gltfMaterials, bothBaked.textures),
+        (bothInstanced.gltfMaterials, bothInstanced.textures),
       ]) {
         expect(mats, hasLength(2));
-        final plainMat = mats.firstWhere((m) => !m.containsKey('extras'));
-        final colMat = mats.firstWhere((m) => m.containsKey('extras'));
-        expect(
-          colMat['extras'],
-          equals(<String, dynamic>{
-            'sketchup': <String, dynamic>{
-              'colorized': true,
-              'colorize_type': 1
-            },
-          }),
-        );
+        expect(sceneTexs, hasLength(2));
+        expect(sceneTexs[0].data, isNot(equals(sceneTexs[1].data)));
+        final plainMat = mats.firstWhere((m) => m['name'] == 'PlainTile');
+        final colMat = mats.firstWhere((m) => m['name'] == 'TintedTile');
+        expect(plainMat.containsKey('extras'), isFalse);
+        expect(colMat.containsKey('extras'), isFalse);
         expect(
           (plainMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
           equals([200 / 255, 80 / 255, 60 / 255, 1.0]),
@@ -367,8 +367,8 @@ void main() {
         final mats =
             (withTexJson['materials'] as List).cast<Map<String, dynamic>>();
         expect(mats, hasLength(2));
-        final plainGlbMat = mats.firstWhere((m) => !m.containsKey('extras'));
-        final colGlbMat = mats.firstWhere((m) => m.containsKey('extras'));
+        final plainGlbMat = mats.firstWhere((m) => m['name'] == 'PlainTile');
+        final colGlbMat = mats.firstWhere((m) => m['name'] == 'TintedTile');
         final plainTexIdx = ((plainGlbMat['pbrMetallicRoughness'] as Map)['baseColorTexture']
             as Map)['index'] as int;
         final colTexIdx = ((colGlbMat['pbrMetallicRoughness'] as Map)['baseColorTexture']
@@ -376,17 +376,10 @@ void main() {
         expect(plainTexIdx, inInclusiveRange(0, 1));
         expect(colTexIdx, inInclusiveRange(0, 1));
         expect(plainTexIdx, isNot(equals(colTexIdx)));
+        expect(plainGlbMat.containsKey('extras'), isFalse);
+        expect(colGlbMat.containsKey('extras'), isFalse);
         expect((plainGlbMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
             equals([1.0, 1.0, 1.0, 1.0]));
-        expect(
-          colGlbMat['extras'],
-          equals(<String, dynamic>{
-            'sketchup': <String, dynamic>{
-              'colorized': true,
-              'colorize_type': 1
-            },
-          }),
-        );
         expect(
           (colGlbMat['pbrMetallicRoughness'] as Map)['baseColorFactor'],
           equals([1.0, 1.0, 1.0, 1.0]),

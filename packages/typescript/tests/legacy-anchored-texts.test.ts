@@ -272,10 +272,12 @@ describe('classic leader and screen text fixtures (#559)', () => {
         layer: '',
         point: [0, 0, 0],
         labelPoint: [0, 0, 0],
+        leader: [0, 0, 0],
         screenPosition: [0, 0],
         leaderType: 0,
         arrowType: 3,
         displayLeader: false,
+        materialId: null,
       },
       {
         text: 'Callout',
@@ -283,10 +285,12 @@ describe('classic leader and screen text fixtures (#559)', () => {
         layer: '',
         point: [5, 5, 0],
         labelPoint: [7, 7, 4],
+        leader: [7, 7, 4],
         screenPosition: [0, 0],
         leaderType: 2,
         arrowType: 3,
         displayLeader: true,
+        materialId: null,
       },
     ]);
   });
